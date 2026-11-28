@@ -72,7 +72,8 @@ def detect_gpus() -> list[tuple[int, str]]:
         import subprocess
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=5)
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         gpus = []
         for line in out.stdout.splitlines():
             if not line.strip():
@@ -1110,7 +1111,7 @@ class TrainingGUI(QtWidgets.QWidget):
         owner = self._queue_destinations.get(destination)
         if owner is not None and owner != entry.id and any(e.id == owner for e in self.run_queue.entries()):
             raise ValueError(f"Duplicate output directory/run_name: {destination}. Give each queued run a distinct name.")
-        cache = [] if flat.get("dataset.source") in ("latents", "encode") else self._cache_jobs(flat)
+        cache = [] if flat.get("dataset.source") == "encode" else self._cache_jobs(flat)
         steps = toolchain_jobs(entry.snapshot) + cache + [Job(train_launch(entry.snapshot, self.num_processes()), training=True)]
         self._queue_destinations[destination] = entry.id
         return [replace(job, config_path=entry.snapshot, config_digest=entry.digest,
@@ -1293,7 +1294,7 @@ class TrainingGUI(QtWidgets.QWidget):
         # Cache first here too. Same reasoning as the pipeline: an uncached folder is silent, and
         # a warm cache makes this a no-op. A cache step that fails cancels the training, because
         # training past it is exactly the silent-wrong-dataset case.
-        cache_jobs = [] if flat.get("dataset.source") in ("latents", "encode") else self._cache_jobs(flat)
+        cache_jobs = [] if flat.get("dataset.source") == "encode" else self._cache_jobs(flat)
         jobs = toolchain_jobs(path) + cache_jobs + [Job(train_launch(path, self.num_processes()),
                                              training=True)]
         if cache_jobs:
@@ -1393,7 +1394,7 @@ class TrainingGUI(QtWidgets.QWidget):
             self.log("Nothing to train on -- set a Dataset path, or give the subset rows a folder.")
             return
 
-        jobs = [] if flat.get("dataset.source") in ("latents", "encode") else self._cache_jobs(flat)
+        jobs = [] if flat.get("dataset.source") == "encode" else self._cache_jobs(flat)
 
         out_dir = Path(flat.get("train.output_dir") or "output")
         base = safe_stem(flat.get("train.run_name")) or "run"

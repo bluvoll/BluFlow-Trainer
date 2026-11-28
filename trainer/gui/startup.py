@@ -31,6 +31,7 @@ def git(root, *args, timeout=15):
         timeout=timeout,
         env=env,
         check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return result.stdout.strip()
 

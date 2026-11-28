@@ -296,6 +296,10 @@ class ProcessWorker(Thread):
                 popen_options["creationflags"] = (
                     subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
                 )
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = subprocess.SW_HIDE
+                popen_options["startupinfo"] = startupinfo
             else:
                 # One process group for the trainer, its dataloader workers, and -- under DDP --
                 # every rank Accelerate spawns. Without this, stopping kills the launcher and

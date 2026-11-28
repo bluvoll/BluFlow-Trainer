@@ -500,7 +500,7 @@ class Session:
         ):
             raise ValueError(f"Duplicate output directory/run_name: {destination}")
         self.reservations[destination] = entry.id
-        cache = [] if flat.get("dataset.source") in ("latents", "encode") else self.cache_jobs(flat)
+        cache = [] if flat.get("dataset.source") == "encode" else self.cache_jobs(flat)
         return flat, toolchain_jobs(entry.snapshot) + cache + [
             Job(train_launch(entry.snapshot, len(self.selected)), training=True)
         ]
@@ -524,7 +524,7 @@ class Session:
             else:
                 path = Path(self.storage.name) / f"run-{time.time_ns()}.toml"
                 bridge.write_toml(path, flat)
-            cache = [] if flat.get("dataset.source") in ("latents", "encode") else self.cache_jobs(flat)
+            cache = [] if flat.get("dataset.source") == "encode" else self.cache_jobs(flat)
             jobs = (
                 toolchain_jobs(path)
                 + cache

@@ -88,8 +88,11 @@ def _driver_version():
 
 def _driver_build():
     try:
-        return subprocess.check_output(['nvidia-smi', '--query-gpu=driver_version', '--format=csv,noheader'],
-                                       timeout=10, text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
+        return subprocess.check_output(
+            ['nvidia-smi', '--query-gpu=driver_version', '--format=csv,noheader'],
+            timeout=10, text=True, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        ).splitlines()[0].strip()
     except (OSError, subprocess.SubprocessError, IndexError):
         return None
 

@@ -192,6 +192,46 @@ def test_train_launch_and_cache_jobs_ddp_and_source_skip(tmp_path, monkeypatch):
         captured = []
         monkeypatch.setattr(s, "_launch_thread", lambda op: op())
         monkeypatch.setattr(s, "_sequence", lambda jobs, *a: captured.extend(jobs))
+        # dataset.source = "latents" still runs cache_latents before training ("just in case";
+        # warm caches are a fast no-op and uncached folders, including sliders, cache automatically).
+        s.start("train")
+        assert any("trainer.tools.cache_latents" in j.launch.argv for j in captured)
+        assert any("trainer.training.train" in j.launch.argv for j in captured)
+
+        # Slider training with default dataset.source = "latents" auto-caches with --allow-missing-captions.
+        s.flat = normalize(
+            bridge.defaults()
+            | {
+                "dataset.path": str(tmp_path / "images"),
+                "dataset.source": "latents",
+                "train.model_family": "moss_image",
+                "train.output_dir": str(tmp_path / "out"),
+                "adapter.kind": "lora",
+                "slider.enabled": True,
+                "slider.target_class": "person",
+                "slider.positive_prompt": "happy person",
+                "slider.negative_prompt": "sad person",
+            }
+        )
+        captured.clear()
+        s.start("train")
+        cache_steps = [j for j in captured if "trainer.tools.cache_latents" in j.launch.argv]
+        assert len(cache_steps) == 1
+        assert "--allow-missing-captions" in cache_steps[0].launch.argv
+        assert any("trainer.training.train" in j.launch.argv for j in captured)
+
+        # dataset.source = "encode" trains from raw pixels without pre-caching.
+        s.flat = normalize(
+            bridge.defaults()
+            | {
+                "dataset.path": str(tmp_path / "images"),
+                "dataset.source": "encode",
+                "train.model_family": "moss_image",
+                "train.output_dir": str(tmp_path / "out"),
+                "adapter.kind": "lora",
+            }
+        )
+        captured.clear()
         s.start("train")
         assert not any("trainer.tools.cache_latents" in j.launch.argv for j in captured)
         assert any("trainer.training.train" in j.launch.argv for j in captured)
@@ -303,3 +343,56 @@ def test_qt_editors_typos_curriculum_insert_and_gpu_refresh(monkeypatch, tmp_pat
         gui.close()
         gui.deleteLater()
         app.processEvents()
+
+
+def test_windows_subprocesses_hide_console_window(monkeypatch):
+    import subprocess
+    from trainer.gui import startup
+    from trainer.ui_core import process as ui_process
+    from trainer.ui_core.process import Launch, ProcessWorker
+
+    seen_flags = []
+
+    def fake_run(*args, **kwargs):
+        seen_flags.append(kwargs.get("creationflags"))
+
+        class _Res:
+            stdout = "ok"
+            returncode = 0
+
+        return _Res()
+
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert startup.git("/tmp", "status") == "ok"
+    assert seen_flags[-1] == 0x08000000
+
+    class _FakeStartupInfo:
+        def __init__(self):
+            self.dwFlags = 0
+            self.wShowWindow = 0
+
+    popen_kwargs = {}
+
+    class _FakeProc:
+        stdout = iter(())
+
+        def wait(self):
+            return 0
+
+    def fake_popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(ui_process, "IS_WINDOWS", True)
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200, raising=False)
+    monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001, raising=False)
+    monkeypatch.setattr(subprocess, "SW_HIDE", 0, raising=False)
+    monkeypatch.setattr(subprocess, "STARTUPINFO", _FakeStartupInfo, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    worker = ProcessWorker(Launch(["python", "-c", "pass"], "test"), "/tmp")
+    worker.run()
+    assert popen_kwargs["creationflags"] == (0x00000200 | 0x08000000)
+    assert popen_kwargs["startupinfo"].dwFlags & 0x00000001
+    assert popen_kwargs["startupinfo"].wShowWindow == 0

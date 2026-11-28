@@ -83,7 +83,9 @@ def cmd_cache_config(args):
     commands = config_cache_commands(args)
     for i, command in enumerate(commands, 1):
         print(f"\nCaching subset {i}/{len(commands)}: {command[5]}", flush=True)
-        result = subprocess.run(command)
+        result = subprocess.run(
+            command, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
         if result.returncode:
             return result.returncode
     return 0
@@ -104,7 +106,9 @@ def cmd_cache(args) -> int:
             env = os.environ.copy(); env["CUDA_VISIBLE_DEVICES"] = gpu
             command = [sys.executable, "-u", "-m", "trainer.tools.cache_latents", *base,
                        "--shard-index", str(rank), "--num-shards", str(len(devices))]
-            children.append(subprocess.Popen(command, env=env))
+            children.append(subprocess.Popen(
+                command, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ))
         statuses = [child.wait() for child in children]
         return 0 if all(status == 0 for status in statuses) else 1
     root = Path(args.path)

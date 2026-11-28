@@ -87,7 +87,11 @@ def install_windows_cpp_english():
                "-WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode")
     powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     print(f"Adding English compiler resources to {installation}. Approve the Windows administrator prompt.", flush=True)
-    result = subprocess.run([str(powershell), "-NoProfile", "-Command", command], env=env)
+    result = subprocess.run(
+        [str(powershell), "-NoProfile", "-Command", command],
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     if result.returncode == 3010:
         raise RuntimeError("English language pack installed; Windows requests a restart. Restart before training.")
     if result.returncode:
@@ -197,6 +201,7 @@ def _find_scripts(env):
          "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-sort",
          "-property", "installationPath", "-utf8"],
         capture_output=True, check=True, timeout=15, env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     # Try newest first, but allow an older complete installation to work if a
     # newer installation is broken. -products * includes standalone Build Tools.
@@ -216,7 +221,8 @@ def _capture_environment(script, env):
     # /d ignores shell AutoRun; /u gives lossless UTF-16 output even for Unicode paths.
     command = f'"{cmd}" /d /u /v:off /s /c ""%BLUFLOW_VSDEVCMD%" -no_logo -arch=x64 -host_arch=x64 >nul && set"'
     result = subprocess.run(command, env=child_env, capture_output=True,
-                            check=True, timeout=60)
+                            check=True, timeout=60,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     captured = {}
     for line in result.stdout.decode("utf-16-le").splitlines():
         key, sep, value = line.partition("=")
