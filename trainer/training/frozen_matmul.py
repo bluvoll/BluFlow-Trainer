@@ -10,12 +10,10 @@ from functools import lru_cache
 import os
 import torch
 from torch import nn
-from sdnq.dequantizer import dequantize_symmetric_compiled
-from sdnq.kernel_wrappers import int_scaled_mm_func
+from sdnq.kernel_wrappers import int_scaled_mm_func, use_contiguous_int8_mm as _USE_CONTIGUOUS_INT8_MM
 from sdnq.quant_utils import get_hadamard, rotate_hadamard_compiled
 from sdnq.training import SDNQTensor
 from sdnq.training.layers.linear.linear_int8.linear_int8 import get_int8_matmul_inputs
-from sdnq.training.layers.linear.linear_int8.linear_int8_dynamic import get_int8_matmul_dynamic_inputs
 from .int8_calibration import launch_scaled_mm, select_tile
 
 
@@ -26,8 +24,33 @@ def _dynamic_helper(fn):
 
 
 _forward_inputs = _dynamic_helper(get_int8_matmul_inputs)
-_backward_inputs = _dynamic_helper(get_int8_matmul_dynamic_inputs)
 _rotate = _dynamic_helper(rotate_hadamard_compiled)
+
+
+@lru_cache(maxsize=None)
+def _unit_scale(device: torch.device) -> torch.Tensor:
+    return torch.ones((1,), device=device, dtype=torch.float32)
+
+
+@torch.compile(fullgraph=True, dynamic=True)
+def _quant_scaled_grad(grad: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    gs = grad.float() * scale.view(1, -1)
+    row_scale = gs.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127.0
+    gq = (gs / row_scale).round().clamp(-127, 127).to(torch.int8)
+    return gq, row_scale
+
+
+@torch.compile(fullgraph=True, dynamic=True)
+def _transpose_i8(weight: torch.Tensor) -> torch.Tensor:
+    return weight.t().contiguous().t()
+
+
+def _backward_gemm(grad: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Compute pre-rotation dX = (dY * scale^T)_int8 @ W_int8 without dequantizing frozen weights."""
+    shape = (*grad.shape[:-1], weight.shape[1])
+    gq, rscale = _quant_scaled_grad(grad.flatten(0, -2), scale)
+    wt = weight if _USE_CONTIGUOUS_INT8_MM else _transpose_i8(weight)
+    return _gemm((gq, wt, rscale, _unit_scale(grad.device), None, None, grad.dtype, shape))
 
 
 @lru_cache(maxsize=None)
@@ -83,10 +106,7 @@ def _forward_fake(x, weight, scale, rotation):
 @torch.library.custom_op("bluflow::frozen_int8_backward", mutates_args=())
 def _backward(grad: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
               rotation: torch.Tensor | None) -> torch.Tensor:
-    shape = (*grad.shape[:-1], weight.shape[1])
-    decoded = dequantize_symmetric_compiled(weight, scale)
-    result = _gemm(_backward_inputs(grad.flatten(0, -2), decoded, hadamard=rotation,
-                                   output_shape=shape, do_input_reshape=False))
+    result = _backward_gemm(grad, weight, scale)
     return _rotate(result, hadamard=rotation) if rotation is not None else result
 
 
@@ -141,18 +161,6 @@ def _forward_qkv_fake(x, wq, sq, wk, sk, wv, sv, rotation):
     )
 
 
-def _single_pre_rot_backward(
-    grad: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, rotation: torch.Tensor | None
-) -> torch.Tensor:
-    shape = (*grad.shape[:-1], weight.shape[1])
-    decoded = dequantize_symmetric_compiled(weight, scale)
-    return _gemm(
-        _backward_inputs(
-            grad.flatten(0, -2), decoded, hadamard=rotation, output_shape=shape, do_input_reshape=False
-        )
-    )
-
-
 @torch.library.custom_op("bluflow::frozen_int8_qkv_backward", mutates_args=())
 def _backward_qkv(
     gq: torch.Tensor,
@@ -166,11 +174,7 @@ def _backward_qkv(
     sv: torch.Tensor,
     rotation: torch.Tensor | None,
 ) -> torch.Tensor:
-    dx = (
-        _single_pre_rot_backward(gq, wq, sq, rotation)
-        + _single_pre_rot_backward(gk, wk, sk, rotation)
-        + _single_pre_rot_backward(gv, wv, sv, rotation)
-    )
+    dx = _backward_gemm(gq, wq, sq) + _backward_gemm(gk, wk, sk) + _backward_gemm(gv, wv, sv)
     return _rotate(dx, hadamard=rotation) if rotation is not None else dx
 
 

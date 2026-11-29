@@ -461,3 +461,52 @@ def test_int8_calibration_eligible_tiles():
     sb = torch.ones((1, 3072), device=dev, dtype=torch.float32)
     tiles = eligible_tiles(cands, a, b, sa, sb)
     assert tiles and all(t in cands for t in tiles)
+
+
+def test_moss_selective_checkpoint_blocks(tmp_path):
+    from trainer.modeling.moss_image import MOSSImage, MOSSParams
+    from trainer.training.params import AdapterConfig, apply_adapter
+
+    cfg_path = tmp_path / 'moss_ckpt.toml'
+    data = config_data('balanced')
+    data['train'].update(
+        gradient_checkpointing=True,
+        checkpoint_blocks=[0, 1],
+        moss_checkpoint_inside_compile=False,
+    )
+    cfg_path.write_text(toml.dumps(data))
+    cfg = load_config(cfg_path)
+    assert cfg.train.checkpoint_blocks == [0, 1]
+
+    data_bad = config_data('balanced')
+    data_bad['train'].update(
+        gradient_checkpointing=True,
+        checkpoint_blocks=[0],
+        moss_checkpoint_inside_compile=True,
+    )
+    bad_path = tmp_path / 'moss_ckpt_bad.toml'
+    bad_path.write_text(toml.dumps(data_bad))
+    with pytest.raises(ValueError, match='moss_checkpoint_inside_compile'):
+        load_config(bad_path)
+
+    if not torch.cuda.is_available():
+        return
+    dev = torch.device('cuda')
+    model = MOSSImage(
+        MOSSParams(dim=256, ffn_dim=512, num_heads=4, num_layers=4, text_dim=256, latent_channels=128)
+    ).to(dev, torch.bfloat16)
+    apply_adapter(
+        model,
+        AdapterConfig(kind='lora', rank=4, alpha=4.0, dtype='bfloat16', moss_train_text_refiner=False),
+    )
+    with pytest.raises(ValueError, match='unique indices'):
+        model.configure_execution(gradient_checkpointing=True, checkpoint_blocks=[4], compile_mode=None)
+    model.configure_execution(gradient_checkpointing=True, checkpoint_blocks=[0, 1], compile_mode=None)
+    assert model.checkpoint_blocks == {0, 1}
+    xs = [torch.randn(1, 128, 1, 4, 4, device=dev, dtype=torch.bfloat16)]
+    t = torch.tensor([0.5], device=dev, dtype=torch.float32)
+    txt = torch.randn(1, 8, 256, device=dev, dtype=torch.bfloat16)
+    mask = torch.ones(1, 8, device=dev, dtype=torch.bool)
+    out = model(xs, t, (txt, mask))[0][0]
+    out.float().square().mean().backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad and p.grad is not None)

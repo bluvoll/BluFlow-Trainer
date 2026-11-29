@@ -510,8 +510,17 @@ def validate_model_options(cfg):
         if cfg.train.model_family == 'flux3' and cfg.curriculum.phases:
             raise ValueError('Flux3 does not support curricula')
         backends = ('sdpa', 'torch_varlen', 'flash_attn_2') if cfg.train.model_family == 'moss_image' else ('sdpa', 'torch_varlen')
-        if cfg.train.attention_backend not in backends or cfg.train.checkpoint_blocks is not None:
-            raise ValueError('Flux3/MOSS requires SDPA or torch_varlen (also flash_attn_2 for MOSS) and all-block checkpointing')
+        if cfg.train.attention_backend not in backends:
+            raise ValueError('Flux3/MOSS requires SDPA or torch_varlen (also flash_attn_2 for MOSS)')
+        if cfg.train.model_family == 'flux3' and cfg.train.checkpoint_blocks is not None:
+            raise ValueError('Flux3 requires all-block checkpointing')
+        if (
+            cfg.train.model_family == 'moss_image'
+            and cfg.train.checkpoint_blocks is not None
+            and cfg.train.compile is not None
+            and cfg.train.moss_checkpoint_inside_compile
+        ):
+            raise ValueError('MOSS selective checkpoint_blocks requires moss_checkpoint_inside_compile = false')
         if cfg.train.compile_text_encoder or cfg.train.text_encoder_embedding_only:
             raise ValueError('Flux3/MOSS text extraction requires compile_text_encoder=false and text_encoder_embedding_only=false')
     if cfg.perceptual.enabled:

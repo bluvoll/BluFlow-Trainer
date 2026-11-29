@@ -267,13 +267,24 @@ class MOSSImage(nn.Module):
             pin_memory=activation_offload_pin_memory, prefetch=activation_offload_prefetch,
             gradient_checkpointing=gradient_checkpointing, compile_mode=compile_mode,
         )
-        if (
-            attention_backend not in ("sdpa", "torch_varlen", "flash_attn_2")
-            or checkpoint_blocks is not None
-        ):
-            raise ValueError(
-                "MOSS requires SDPA, torch_varlen or flash_attn_2 and all-block checkpointing"
-            )
+        if attention_backend not in ("sdpa", "torch_varlen", "flash_attn_2"):
+            raise ValueError("MOSS requires SDPA, torch_varlen or flash_attn_2")
+        depth = len(self.layers)
+        if checkpoint_blocks is not None:
+            if not gradient_checkpointing:
+                raise ValueError("checkpoint_blocks requires gradient_checkpointing")
+            if compile_mode is not None and moss_checkpoint_inside_compile:
+                raise ValueError("checkpoint_blocks requires moss_checkpoint_inside_compile = false")
+            if (
+                any(type(i) is not int or i < 0 or i >= depth for i in checkpoint_blocks)
+                or len(set(checkpoint_blocks)) != len(checkpoint_blocks)
+            ):
+                raise ValueError(f"checkpoint_blocks must be unique indices in [0, {depth - 1}]")
+        self.checkpoint_blocks = (
+            set(range(depth) if checkpoint_blocks is None else checkpoint_blocks)
+            if gradient_checkpointing
+            else set()
+        )
         self.checkpointing = gradient_checkpointing
         self.attention_backend = attention_backend
         # Default: checkpoint the compiled block from eager code. Keeping the
@@ -305,10 +316,10 @@ class MOSSImage(nn.Module):
 
         inject_adapter_in_model(config, self)
 
-    def _run(self, fn, block, *args):
+    def _run(self, fn, block, *args, use_checkpoint=True):
         if self._compiled_main_blocks and isinstance(block, _Block):
             return fn(block, *args)
-        if self.checkpointing and self.training and torch.is_grad_enabled():
+        if use_checkpoint and self.checkpointing and self.training and torch.is_grad_enabled():
             return checkpoint_with_offload(self, fn, block, *args)
         return fn(block, *args)
 
@@ -388,8 +399,11 @@ class MOSSImage(nn.Module):
         )
         rope = torch.cat(ropes, 1)
         jp = packed(lengths)
-        for block in self.layers:
-            x = self._run(self.block_forward, block, x, rope, modulation, jp)
+        for i, block in enumerate(self.layers):
+            x = self._run(
+                self.block_forward, block, x, rope, modulation, jp,
+                use_checkpoint=(i in self.checkpoint_blocks),
+            )
         outputs = []
         for i, (part, ni, shape) in enumerate(zip(x.split(lengths, 1), ilens, shapes)):
             y = self.final_norm_video(part[:, :ni])
