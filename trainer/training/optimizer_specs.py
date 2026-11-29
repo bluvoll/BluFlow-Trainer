@@ -40,13 +40,15 @@ def optimizer_defaults(kind):
     return dict(betas=spec.betas, eps=spec.eps, weight_decay=spec.weight_decay,
                 use_kahan=False, kahan_sum=(False if kind == "optimi_adan" else "auto") if spec.family == "Optimi" else None,
                 quantize_state=False, offload_state=False, momentum=0.0, gradient_release=False,
-                norm_mode=None, use_first_moment=False, sinkhorn_iterations=5)
+                fused_optimizer_groups=0, norm_mode=None, use_first_moment=False, sinkhorn_iterations=5)
 
 
 def supports(kind, option):
     spec = OPTIMIZERS.get(kind)
     if spec is None:
         return False
+    if option == "fused_optimizer_groups":
+        return True
     if option == "sinkhorn_iterations":
         return kind == "sinkgd"
     if option == "betas":

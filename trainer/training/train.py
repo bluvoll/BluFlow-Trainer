@@ -640,7 +640,11 @@ class Trainer:
 
     def _build_optimizer(self) -> None:
         cfg = self.cfg
-        self.optimizer = build_optimizer(self.groups, cfg.optimizer)
+        self.optimizer = build_optimizer(
+            self.groups,
+            cfg.optimizer,
+            param_order=list(self.transformer.parameters()),
+        )
         # Accelerate's scheduler wrapper advances the inner scheduler `num_processes` times per
         # `step()` call (accelerate/scheduler.py: it assumes the dataloader batch was multiplied by
         # world size). Our horizon is counted in optimizer steps, so without this the schedule
@@ -668,7 +672,22 @@ class Trainer:
                 self.accelerator.print("Loaded Text Encoder: compiled decoder blocks (dynamic=True); first encoding includes compile time")
             if self.cfg.train.text_encoder_embedding_only:
                 self.accelerator.print("Loaded Text Encoder: embedding-only output; first encoding verifies wrapper equivalence")
-        if self.cfg.resolution_schedule.enabled:
+        fused_groups = self.cfg.optimizer.fused_optimizer_groups > 0
+        if fused_groups and self.accelerator.num_processes > 1:
+            # Skip PyTorch DDP wrapping: DDP allocates persistent flat gradient buckets (~2 bytes
+            # per trainable parameter) even under no_sync(). FusedOptimizerGroups reduces and frees
+            # gradients per group inside backward hooks, so DDP buckets are pure dead VRAM.
+            from .distributed import sync_quantized_model
+
+            self.transformer = self.accelerator.prepare_model(self.transformer, evaluation_mode=True)
+            sync_quantized_model(self._unwrap(self.transformer))
+            if self.cfg.resolution_schedule.enabled:
+                self.optimizer, self.scheduler = self.accelerator.prepare(
+                    self.optimizer, self.scheduler)
+            else:
+                self.optimizer, self.scheduler, self.loader = self.accelerator.prepare(
+                    self.optimizer, self.scheduler, self.loader)
+        elif self.cfg.resolution_schedule.enabled:
             # Staged batches are already sharded. The epoch loader supplies final
             # partial-group sync; Accelerate must not shard or pad them again.
             self.transformer, self.optimizer, self.scheduler = self.accelerator.prepare(
@@ -680,6 +699,13 @@ class Trainer:
             from .optim import enable_gradient_release
             self._gradient_release_holder = enable_gradient_release(
                 raw_optimizer, self.accelerator.num_processes)
+        elif fused_groups:
+            raw_optimizer.enable_hooks(
+                world_size=self.accelerator.num_processes,
+                device=self.accelerator.device,
+                seed=self.cfg.train.seed,
+            )
+            self._fused_optimizer = raw_optimizer
 
 
     # ----------------------------------------------------------- one step
@@ -1268,8 +1294,17 @@ class Trainer:
             _emit(self, f"activation offload: {offloader.budget_bytes / 2**20:.0f} MiB live payload/rank, "
                        f"pin={offloader.pin_memory}, prefetch={offloader.prefetch}; excess inputs stay on GPU")
 
-        if cfg.optimizer.gradient_release:
-            _emit(self, "optim    gradient release enabled (single GPU; updates during backward)")
+        fused_groups = getattr(cfg.optimizer, "fused_optimizer_groups", 0) > 0
+        immediate_optim = cfg.optimizer.gradient_release or fused_groups
+        if acc.is_main_process:
+            if cfg.optimizer.gradient_release:
+                _emit(self, "optim    gradient release enabled (single GPU; updates during backward)")
+            elif fused_groups:
+                _emit(
+                    self,
+                    f"optim    fused optimizer groups enabled ({self._fused_optimizer.num_groups} groups; "
+                    f"updates during backward, DDP-synced)",
+                )
         trainable = [p for p in self._all_modules_params() if p.requires_grad]
         done = False
         from .step_safety import (
@@ -1310,7 +1345,7 @@ class Trainer:
                 with acc.accumulate(self.transformer):
                     self._last_step_weight = None
                     loss, hf = self._step(batch)
-                    if cfg.optimizer.gradient_release:
+                    if immediate_optim:
                         self._apply_lr_mul()  # Hook updates happen inside backward.
                         if cfg.resolution_schedule.enabled or (
                             getattr(self, "phase", None) is not None and self.phase.lr_mul != 1.0
@@ -1326,12 +1361,37 @@ class Trainer:
                     if hf is not None:
                         hf_sum += hf.detach().float() * step_weight
                         hf_present = True
-                    if cfg.optimizer.gradient_release and not bool(finite_losses.item()):
-                        raise FloatingPointError("Nonfinite loss before gradient-release backward")
+                    if immediate_optim:
+                        loss_ok = finite_losses.to(torch.int32)
+                        if acc.num_processes > 1:
+                            torch.distributed.all_reduce(loss_ok, op=torch.distributed.ReduceOp.MIN)
+                        if not bool(loss_ok.item()):
+                            raise FloatingPointError("Nonfinite loss before backward optimizer update")
+                    if fused_groups:
+                        if acc.num_processes > 1:
+                            count = (
+                                step_weight.detach().to(device=acc.device, dtype=torch.float64)
+                                if isinstance(step_weight, torch.Tensor)
+                                else torch.tensor(float(step_weight), device=acc.device, dtype=torch.float64)
+                            )
+                            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
+                            total_weight = float(count.item())
+                            if total_weight <= 0:
+                                raise ValueError("An optimizer update must contain at least one image")
+                            grad_scale = 1.0 / total_weight
+                            backward_loss = loss * step_weight
+                        else:
+                            grad_scale = 1.0
+                            backward_loss = loss
+                        self._fused_optimizer.begin_step(self.global_step, grad_scale=grad_scale)
+                    else:
+                        backward_loss = loss if cfg.optimizer.gradient_release else loss * step_weight
                     # Accelerate divides by accumulation_steps; DDP averages ranks.
                     # Restore an equal-per-image (or per-token for pack_mode='tokens') mean across the update.
                     try:
-                        acc.backward(loss if cfg.optimizer.gradient_release else loss * step_weight)
+                        acc.backward(backward_loss)
+                        if fused_groups:
+                            self._fused_optimizer.finish_step()
                     finally:
                         if getattr(self, "slider", None) is not None:
                             # The last slider pass ran at strength -1 and its backward (which may
@@ -1339,7 +1399,7 @@ class Trainer:
                             self.slider.after_backward()
                     update_ok = False
                     if acc.sync_gradients:
-                        if not cfg.optimizer.gradient_release:
+                        if not immediate_optim:
                             scale = global_sample_scale(local_weight, cfg.train.gradient_accumulation_steps, acc.device)
                             scale_gradients(trainable, scale)
                             self.last_grad_norm = gradient_norm(trainable, acc.device).detach()
@@ -1347,7 +1407,7 @@ class Trainer:
                         else:
                             update_ok = True  # Per-parameter guards run before optimizer hooks.
                         if update_ok:
-                            if not cfg.optimizer.gradient_release:
+                            if not immediate_optim:
                                 if cfg.optimizer.max_grad_norm > 0:
                                     clip_gradients_with_norm(trainable, cfg.optimizer.max_grad_norm, self.last_grad_norm)
                                 self._apply_lr_mul()
@@ -1786,8 +1846,13 @@ class Trainer:
                 print("note: Adafactor relative normalization can nearly stall zero-initialized LoRA "
                       "projections at small learning rates. Consider optimizer.norm_mode='rms_clip' "
                       "and tune the learning rate; max_grad_norm is separate.")
+        fused = (
+            f", fused_groups={self._fused_optimizer.num_groups}"
+            if getattr(cfg.optimizer, "fused_optimizer_groups", 0)
+            else ""
+        )
         print(f"optim    {cfg.optimizer.kind}, state ~{est:.1f}GB "
-              f"(quantized={cfg.optimizer.quantize_state}, offload={cfg.optimizer.offload_state})\n",
+              f"(quantized={cfg.optimizer.quantize_state}, offload={cfg.optimizer.offload_state}{fused})\n",
               flush=True)
 
     # -------------------------------------------------------- checkpoints

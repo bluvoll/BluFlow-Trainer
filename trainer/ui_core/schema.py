@@ -1201,6 +1201,14 @@ SPEC: dict[str, Spec] = {
         lambda: F.BoolEditor("Optimi gradient release (single GPU)"),
         inline_label=True,
     ),
+    "optimizer.fused_optimizer_groups": _spec(
+        "Fused optimizer groups",
+        "Split trainable weights into N backward-pass optimizer groups (0 = disabled). "
+        "Steps and frees each group's gradients during backward to cut gradient VRAM; "
+        "works with SDNQ (quantized state / Adafactor) and multi-GPU DDP. "
+        "Requires gradient accumulation=1 and max_grad_norm=0.",
+        lambda: F.IntEditor(0, 128),
+    ),
     "optimizer.momentum": _spec(
         "SGD momentum",
         "Only used by Optimi SGD.",
@@ -1710,6 +1718,7 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                     "optimizer.use_kahan",
                     "optimizer.kahan_sum",
                     "optimizer.gradient_release",
+                    "optimizer.fused_optimizer_groups",
                     "optimizer.use_first_moment",
                 ],
             ),

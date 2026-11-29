@@ -264,3 +264,17 @@ class OptimizerFamilyTests(unittest.TestCase):
             self.assertFalse(any('nearly stall' in msg for _, msg in bridge.advisories(flat)))
             flat['optimizer.norm_mode'] = None
             self.assertTrue(any('nearly stall' in msg for _, msg in bridge.advisories(flat)))
+
+    def test_optimi_cuda_uses_foreach_unless_gradient_release(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+        p = torch.nn.Parameter(torch.randn(8, 8, device="cuda", dtype=torch.bfloat16))
+        opt = build_optimizer([{"params": [p]}], OptimizerConfig(kind="optimi_adamw"))
+        self.assertIs(opt.param_groups[0]["foreach"], True)
+        self.assertIs(opt.param_groups[0]["triton"], False)
+
+        rel = build_optimizer(
+            [{"params": [p]}],
+            OptimizerConfig(kind="optimi_adamw", gradient_release=True, max_grad_norm=0),
+        )
+        self.assertIs(rel.param_groups[0]["foreach"], False)

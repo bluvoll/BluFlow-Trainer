@@ -98,7 +98,7 @@ class ResolutionSchedule:
         tiers = set(cfg.dataset.tiers)
         if {s.resolution for s in self.stages} != tiers or set(cfg.train.batch_size) != tiers:
             raise ValueError('Stage resolutions, dataset tiers and batch_size keys must match')
-        if cfg.curriculum or cfg.flow.use_ot or cfg.self_flow.enabled or cfg.optimizer.gradient_release or cfg.perceptual.enabled or cfg.adversarial.enabled or cfg.preserve.enabled or cfg.rti.enabled:
-            raise ValueError('Staged resolutions cannot combine with curriculum, OT, Self-Flow, gradient release, perceptual/adversarial loss, preservation or RTI')
+        if cfg.curriculum or cfg.flow.use_ot or cfg.self_flow.enabled or cfg.optimizer.gradient_release or cfg.optimizer.fused_optimizer_groups > 0 or cfg.perceptual.enabled or cfg.adversarial.enabled or cfg.preserve.enabled or cfg.rti.enabled:
+            raise ValueError('Staged resolutions cannot combine with curriculum, OT, Self-Flow, gradient release, fused optimizer groups, perceptual/adversarial loss, preservation or RTI')
         if cfg.dataset.source != 'latents':
             raise ValueError('Staged resolutions initially require cached latents for all tiers')

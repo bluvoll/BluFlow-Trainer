@@ -96,8 +96,13 @@ def optimizer_snapshot(optimizer):
                        "parameter_count": sum(p.numel() for p in group["params"]),
                        "omitted_fields": omitted})
     cls = type(optimizer)
-    return {"optimizer_class": f"{cls.__module__}.{cls.__qualname__}",
-            "optimizer_groups": groups}
+    snapshot = {"optimizer_class": f"{cls.__module__}.{cls.__qualname__}",
+                "optimizer_groups": groups}
+    if hasattr(optimizer, "optimizers") and optimizer.optimizers:
+        sub_cls = type(optimizer.optimizers[0])
+        snapshot["fused_optimizer_groups"] = len(optimizer.optimizers)
+        snapshot["sub_optimizer_class"] = f"{sub_cls.__module__}.{sub_cls.__qualname__}"
+    return snapshot
 
 
 def training_metadata(cfg, step, dtype, runtime=None):

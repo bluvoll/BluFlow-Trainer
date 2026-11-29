@@ -133,6 +133,11 @@ def validate_slider_options(cfg) -> None:
             "[slider] runs one backward per slider end; optimizer.gradient_release would update "
             "the weights between them. Disable gradient_release"
         )
+    if cfg.optimizer.fused_optimizer_groups > 0:
+        raise ValueError(
+            "[slider] runs one backward per slider end; optimizer.fused_optimizer_groups would update "
+            "the weights between them. Set fused_optimizer_groups = 0"
+        )
     if cfg.dataset.masked:
         raise ValueError(
             "[slider] replaces the flow-matching target with slider targets and cannot be "

@@ -57,13 +57,22 @@ class OptimizerConfig:
     kahan_sum: bool | str | None = None
     momentum: float = 0.0
     gradient_release: bool = False
+    # Number of fused backward-pass optimizer groups (0 = disabled). Works with SDNQ and
+    # multi-GPU DDP; steps and frees each parameter group's gradients during backward.
+    fused_optimizer_groups: int = 0
 
     def __post_init__(self):
         self.kind = self.kind.lower()
+        if type(self.fused_optimizer_groups) is not int or self.fused_optimizer_groups < 0:
+            raise ValueError("optimizer.fused_optimizer_groups must be a nonnegative integer")
+        if self.gradient_release and self.fused_optimizer_groups > 0:
+            raise ValueError("optimizer.gradient_release and optimizer.fused_optimizer_groups cannot both be enabled")
         if self.gradient_release and not self.kind.startswith("optimi_"):
             raise ValueError("optimizer.gradient_release requires an Optimi optimizer")
         if self.gradient_release and self.max_grad_norm != 0:
             raise ValueError("optimizer.gradient_release requires optimizer.max_grad_norm=0; global clipping needs persistent gradients")
+        if self.fused_optimizer_groups > 0 and self.max_grad_norm != 0:
+            raise ValueError("optimizer.fused_optimizer_groups requires optimizer.max_grad_norm=0; global clipping needs persistent gradients")
         if self.kind not in OPTIMIZERS:
             raise ValueError(f"unknown optimizer: {self.kind!r}")
         spec = OPTIMIZERS[self.kind]
@@ -532,21 +541,22 @@ def validate_model_options(cfg):
                 or cfg.dataset.source != 'latents' or cfg.flow.dual_timestep
                 or cfg.self_flow.enabled or cfg.rti.enabled or cfg.curriculum.phases
                 or cfg.preserve.enabled or cfg.flow.hf_scale or cfg.flow.use_ot
-                or cfg.optimizer.gradient_release):
+                or cfg.optimizer.gradient_release or cfg.optimizer.fused_optimizer_groups > 0):
             raise ValueError('Decoded perceptual loss requires packed cached FLUX.2/VSF3 latents; '
-                             'dual timestep, Self-Flow, RTI, curriculum, preservation, HF loss, OT '
-                             'and gradient release must be disabled for this experiment')
+                             'dual timestep, Self-Flow, RTI, curriculum, preservation, HF loss, OT, '
+                             'gradient release and fused optimizer groups must be disabled for this experiment')
     if cfg.self_flow.enabled:
         if (cfg.train.model_family != 'mage_flow' or cfg.is_lora
                 or not cfg.train.pack_resolutions or not cfg.flow.dual_timestep
                 or cfg.rti.enabled or cfg.curriculum.phases or cfg.preserve.enabled
                 or cfg.flow.hf_scale or cfg.flow.use_ot or cfg.optimizer.gradient_release
+                or cfg.optimizer.fused_optimizer_groups > 0
                 or cfg.quant.mode == 'frozen' or cfg.quant.use_quantized_matmul is True
                 or cfg.dataset.source != 'latents' or not cfg.train.cache_text_embeddings):
             raise ValueError('Experimental Self-Flow requires Mage-Flow full finetuning, '
                              'packed cached latents, Cached Text Encoder, and dual timestep. '
-                             'RTI, curriculum, preservation, HF loss, OT, gradient release, frozen quantization '
-                             'and quantized matmul are not supported together with it.')
+                             'RTI, curriculum, preservation, HF loss, OT, gradient release, '
+                             'fused optimizer groups, frozen quantization and quantized matmul are not supported together with it.')
 
 
 def load_config(path: str | Path) -> Config:
@@ -698,6 +708,8 @@ def load_config(path: str | Path) -> Config:
             )
     if cfg.optimizer.gradient_release and cfg.train.gradient_accumulation_steps != 1:
         raise ValueError("optimizer.gradient_release requires train.gradient_accumulation_steps=1")
+    if cfg.optimizer.fused_optimizer_groups > 0 and cfg.train.gradient_accumulation_steps != 1:
+        raise ValueError("optimizer.fused_optimizer_groups requires train.gradient_accumulation_steps=1")
     if cfg.optimizer.kind.startswith("optimi_") and cfg.quant.mode == "training":
         raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
                          "for full finetuning, or 'frozen' for adapters.")

@@ -23,7 +23,15 @@ def _strip(groups: list[dict]) -> list[dict]:
     return [{k: v for k, v in g.items() if k not in _BOOKKEEPING_KEYS} for g in groups]
 
 
-def build_optimizer(groups: list[dict], cfg: OptimizerConfig) -> torch.optim.Optimizer:
+def build_optimizer(
+    groups: list[dict],
+    cfg: OptimizerConfig,
+    param_order: list[torch.nn.Parameter] | None = None,
+) -> torch.optim.Optimizer:
+    if cfg.fused_optimizer_groups > 0:
+        from .fused_optim import FusedOptimizerGroups
+        return FusedOptimizerGroups(groups, cfg, param_order=param_order)
+
     kind = cfg.kind.lower()
     clean = _strip(groups)
 
@@ -33,6 +41,12 @@ def build_optimizer(groups: list[dict], cfg: OptimizerConfig) -> torch.optim.Opt
         kwargs = dict(lr=cfg.lr, weight_decay=cfg.weight_decay,
                       kahan_sum=None if cfg.kahan_sum == "auto" else cfg.kahan_sum,
                       gradient_release=cfg.gradient_release)
+        params = [p for g in clean for p in g["params"]]
+        if not cfg.gradient_release and params and all(p.is_cuda for p in params):
+            # Multi-tensor foreach kernels outperform both Optimi's default per-tensor
+            # loop and per-tensor Triton launches on CUDA adapters (measured on RTX 4090).
+            kwargs["foreach"] = True
+            kwargs["triton"] = False
         if spec.betas:
             kwargs["betas"] = tuple(cfg.betas)
         if spec.eps is not None:

@@ -195,6 +195,7 @@ _RULES = {
             "quantize_state",
             "offload_state",
             "gradient_release",
+            "fused_optimizer_groups",
             "norm_mode",
             "use_first_moment",
             "sinkhorn_iterations",
