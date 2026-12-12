@@ -51,12 +51,18 @@ _STRUCT_FMT = {"F64": "<d", "F32": "<f", "F16": "<e"}
 _ITEM_SIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _NP_DTYPE = {"F64": np.float64, "F32": np.float32, "F16": np.float16}
 
-_RANK_KEYS = (".lora_down.weight", ".lora_A.weight", ".hada_w1_b", ".hada_w2_b", ".lokr_w1")
-_BASE_PREFIXES = ("net.", "model.diffusion_model.", "diffusion_model.", "model.", "")
-_LORA_PREFIXES = ("lora_unet_", "lora_te_", "lora_")
-
-
-from ..ui_core.lora_alpha import _decode_scalar, _encode_scalar, _array_from_bytes, _array_to_bytes, _read_header, BaseModel, LoraFile
+from ..ui_core.lora_alpha import (
+    _BASE_PREFIXES,
+    _LORA_PREFIXES,
+    _RANK_KEYS,
+    _decode_scalar,
+    _encode_scalar,
+    _array_from_bytes,
+    _array_to_bytes,
+    _read_header,
+    BaseModel,
+    LoraFile,
+)
 
 
 class AlphaEditor(QtWidgets.QWidget):
@@ -263,9 +269,19 @@ class AlphaEditor(QtWidgets.QWidget):
         self.status.setText(
             f"{len(self.lora.alphas)} module(s), {len(groups)} distinct dim/alpha group(s)"
             + (f", {self.lora.dora_modules} DoRA" if is_dora else "")
+            + (f", {len(self.lora.dense_lokr_modules)} dense LoKr" if self.lora.dense_lokr_modules else "")
         )
 
         notes = []
+        mode_name = ("bake", "set", "dim")[mode]
+        for warn in self.lora.alpha_edit_warnings(mode_name):
+            notes.append(f"<b>⚠ {warn}</b>")
+        if self.lora.dense_lokr_modules and mode == self.BAKE and not exact:
+            notes.append(
+                f"<b>Dense LoKr bake:</b> {len(self.lora.dense_lokr_modules)} dense LoKr module(s) "
+                "ignore alpha at inference, so <code>lokr_w1</code> will be scaled directly by "
+                f"<b>{self.value.value():g}×</b>."
+            )
         if exact:
             notes.append(
                 f"<b>Exact DoRA bake.</b> alpha is left alone; <code>dora_scale</code> and "
@@ -327,6 +343,21 @@ class AlphaEditor(QtWidgets.QWidget):
                 return
 
         exact = self._exact_dora()
+        if not exact and self.mode.currentIndex() == self.SET and self.lora.has_heterogeneous_ranks():
+            reply = QtWidgets.QMessageBox.warning(
+                self,
+                "Heterogeneous ranks",
+                "This adapter contains modules with different ranks (for example, fused MOSS QKV "
+                "has 3x the rank of ordinary projections).\n\n"
+                "Setting a single absolute alpha will change relative module strengths (weakening "
+                "higher-rank layers). Use 'Bake in inference weight' to preserve relative strengths.\n\n"
+                "Continue anyway?",
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             if exact:
@@ -352,6 +383,21 @@ class AlphaEditor(QtWidgets.QWidget):
                 done = f"Wrote {dest.name} ({len(patches) // 2} module(s) baked at {strength:g}×)"
                 if warnings:
                     done += " — " + "; ".join(warnings)
+            elif self.mode.currentIndex() == self.BAKE and self.lora.dense_lokr_modules:
+                strength = self.value.value()
+                dense_set = set(self.lora.dense_lokr_modules)
+                dense_patches = self.lora.lokr_dense_bake(strength)
+                self.lora.save_as(
+                    dest,
+                    new_alpha_for=lambda n, cur, r: (
+                        cur
+                        if n[: -len(".alpha")] in dense_set
+                        else (self._new_alpha(cur, r) or cur)
+                    ),
+                    patches=dense_patches,
+                    extra_metadata={"ss_lokr_dense_baked_weight": str(strength)},
+                )
+                done = f"Wrote {dest.name} ({len(dense_patches)} dense LoKr factor(s) scaled at {strength:g}×)"
             else:
                 self.lora.save_as(dest, new_alpha_for=lambda n, cur, r: self._new_alpha(cur, r) or cur)
                 done = f"Wrote {dest.name}"

@@ -681,6 +681,8 @@ class TrainingGUI(QtWidgets.QWidget):
         self._last_resolution_unit = flat.get('resolution_schedule.unit', 'steps')
         self._last_optimizer_kind = flat.get("optimizer.kind")
         self._last_adapter_selection = (flat.get("adapter.kind"), flat.get("adapter.lycoris_algo"))
+        self._last_quant_selection = (flat.get("quant.preset"), flat.get("quant.mode"))
+        self._last_pack_resolutions = bool(flat.get("train.pack_resolutions"))
         self._lock_quant_preset()
         self._lock_moss_sampling()
         self._last_flow_selection = tuple(self.editors[k].get() for k in
@@ -844,6 +846,12 @@ class TrainingGUI(QtWidgets.QWidget):
         previous['resolution_schedule.unit'] = getattr(self, '_last_resolution_unit', 'steps')
         previous['optimizer.kind'] = getattr(self, '_last_optimizer_kind', flat.get('optimizer.kind'))
         previous['adapter.kind'], previous['adapter.lycoris_algo'] = getattr(self, '_last_adapter_selection', (None, None))
+        previous['quant.preset'], previous['quant.mode'] = getattr(
+            self, '_last_quant_selection', (flat.get('quant.preset'), flat.get('quant.mode'))
+        )
+        previous['train.pack_resolutions'] = getattr(
+            self, '_last_pack_resolutions', bool(flat.get('train.pack_resolutions'))
+        )
         for key, value in zip(('flow.timestep_sample_method', 'flow.flux_shift', 'flow.cabal_shift', 'flow.res_shift'),
                              getattr(self, '_last_flow_selection', ('logit_normal', False, False, False))):
             previous[key] = value
@@ -862,6 +870,8 @@ class TrainingGUI(QtWidgets.QWidget):
         self._last_resolution_unit = normalized.get('resolution_schedule.unit', 'steps')
         self._last_optimizer_kind = normalized.get('optimizer.kind')
         self._last_adapter_selection = (normalized.get('adapter.kind'), normalized.get('adapter.lycoris_algo'))
+        self._last_quant_selection = (normalized.get('quant.preset'), normalized.get('quant.mode'))
+        self._last_pack_resolutions = bool(normalized.get('train.pack_resolutions'))
         self._last_flow_selection = tuple(normalized.get(k) for k in
             ('flow.timestep_sample_method', 'flow.flux_shift', 'flow.cabal_shift', 'flow.res_shift'))
         self._refresh()

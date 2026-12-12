@@ -1,7 +1,9 @@
 """Strict weights-only continuation of exported adapters; never merge into the base."""
 from pathlib import Path
 import json
+import math
 import re
+import warnings
 
 import torch
 from safetensors import safe_open
@@ -102,7 +104,22 @@ def _unfuse_for_training(state, expected):
     return state
 
 
-def load_adapter_weights(model, path):
+def _extract_source_hash(info):
+    if isinstance(info, str):
+        try:
+            info = json.loads(info)
+        except (ValueError, TypeError):
+            return info.strip() or None, None
+    if isinstance(info, dict):
+        name = info.get('name') or info.get('path')
+        for key in ('md5', 'sha256'):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip(), name
+    return None, None
+
+
+def load_adapter_weights(model, path, *, source_checkpoint=None):
     """Validate the complete file before copying anything; optimizer/RNG untouched."""
     lycoris = hasattr(model, '_lycoris_config')
     if lycoris:
@@ -123,21 +140,68 @@ def load_adapter_weights(model, path):
         metadata = reader.metadata() or {}
     if metadata.get('model') and metadata['model'] != getattr(model, 'model_family', 'mage_flow'):
         raise ValueError("Adapter model family differs from the configured base")
+
+    saved_hash, saved_name = _extract_source_hash(metadata.get('source_checkpoint'))
+    current_source = source_checkpoint if source_checkpoint is not None else getattr(model, '_source_checkpoint', None)
+    current_hash, current_name = _extract_source_hash(current_source)
+    if saved_hash and current_hash and saved_hash != current_hash:
+        warnings.warn(
+            f"Adapter source_checkpoint hash differs from the current base checkpoint "
+            f"(adapter trained on {saved_name or 'unknown'} [{saved_hash[:12]}], "
+            f"current base is {current_name or 'unknown'} [{current_hash[:12]}]).",
+            UserWarning,
+            stacklevel=2,
+        )
+
     saved = json.loads(metadata.get('adapter_config', '{}'))
-    if not lycoris and getattr(config, 'peft_type', None) == 'LOKR':
-        # With full factors the tensor shapes no longer encode r, but PEFT still
-        # uses it in alpha/r. Shape validation alone cannot detect a changed rank.
-        if 'r' in saved and saved['r'] != config.r:
-            raise ValueError('PEFT LoKr rank differs from saved configuration; match the saved rank for alpha/r scaling')
+    saved_is_lycoris = (
+        metadata.get('adapter_format') == 'lycoris_lora_native'
+        or saved.get('kind') == 'lycoris_lora'
+        or 'lycoris_algo' in saved
+    )
+    saved_is_peft = (
+        'peft_type' in saved
+        or 'peft_lokr_dense_scale' in metadata
+        or saved.get('kind') in ('lora', 'lokr')
+    )
+
     if lycoris:
+        if saved_is_peft:
+            raise ValueError(
+                "Cannot load a PEFT adapter checkpoint into a LyCORIS adapter "
+                "(backend/scaling mismatch); match adapter.kind"
+            )
         current = model._lycoris_config
         for option in ('kind', 'lycoris_algo'):
             if option in saved and saved[option] != current[option]:
                 raise ValueError(f"Adapter {option} differs from the saved configuration")
+        if current['lycoris_algo'] == 'lokr':
+            saved_rank = saved.get('rank', saved.get('r'))
+            if saved_rank is not None and saved_rank != current['rank']:
+                raise ValueError("LyCORIS LoKr rank differs from saved configuration; match adapter.rank")
         if current['lycoris_algo'] == 'dora' and saved.get('lycoris_wd_on_output', True) != current['lycoris_wd_on_output']:
             raise ValueError("Adapter DoRA decomposition direction differs from the saved configuration")
-    elif saved.get('use_rslora') or saved.get('use_dora') or saved.get('alpha_pattern') or saved.get('rank_pattern'):
-        raise ValueError("Weights-only loading does not support external PEFT scaling/rank overrides")
+    else:
+        if saved_is_lycoris:
+            raise ValueError(
+                "Cannot load a LyCORIS adapter checkpoint into a PEFT adapter "
+                "(backend/scaling mismatch); match adapter.kind"
+            )
+        if getattr(config, 'peft_type', None) == 'LOKR':
+            # With full factors the tensor shapes no longer encode r, but PEFT still
+            # uses it in alpha/r. Shape validation alone cannot detect a changed rank.
+            if saved.get('peft_type') not in (None, 'LOKR'):
+                raise ValueError(f"Adapter peft_type {saved.get('peft_type')!r} differs from PEFT LOKR")
+            saved_rank = saved.get('r', saved.get('rank'))
+            if saved_rank is not None and saved_rank != config.r:
+                raise ValueError('PEFT LoKr rank differs from saved configuration; match the saved rank for alpha/r scaling')
+            if saved_rank is not None and 'alpha' in saved:
+                saved_scale = float(saved['alpha']) / float(saved_rank)
+                cur_scale = float(config.alpha) / float(config.r)
+                if not math.isclose(saved_scale, cur_scale, rel_tol=1e-6):
+                    raise ValueError('PEFT LoKr effective scaling differs from saved configuration; match rank and alpha')
+        if saved.get('use_rslora') or saved.get('use_dora') or saved.get('alpha_pattern') or saved.get('rank_pattern'):
+            raise ValueError("Weights-only loading does not support external PEFT scaling/rank overrides")
     state = _unfuse_for_training(_native_keys(load_file(path, device='cpu'), expected), expected)
     if set(state) != set(expected):
         missing, extra = sorted(set(expected) - set(state)), sorted(set(state) - set(expected))
@@ -153,19 +217,28 @@ def load_adapter_weights(model, path):
             raise ValueError(f"{key}: alpha mismatch ({value.item()} vs {reference.item()}); match the saved alpha")
         if not torch.isfinite(value.to(dtype=reference.dtype)).all():
             raise ValueError(f"{key}: values overflow the configured adapter dtype")
+    dense_lokr = [
+        key for key in state
+        if key.endswith('.lokr_w1') and key.removesuffix('.lokr_w1') + '.lokr_w2' in state
+    ]
     if 'peft_lokr_dense_scale' in metadata:
-        import math
         scale = float(metadata['peft_lokr_dense_scale'])
         if (lycoris or getattr(config, 'peft_type', None) != 'LOKR'
                 or not math.isfinite(scale) or scale == 0
                 or not math.isclose(scale, config.alpha / config.r, rel_tol=1e-6)):
             raise ValueError('Invalid PEFT LoKr dense export scale')
-        for key in list(state):
-            if key.endswith('.lokr_w1') and key.removesuffix('.lokr_w1') + '.lokr_w2' in state:
-                restored = state[key].float() / scale
-                if not torch.isfinite(restored.to(expected[key].dtype)).all():
-                    raise ValueError(f'{key}: undoing dense export scale overflows adapter dtype')
-                state[key] = restored.to(state[key].dtype)
+        for key in dense_lokr:
+            restored = state[key].float() / scale
+            if not torch.isfinite(restored.to(expected[key].dtype)).all():
+                raise ValueError(f'{key}: undoing dense export scale overflows adapter dtype')
+            state[key] = restored.to(state[key].dtype)
+    elif not lycoris and getattr(config, 'peft_type', None) == 'LOKR' and dense_lokr:
+        cur_scale = float(config.alpha) / float(config.r)
+        if not math.isclose(cur_scale, 1.0, rel_tol=1e-6):
+            raise ValueError(
+                'Dense LoKr checkpoint lacks peft_lokr_dense_scale metadata and cannot be loaded '
+                'with non-unit PEFT alpha/r scaling without distorting adapter strength'
+            )
     if lycoris:
         # Do not change alpha: LyCORIS also caches its derived multiplier.
         state.update({k: v for k, v in expected.items() if k.endswith('.alpha')})

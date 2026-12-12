@@ -42,7 +42,7 @@ def test_full_finetune_hadamard_controls(monkeypatch,tmp_path):
     gui=TrainingGUI(preferences=Preferences(tmp_path/'gui.json'))
     try:
         gui._apply(bridge.defaults()|{'dataset.path':'/images','train.model_family':'moss_image',
-            'adapter.kind':'none','train.dtype':'bfloat16','quant.preset':'custom','quant.mode':'training',
+            'adapter.kind':'none','optimizer.kind':'adamw8bit','train.dtype':'bfloat16','quant.preset':'custom','quant.mode':'training',
             'quant.weights_dtype':'int8','quant.group_size':-1,'quant.use_quantized_matmul':True})
         assert gui.editors['quant.use_hadamard'].widget.isEnabled()
         gui.editors['quant.use_hadamard'].set(True);gui._on_edit()

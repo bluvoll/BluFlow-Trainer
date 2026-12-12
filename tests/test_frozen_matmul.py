@@ -92,6 +92,7 @@ def test_legacy_settings_unchanged():
 def finetune_hadamard_data():
     data=config_data('custom')
     data['adapter']['kind']='none'
+    data['optimizer']=dict(kind='adamw8bit')
     data['quant'].update(mode='training',weights_dtype='int8',group_size=-1,
                          use_quantized_matmul=True,use_hadamard=True)
     return data
@@ -349,7 +350,7 @@ def test_encoder_cache_ignores_new_transformer_only_fields():
     legacy=asdict(cfg.quant)
     for key in ['preset','use_hadamard','backend','text_encoder_weights_dtype']:
         legacy.pop(key)
-    legacy.update(extra_skip=['lm_head'],use_quantized_matmul=False)
+    legacy.update(extra_skip=['lm_head'],use_quantized_matmul=False,use_stochastic_rounding=False)
     assert payload==legacy
 
 

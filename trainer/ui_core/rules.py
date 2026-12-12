@@ -137,21 +137,19 @@ _RULES = {
     "resolution_schedule.restart_lr_each_stage": lambda c: bool(c.get('resolution_schedule.enabled')),
     "dataset.num_repeats": lambda c: c.get('dataset.target_images') is None and not c.get('dataset.subsets'),
     "dataset.target_images": lambda c: not c.get('dataset.subsets'),
-    "dataset.tier_collapse": lambda c: (
-        bool(c.get("dataset.resolutions")) and not c.get("resolution_schedule.enabled")
-    ),
+    "dataset.tier_collapse": lambda c: bool(c.get("dataset.resolutions")),
     "resolution_schedule.stages": lambda c: bool(c.get("resolution_schedule.enabled")),
     "resolution_schedule.save_stage_end": lambda c: bool(
         c.get("resolution_schedule.enabled")
     ),
     "train.resume_mode": lambda c: bool(c.get("train.resume_from")),
     "train.moss_qkv_format": lambda c: (
-        c.get("train.model_family") in ("auto", "moss_image")
+        c.get("train.model_family", "auto") in ("auto", "moss_image")
         and (
-            c.get("adapter.kind") in ("none", "lora")
+            c.get("adapter.kind", "lora") in ("none", "lora")
             or (
-                c.get("adapter.kind") == "lycoris_lora"
-                and c.get("adapter.lycoris_algo") == "locon"
+                c.get("adapter.kind", "lora") == "lycoris_lora"
+                and c.get("adapter.lycoris_algo", "locon") == "locon"
             )
         )
     ),
@@ -250,7 +248,14 @@ _RULES = {
     "block_lr.ranges": lambda c: bool(c.get("block_lr.enabled")),
     "adapter.rank": lambda c: c.get("adapter.kind") != "none",
     "adapter.alpha": lambda c: c.get("adapter.kind") != "none",
-    "adapter.dropout": lambda c: c.get("adapter.kind") != "none",
+    "adapter.dropout": lambda c: (
+        c.get("adapter.kind", "lora") in ("lora", "lokr")
+        or (
+            c.get("adapter.kind") == "lycoris_lora"
+            and c.get("adapter.lycoris_algo", "locon") == "locon"
+            and bool(c.get("adapter.lycoris_bypass", True))
+        )
+    ),
     "adapter.loraplus_lr_ratio": lambda c: c.get("adapter.kind") == "lora",
     "adapter.components": lambda c: c.get("adapter.kind") != "none",
     "adapter.lokr_factor": lambda c: (
@@ -274,8 +279,11 @@ _RULES = {
         sys.platform != "win32" or c.get("train.attention_backend") == "flash_attn_2"
     ),
     "train.pack_mode": lambda c: (
-        bool(c.get("train.pack_resolutions"))
-        and not bool(c.get("resolution_schedule.enabled"))
+        c.get("train.pack_mode", "samples") == "tokens"
+        or (
+            bool(c.get("train.pack_resolutions"))
+            and not bool(c.get("resolution_schedule.enabled"))
+        )
     ),
     "train.pack_token_budget": lambda c: (
         bool(c.get("train.pack_resolutions"))
@@ -288,9 +296,9 @@ _RULES = {
         and not bool(c.get("resolution_schedule.enabled"))
     ),
     "train.moss_checkpoint_inside_compile": lambda c: (
-        c.get("train.model_family") in ("auto", "moss_image")
+        c.get("train.model_family", "auto") in ("auto", "moss_image")
         and bool(c.get("train.compile"))
-        and bool(c.get("train.gradient_checkpointing"))
+        and bool(c.get("train.gradient_checkpointing", True))
     ),
     "quant.text_encoder_weights_dtype": lambda c: bool(
         c.get("quant.quantize_text_encoder")
@@ -335,8 +343,29 @@ for _tex in (k for k in SPEC if k.startswith("dataset.texture.")):
     _RULES[_tex] = lambda c: _has_texture_phase(c)
 
 
+def _is_moss_family(c: dict) -> bool:
+    family = c.get("train.model_family", "auto")
+    if family == "moss_image":
+        return True
+    if family != "auto":
+        return False
+    model_path = c.get("train.model_path")
+    if not model_path:
+        return False
+    try:
+        from ..modeling.loader import resolve_model_family
+        return resolve_model_family(model_path, "auto") == "moss_image"
+    except Exception:
+        return False
+
+
 def _adapter_targets(c: dict) -> set[str]:
     t = set(c.get("adapter.components") or [])
+    if _is_moss_family(c):
+        t.discard("base")
+        t.discard("adaln")
+        if not c.get("adapter.moss_train_text_refiner", True):
+            t.discard("text_attn")
     return t
 
 

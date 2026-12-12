@@ -36,7 +36,9 @@ Everything else is copied through byte for byte, so untouched weights stay bit-i
 from __future__ import annotations
 
 import json
+import re
 import struct
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -49,15 +51,33 @@ _STRUCT_FMT = {"F64": "<d", "F32": "<f", "F16": "<e"}
 _ITEM_SIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _NP_DTYPE = {"F64": np.float64, "F32": np.float32, "F16": np.float16}
 
+# Note: dense LoKr (.lokr_w1 + .lokr_w2 without _b factors) has no low-rank dimension
+# and ignores alpha at inference; do NOT treat lokr_w1.shape[0] as rank.
 _RANK_KEYS = (
     ".lora_down.weight",
     ".lora_A.weight",
     ".hada_w1_b",
     ".hada_w2_b",
-    ".lokr_w1",
+    ".lokr_w2_b",
+    ".lokr_w1_b",
 )
 _BASE_PREFIXES = ("net.", "model.diffusion_model.", "diffusion_model.", "model.", "")
 _LORA_PREFIXES = ("lora_unet_", "lora_te_", "lora_")
+_MOSS_SEPARATED_QKV = re.compile(r"^(layers_\d+_proj)_(q|k|v)$")
+_QKV_SLICE = {"q": 0, "k": 1, "v": 2}
+
+
+def _canonical_module_name(name: str) -> str:
+    """Normalize dotted/flattened model or adapter module names to one shared namespace."""
+    changed = True
+    while changed:
+        changed = False
+        for prefix in (*_BASE_PREFIXES, *_LORA_PREFIXES):
+            if prefix and name.startswith(prefix):
+                name = name[len(prefix) :]
+                changed = True
+                break
+    return name.replace(".", "_")
 
 
 def _decode_scalar(raw: bytes, dtype: str) -> float:
@@ -113,31 +133,72 @@ class BaseModel:
     """Per-output-channel weight norms from the base checkpoint, read one layer at a time."""
 
     def __init__(self, path: Path) -> None:
-        self.path = path
-        self.header, self.data_start = _read_header(path)
+        self.path = Path(path)
         self.lookup: dict[str, str] = {}
-        for key in self.header:
-            if key == "__metadata__" or not key.endswith(".weight"):
-                continue
-            core = key[: -len(".weight")]
-            for prefix in _BASE_PREFIXES:
-                if core.startswith(prefix):
-                    self.lookup.setdefault(core[len(prefix) :].replace(".", "_"), key)
+        self._sources: dict[str, tuple[Path, dict, int, str]] = {}
+
+        if self.path.is_dir():
+            single = self.path / "diffusion_pytorch_model.safetensors"
+            if single.is_file():
+                files = [single]
+            else:
+                index = self.path / "diffusion_pytorch_model.safetensors.index.json"
+                if not index.is_file():
+                    raise ValueError(f"No safetensors checkpoint or shard index found in {self.path}")
+                weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map", {})
+                root = self.path.resolve()
+                files = []
+                for name in sorted(set(weight_map.values())):
+                    shard = (self.path / name).resolve()
+                    if not shard.is_relative_to(root):
+                        raise ValueError("Base shard paths must stay inside their model directory")
+                    files.append(shard)
+            self.header, self.data_start = {}, 0
+        else:
+            files = [self.path]
+            self.header, self.data_start = _read_header(self.path)
+
+        for shard_path in files:
+            header, data_start = (
+                (self.header, self.data_start)
+                if shard_path == self.path and not self.path.is_dir()
+                else _read_header(shard_path)
+            )
+            for key in header:
+                if key == "__metadata__" or not key.endswith(".weight"):
+                    continue
+                core = key[: -len(".weight")]
+                canon = _canonical_module_name(core)
+                self.lookup.setdefault(canon, key)
+                self._sources.setdefault(canon, (shard_path, header, data_start, key))
+
+    def _read_weight(self, canon: str) -> np.ndarray | None:
+        entry = self._sources.get(canon)
+        if entry is None:
+            return None
+        shard_path, header, data_start, key = entry
+        info = header[key]
+        begin, end = info["data_offsets"]
+        with shard_path.open("rb") as f:
+            f.seek(data_start + begin)
+            raw = f.read(end - begin)
+        return _array_from_bytes(raw, info["dtype"], info["shape"])
 
     def row_norms(self, module: str) -> np.ndarray | None:
-        for prefix in _LORA_PREFIXES:
-            if module.startswith(prefix):
-                module = module[len(prefix) :]
-                break
-        key = self.lookup.get(module)
-        if key is None:
+        canon = _canonical_module_name(module)
+        W = self._read_weight(canon)
+        if W is None:
+            # Separated MOSS DoRA projections (layers.N.proj.q/k/v) can match a fused
+            # base checkpoint (layers.N.proj.qkv.weight) via exact 1/3 row slicing.
+            match = _MOSS_SEPARATED_QKV.match(canon)
+            if match:
+                fused = self._read_weight(f"{match.group(1)}_qkv")
+                if fused is not None and fused.ndim >= 2 and fused.shape[0] % 3 == 0:
+                    chunk = fused.shape[0] // 3
+                    idx = _QKV_SLICE[match.group(2)]
+                    W = fused[idx * chunk : (idx + 1) * chunk]
+        if W is None:
             return None
-        info = self.header[key]
-        begin, end = info["data_offsets"]
-        with self.path.open("rb") as f:
-            f.seek(self.data_start + begin)
-            raw = f.read(end - begin)
-        W = _array_from_bytes(raw, info["dtype"], info["shape"])
         return np.linalg.norm(W.reshape(W.shape[0], -1), axis=1)
 
 
@@ -149,6 +210,15 @@ class LoraFile:
         self.header, self.data_start = _read_header(path)
         self.metadata = self.header.get("__metadata__", {})
         self.dora_modules = sum(1 for k in self.header if k.endswith(".dora_scale"))
+        self.dense_lokr_modules: list[str] = sorted(
+            k[: -len(".lokr_w1")]
+            for k in self.header
+            if k != "__metadata__"
+            and k.endswith(".lokr_w1")
+            and (k[: -len(".lokr_w1")] + ".lokr_w2") in self.header
+            and (k[: -len(".lokr_w1")] + ".lokr_w1_b") not in self.header
+            and (k[: -len(".lokr_w1")] + ".lokr_w2_b") not in self.header
+        )
 
         # alpha name -> (dtype, absolute offset, current value, rank or None)
         self.alphas: dict[str, tuple[str, int, float, int | None]] = {}
@@ -198,6 +268,42 @@ class LoraFile:
             f.seek(self.data_start + begin)
             raw = f.read(end - begin)
         return _array_from_bytes(raw, info["dtype"], info["shape"])
+
+    def has_heterogeneous_ranks(self) -> bool:
+        ranks = {r for _, _, _, r in self.alphas.values() if r is not None}
+        return len(ranks) > 1
+
+    def alpha_edit_warnings(self, mode: str) -> list[str]:
+        notes: list[str] = []
+        if mode == "set" and self.has_heterogeneous_ranks():
+            ranks = sorted({r for _, _, _, r in self.alphas.values() if r is not None})
+            notes.append(
+                f"This adapter has heterogeneous ranks ({ranks}, e.g. fused QKV vs ordinary layers). "
+                "Setting a single absolute alpha changes relative module strengths (such as weakening fused QKV 3x); "
+                "use multiplicative strength baking to preserve relative strengths."
+            )
+        if self.dense_lokr_modules and mode != "bake":
+            notes.append(
+                f"{len(self.dense_lokr_modules)} dense LoKr module(s) ignore '.alpha' during inference; "
+                "use multiplicative strength baking to scale 'lokr_w1' directly."
+            )
+        return notes
+
+    def lokr_dense_bake(self, strength: float) -> dict[str, np.ndarray]:
+        """Scale one dense Kronecker factor (lokr_w1) by `strength` for exact inference baking."""
+        patches: dict[str, np.ndarray] = {}
+        factor = float(strength)
+        if not np.isfinite(factor):
+            raise ValueError(f"Dense LoKr bake strength must be finite, got {strength!r}")
+        for module in self.dense_lokr_modules:
+            if (module + ".dora_scale") in self.header:
+                continue
+            w1_name = module + ".lokr_w1"
+            scaled = (self._read_array(w1_name) * factor).astype(np.float32)
+            if not np.all(np.isfinite(scaled)):
+                raise ValueError(f"{w1_name}: scaling by {strength:g} produced nonfinite values")
+            patches[w1_name] = scaled
+        return patches
 
     def groups(self) -> list[tuple[int | None, float, int]]:
         counts: dict[tuple[int | None, float], int] = {}
@@ -306,6 +412,17 @@ class LoraFile:
                     new_bytes[name] = _encode_scalar(
                         new, dtype
                     )  # same dtype, same length
+            if self.has_heterogeneous_ranks() and resulting:
+                orig_distinct = {v for _, _, v, _ in self.alphas.values()}
+                new_distinct = set(resulting.values())
+                if len(new_distinct) == 1 and len(orig_distinct) > 1:
+                    warnings.warn(
+                        "Uniform absolute alpha applied across heterogeneous ranks "
+                        "(e.g. fused QKV vs ordinary layers); relative module strengths changed. "
+                        "Use multiplicative scaling to preserve relative strengths.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
         for name, arr in (patches or {}).items():
             if name not in self.header:
@@ -342,9 +459,44 @@ class LoraFile:
         metadata = dict(self.metadata)
         distinct = set(resulting.values())
         if len(distinct) == 1:
-            # Only meaningful when every module agrees; on a mixed result leave it alone rather
-            # than recording a value true of just some layers.
+            # Only meaningful when every module agrees; on a mixed result drop stale single-alpha metadata.
             metadata["ss_network_alpha"] = str(next(iter(distinct)))
+        elif resulting and any(name in new_bytes for name in resulting):
+            metadata.pop("ss_network_alpha", None)
+        if new_bytes:
+            edit_entry: dict = {
+                "source": self.path.name,
+                "edited_alphas": sum(1 for name in resulting if name in new_bytes),
+                "patched_tensors": sorted(patches) if patches else [],
+                "original_alpha_groups": [
+                    {"rank": r, "alpha": a, "count": c} for r, a, c in self.groups()
+                ],
+            }
+            if resulting:
+                after_counts: dict[tuple[int | None, float], int] = {}
+                for name, new_val in resulting.items():
+                    rank = self.alphas[name][3]
+                    after_counts[(rank, new_val)] = after_counts.get((rank, new_val), 0) + 1
+                edit_entry["resulting_alpha_groups"] = [
+                    {"rank": r, "alpha": a, "count": c}
+                    for (r, a), c in sorted(
+                        after_counts.items(), key=lambda item: (-item[1], item[0][0] or 0)
+                    )
+                ]
+            history = []
+            if "bluflow_alpha_edit" in metadata:
+                try:
+                    prev = json.loads(metadata["bluflow_alpha_edit"])
+                    history = prev if isinstance(prev, list) else [prev]
+                except (ValueError, TypeError):
+                    history = [{"raw": metadata["bluflow_alpha_edit"]}]
+            history.append(edit_entry)
+            metadata["bluflow_alpha_edit"] = json.dumps(history)
+            # Mark as edited for recover_config.py without discarding existing conversion info.
+            metadata.setdefault(
+                "inference_conversion",
+                json.dumps({"kind": "alpha_edit", **edit_entry}),
+            )
         metadata.update(extra_metadata or {})
         if metadata:
             header["__metadata__"] = metadata

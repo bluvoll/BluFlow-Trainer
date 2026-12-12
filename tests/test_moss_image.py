@@ -192,15 +192,18 @@ def test_compiled_checkpoint_matches_eager_training_and_eval(monkeypatch, checkp
 @pytest.mark.parametrize("backend", ["sdpa", "torch_varlen", "flash_attn_2"])
 @pytest.mark.parametrize("quant_mode", ["frozen", "training"])
 def test_compiled_moss_quantized_checkpoint_backward(backend, quant_mode):
+    if backend == "flash_attn_2" and importlib.util.find_spec("flash_attn") is None:
+        pytest.skip("flash_attn is not installed")
     from trainer.training.params import AdapterConfig, apply_adapter
-    from trainer.training.quant import QuantConfig, quantize_module
+    from trainer.training.quant import QuantConfig, quantize_module, quantized_layer_report
 
     model = MOSSImage(MOSSParams(dim=128, ffn_dim=192, num_heads=4,
-                               num_layers=2, text_dim=64, latent_channels=8))
+                               num_layers=5, text_dim=64, latent_channels=8))
     model = model.to("cuda", torch.bfloat16)
     model = quantize_module(model, QuantConfig(mode=quant_mode, weights_dtype="uint8",
                             use_quantized_matmul=False), torch.device("cuda"),
                             torch.bfloat16, False)
+    assert quantized_layer_report(model)[0] > 0
     if quant_mode == "frozen":
         apply_adapter(model, AdapterConfig(kind="lycoris_lora", rank=4,
                                           alpha=4, dtype="bfloat16"))

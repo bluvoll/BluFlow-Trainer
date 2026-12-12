@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from safetensors.torch import load_file
 
 from .bucket import BucketManager
@@ -39,9 +40,66 @@ def cache_path(image_path: str | Path, bucket: tuple[int, int]) -> Path:
     return p.with_name(f"{p.stem}_{bucket[0]:04d}x{bucket[1]:04d}{CACHE_SUFFIX}")
 
 
+def check_duplicate_image_stems(paths: Iterable[str | Path], root: Path | None = None) -> None:
+    """Reject two source images sharing one filename stem in the same directory."""
+    seen: dict[tuple[Path, str], Path] = {}
+    for raw in paths:
+        p = Path(raw)
+        parent = p.parent.resolve()
+        key = (parent, p.stem)
+        prev = seen.get(key)
+        if prev is not None and prev.resolve() != p.resolve():
+            location = root if root is not None else p.parent
+            raise ValueError(
+                f"{location}: two images share the stem {p.stem!r} ({prev.name}, {p.name}); keep one"
+            )
+        seen[key] = p
+
+
+def _exif_orientation(im: Image.Image) -> int:
+    try:
+        return int(im.getexif().get(0x0112, 1))
+    except Exception:
+        return 1
+
+
+def read_image_size(image_path: str | Path) -> tuple[int, int]:
+    """Return the EXIF-oriented `(width, height)` without decoding pixel data."""
+    with Image.open(image_path) as im:
+        w, h = im.size
+        return (h, w) if _exif_orientation(im) in (5, 6, 7, 8) else (w, h)
+
+
+def open_rgb_image(image_path: str | Path) -> Image.Image:
+    """Decode an image to 8-bit RGB, handling EXIF orientation, 16-bit grayscale, and alpha.
+
+    Opaque 8-bit RGB images without EXIF rotation bypass extra conversions so pixels remain
+    bit-identical to existing caches.
+    """
+    with Image.open(image_path) as im:
+        if _exif_orientation(im) != 1:
+            im = ImageOps.exif_transpose(im)
+        if im.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I"):
+            arr = np.asarray(im, dtype=np.float32) / 65535.0
+            u8 = np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+            return Image.fromarray(np.stack([u8, u8, u8], axis=-1), mode="RGB")
+        has_alpha = (
+            im.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+            or bool(getattr(im, "has_transparency_data", False))
+            or "transparency" in im.info
+        )
+        if has_alpha:
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(bg, rgba).convert("RGB")
+        if im.mode == "RGB":
+            return im.copy()
+        return im.convert("RGB")
+
+
 def load_and_crop(image_path: str | Path, bucket_mgr: BucketManager) -> tuple[Image.Image, dict]:
     """Resize to the bucket's aspect then centre-crop. Never pads."""
-    img = Image.open(image_path).convert("RGB")
+    img = open_rgb_image(image_path)
     w, h = img.size
     bucket, resized, ar_error = bucket_mgr.select_bucket(w, h)
 
@@ -120,6 +178,7 @@ class LatentCacher:
     def cache_batch(self, image_paths, bucket_mgr, overwrite=False):
         """Cache same-bucket images; validate provenance before reusing any file."""
         from .cache_provenance import validate_cache, atomic_save
+        check_duplicate_image_stems(image_paths)
         prepared = []
         for image_path in image_paths:
             img, meta = load_and_crop(image_path, bucket_mgr)
@@ -139,12 +198,21 @@ class LatentCacher:
 
 
 def load_cached_latent(path: str | Path) -> torch.Tensor:
-    tensor = load_file(path)["latents"]
+    tensors = load_file(path)
+    if "latents" not in tensors:
+        raise ValueError(f"{path}: missing 'latents' tensor; rebuild cache")
+    tensor = tensors["latents"]
     parsed = parse_cache_filename(path)
     if tensor.ndim != 4 or tensor.shape[:2] != (128, 1):
         raise ValueError(f"{path}: expected Mage-VAE latents [128,1,h,w]; rebuild cache")
+    if tensor.dtype != torch.float32:
+        raise ValueError(
+            f"{path}: expected float32 cached latents, got {tensor.dtype}; rebuild cache"
+        )
     if parsed and tensor.shape[-2:] != (parsed[1][1] // 16, parsed[1][0] // 16):
         raise ValueError(f"{path}: latent dimensions do not match the cache bucket")
+    if not bool(torch.isfinite(tensor).all()):
+        raise ValueError(f"{path}: cached latents contain NaN or Inf; rebuild cache")
     return tensor
 
 
@@ -197,45 +265,120 @@ def find_cached_latents(root: str | Path) -> dict[str, list[tuple[Path, tuple[in
 
 @dataclass
 class CacheAudit:
-    trainable: list[str]            # cache + caption both present
+    trainable: list[str]            # cache + caption both present and verified readable
     missing_caption: list[str]      # cached but no .txt -- would be dropped
-    uncached_images: list[str]      # image present with no cache -- would be lost on delete
+    uncached_images: list[str]      # image present with no valid cache -- would be lost on delete
     multi_bucket: dict[str, list[tuple[int, int]]]
     total_cache_bytes: int
     total_image_bytes: int
+    corrupt_caches: list[str] = field(default_factory=list)
+    duplicate_stems: dict[str, list[str]] = field(default_factory=dict)
+    mismatched_sources: list[str] = field(default_factory=list)
+    unverified_provenance: list[str] = field(default_factory=list)
+    conflicting_generations: list[str] = field(default_factory=list)
 
     @property
     def safe_to_delete_images(self) -> bool:
-        return not self.uncached_images and not self.missing_caption
+        return (
+            bool(self.trainable)
+            and not self.uncached_images
+            and not self.missing_caption
+            and not self.corrupt_caches
+            and not self.duplicate_stems
+            and not self.mismatched_sources
+            and not self.conflicting_generations
+            and not self.unverified_provenance
+        )
 
 
 def audit_cache(root: str | Path, image_extensions: tuple[str, ...]) -> CacheAudit:
     """Check a directory before its images get deleted.
 
-    Deleting source images is irreversible, so this reports exactly what would survive: any image
-    without a cache, or any cache without a caption, is data that silently vanishes from training.
+    Deleting source images is irreversible, so this verifies every cache file is non-empty,
+    readable, float32, finite, shape-consistent, provenance-verified, and consistent with its
+    source image and sibling cache generations before ever declaring deletion safe.
     """
+    from .cache_provenance import file_sha256
+
     root = Path(root)
     cached = find_cached_latents(root)
 
-    images = {
-        p.stem: p
-        for p in root.iterdir()
-        if p.suffix.lower() in image_extensions and not p.name.endswith(CACHE_SUFFIX)
+    images_by_stem: dict[str, list[Path]] = {}
+    for p in sorted(root.iterdir()):
+        if p.is_file() and p.suffix.lower() in image_extensions and not p.name.endswith(CACHE_SUFFIX):
+            images_by_stem.setdefault(p.stem, []).append(p)
+    duplicate_stems = {
+        stem: [p.name for p in ps] for stem, ps in sorted(images_by_stem.items()) if len(ps) > 1
     }
 
-    trainable, missing_caption = [], []
-    for stem in cached:
-        if (root / f"{stem}.txt").exists():
-            trainable.append(stem)
-        else:
-            missing_caption.append(stem)
+    corrupt_caches: list[str] = []
+    mismatched_sources: list[str] = []
+    unverified_provenance: list[str] = []
+    conflicting_generations: list[str] = []
+    source_hashes: dict[Path, str] = {}
+    valid_stems: set[str] = set()
+    trainable: list[str] = []
+    missing_caption: list[str] = []
 
-    uncached = sorted(set(images) - set(cached))
+    for stem, variants in sorted(cached.items()):
+        stem_ok = True
+        sizes: set[tuple[int, int] | None] = set()
+        variant_source_shas: set[str] = set()
+        unique_src = images_by_stem[stem][0] if len(images_by_stem.get(stem, ())) == 1 else None
+
+        for p, _ in variants:
+            try:
+                if p.stat().st_size == 0:
+                    raise ValueError("empty cache file")
+                load_cached_latent(p)
+                meta = read_cache_metadata(p)
+            except Exception as exc:
+                corrupt_caches.append(f"{p.name}: {exc}")
+                stem_ok = False
+                continue
+
+            raw_prov = meta.get("cache_provenance")
+            prov = None
+            if raw_prov:
+                try:
+                    parsed_prov = json.loads(raw_prov)
+                    if isinstance(parsed_prov, dict):
+                        prov = parsed_prov
+                except Exception:
+                    prov = None
+            if prov is None or not prov.get("vae_sha256"):
+                unverified_provenance.append(p.name)
+
+            sizes.add(parse_original_size(meta))
+            src_sha = meta.get("source_sha256")
+            if src_sha:
+                variant_source_shas.add(src_sha)
+                if unique_src is not None:
+                    actual_sha = source_hashes.get(unique_src)
+                    if actual_sha is None:
+                        actual_sha = file_sha256(unique_src)
+                        source_hashes[unique_src] = actual_sha
+                    if actual_sha != src_sha:
+                        mismatched_sources.append(p.name)
+                        stem_ok = False
+
+        non_none_sizes = {s for s in sizes if s is not None}
+        if len(non_none_sizes) > 1 or len(variant_source_shas) > 1 or (None in sizes and non_none_sizes):
+            conflicting_generations.append(stem)
+            stem_ok = False
+
+        if stem_ok:
+            valid_stems.add(stem)
+        if not (root / f"{stem}.txt").exists():
+            missing_caption.append(stem)
+        elif stem_ok:
+            trainable.append(stem)
+
+    uncached = sorted(set(images_by_stem) - valid_stems)
     multi = {s: [b for _, b in v] for s, v in cached.items() if len(v) > 1}
 
     cache_bytes = sum(p.stat().st_size for v in cached.values() for p, _ in v)
-    image_bytes = sum(p.stat().st_size for p in images.values())
+    image_bytes = sum(p.stat().st_size for ps in images_by_stem.values() for p in ps)
 
     return CacheAudit(
         trainable=sorted(trainable),
@@ -244,4 +387,9 @@ def audit_cache(root: str | Path, image_extensions: tuple[str, ...]) -> CacheAud
         multi_bucket=multi,
         total_cache_bytes=cache_bytes,
         total_image_bytes=image_bytes,
+        corrupt_caches=sorted(corrupt_caches),
+        duplicate_stems=duplicate_stems,
+        mismatched_sources=sorted(mismatched_sources),
+        unverified_provenance=sorted(unverified_provenance),
+        conflicting_generations=sorted(conflicting_generations),
     )

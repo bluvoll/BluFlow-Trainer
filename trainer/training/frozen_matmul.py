@@ -15,6 +15,17 @@ from sdnq.quant_utils import get_hadamard, rotate_hadamard_compiled
 from sdnq.training import SDNQTensor
 from sdnq.training.layers.linear.linear_int8.linear_int8 import get_int8_matmul_inputs
 from .int8_calibration import launch_scaled_mm, select_tile
+from .sm89_kernels import (
+    apply_sm89_frozen_ffn,
+    apply_sm89_frozen_linear,
+    apply_sm89_frozen_qkv,
+    sm89_int8_mm,
+    sm89_kernels_enabled,
+    sm89_quant_rowwise_int8,
+    sm89_quant_scaled_grad_int8,
+    sm89_transpose_i8,
+    warmup_sm89_cache,
+)
 
 
 def _dynamic_helper(fn):
@@ -48,7 +59,20 @@ def _transpose_i8(weight: torch.Tensor) -> torch.Tensor:
 def _backward_gemm(grad: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Compute pre-rotation dX = (dY * scale^T)_int8 @ W_int8 without dequantizing frozen weights."""
     shape = (*grad.shape[:-1], weight.shape[1])
-    gq, rscale = _quant_scaled_grad(grad.flatten(0, -2), scale)
+    g2 = grad.flatten(0, -2)
+    if (
+        not _USE_CONTIGUOUS_INT8_MM
+        and grad.dtype == torch.bfloat16
+        and weight.dtype == torch.int8
+        and scale.numel() in (1, weight.shape[0])
+        and weight.shape[0] % 64 == 0
+        and weight.shape[1] % 64 == 0
+        and sm89_kernels_enabled(grad.device)
+    ):
+        gq, rscale = sm89_quant_scaled_grad_int8(g2, scale)
+        wt = sm89_transpose_i8(weight)
+        return sm89_int8_mm(gq, wt, rscale, _unit_scale(grad.device), out_dtype=grad.dtype).view(shape)
+    gq, rscale = _quant_scaled_grad(g2, scale)
     wt = weight if _USE_CONTIGUOUS_INT8_MM else _transpose_i8(weight)
     return _gemm((gq, wt, rscale, _unit_scale(grad.device), None, None, grad.dtype, shape))
 
@@ -83,6 +107,18 @@ def _ada_scaled_mm(x, weight, x_scale, scale, dtype):
 def _gemm(inputs):
     x, weight, x_scale, scale, bias, after, dtype, shape = inputs
     assert after is None
+    if (
+        bias is None
+        and dtype == torch.bfloat16
+        and x.dtype == torch.int8
+        and weight.dtype == torch.int8
+        and weight.stride(0) == 1
+        and weight.stride(1) == x.shape[1]
+        and x.shape[1] % 64 == 0
+        and weight.shape[1] % 64 == 0
+        and sm89_kernels_enabled(x.device)
+    ):
+        return sm89_int8_mm(x, weight, x_scale, scale, out_dtype=dtype).view(shape)
     if bias is None:
         tile = select_tile(x.device, x.shape[0], weight.shape[1], x.shape[1], weight.is_contiguous())
         if tile is not None:
@@ -95,6 +131,17 @@ def _gemm(inputs):
 @torch.library.custom_op("bluflow::frozen_int8_forward", mutates_args=())
 def _forward(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
              rotation: torch.Tensor | None) -> torch.Tensor:
+    if (
+        x.dtype == torch.bfloat16
+        and weight.dtype == torch.int8
+        and weight.shape[0] % 64 == 0
+        and weight.shape[1] % 64 == 0
+        and sm89_kernels_enabled(x.device)
+    ):
+        x2 = x.reshape(-1, x.shape[-1])
+        x_in = _rotate(x2, hadamard=rotation) if rotation is not None else x2
+        x_q, x_s = sm89_quant_rowwise_int8(x_in)
+        return sm89_int8_mm(x_q, weight.t(), x_s, scale.t(), out_dtype=x.dtype).view(*x.shape[:-1], weight.shape[0])
     return _gemm(_forward_inputs(x, weight, scale, hadamard=rotation, do_transpose=True))
 
 
@@ -209,7 +256,9 @@ _forward_qkv.register_autograd(_autograd_qkv_backward, setup_context=_setup_qkv_
 
 def _extract_qkv_part(mod):
     if isinstance(mod, FrozenINT8Linear):
-        return (mod, None) if mod.bias is None else (None, None)
+        if mod.bias is None and not hasattr(mod, "lycoris_adapter"):
+            return mod, None
+        return None, None
     base = getattr(mod, "base_layer", None)
     if (
         isinstance(base, FrozenINT8Linear)
@@ -248,6 +297,9 @@ def apply_shared_frozen_qkv(mod_q, mod_k, mod_v, x: torch.Tensor):
     Returns `(q, k, v)` when all three layers use compatible `FrozenINT8Linear` base layers
     (directly or wrapped by vanilla PEFT LoRA), else `None` so callers can fall back.
     """
+    sm89_out = apply_sm89_frozen_qkv(mod_q, mod_k, mod_v, x)
+    if sm89_out is not None:
+        return sm89_out
     bq, pq = _extract_qkv_part(mod_q)
     bk, pk = _extract_qkv_part(mod_k)
     bv, pv = _extract_qkv_part(mod_v)
@@ -293,6 +345,7 @@ class FrozenINT8Linear(nn.Linear):
                     if w.sdnq_dequantizer.use_hadamard else None)
         self.register_buffer("_sdnq_rotation", rotation)
         self.train(source.training)
+        warmup_sm89_cache(w.device)
 
     def _apply(self, fn, recurse=True):
         # Module.bfloat16()/to(dtype=...) must never round the FP32 scales.

@@ -86,6 +86,29 @@ def _rebuild_sub_groups(
     return sub_groups
 
 
+def _step_sub_optimizer(opt: torch.optim.Optimizer) -> None:
+    """Step only source subgroups containing at least one populated gradient.
+
+    Optimi's foreach path does not skip empty param_groups when a bucket has
+    both used and unused source subgroups, which advances the empty subgroup's
+    step counter and crashes inside ``torch._foreach_*([])``.
+    """
+    orig_groups = opt.param_groups
+    active_groups = [
+        g for g in orig_groups if any(p.grad is not None for p in g["params"])
+    ]
+    if not active_groups:
+        return
+    if len(active_groups) == len(orig_groups):
+        opt.step()
+        return
+    opt.param_groups = active_groups
+    try:
+        opt.step()
+    finally:
+        opt.param_groups = orig_groups
+
+
 class FusedOptimizerGroups(torch.optim.Optimizer):
     """Wrap N per-group optimizers under one ``torch.optim.Optimizer`` surface.
 
@@ -106,9 +129,14 @@ class FusedOptimizerGroups(torch.optim.Optimizer):
         groups: list[dict],
         cfg: OptimizerConfig,
         param_order: list[torch.nn.Parameter] | None = None,
+        *,
+        _validated: bool = False,
     ):
         if cfg.fused_optimizer_groups < 1:
             raise ValueError("fused_optimizer_groups must be >= 1")
+        if not _validated:
+            from .optim import _validate_optimizer_precision_and_options
+            _validate_optimizer_precision_and_options(groups, cfg)
 
         # Initialize Optimizer base state cleanly without letting base class
         # mutate or duplicate the caller's param_group dicts.
@@ -147,10 +175,10 @@ class FusedOptimizerGroups(torch.optim.Optimizer):
         partitions = _balanced_partition(items, cfg.fused_optimizer_groups)
         sub_cfg = replace(cfg, fused_optimizer_groups=0)
 
-        from .optim import build_optimizer
+        from .optim import _build_single_optimizer
 
         self.optimizers: list[torch.optim.Optimizer] = [
-            build_optimizer(_rebuild_sub_groups(part), sub_cfg) for part in partitions
+            _build_single_optimizer(_rebuild_sub_groups(part), sub_cfg) for part in partitions
         ]
         self._group_params: list[list[torch.nn.Parameter]] = [
             [p for p, _, _ in part] for part in partitions
@@ -318,7 +346,7 @@ class FusedOptimizerGroups(torch.optim.Optimizer):
                 self._seed,
                 self._step_index * len(self.optimizers) + group_idx,
             ):
-                self.optimizers[group_idx].step()
+                _step_sub_optimizer(self.optimizers[group_idx])
         else:
             for g in grads:
                 if self._grad_scale != 1.0:
@@ -328,7 +356,7 @@ class FusedOptimizerGroups(torch.optim.Optimizer):
                         f"Nonfinite gradient in fused optimizer group {group_idx}. "
                         "Earlier groups may already have updated, so this partial step cannot be skipped."
                     )
-            self.optimizers[group_idx].step()
+            _step_sub_optimizer(self.optimizers[group_idx])
 
         self.optimizers[group_idx].zero_grad(set_to_none=True)
 
@@ -344,5 +372,5 @@ class FusedOptimizerGroups(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         for opt in self.optimizers:
-            opt.step()
+            _step_sub_optimizer(opt)
         return loss

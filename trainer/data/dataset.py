@@ -28,13 +28,16 @@ from .texture import TextureConfig, fitting_canvases
 from .cache import (
     CACHE_SUFFIX,
     cache_path,
+    check_duplicate_image_stems,
     find_cached_latents,
     image_to_tensor,
     load_and_crop,
     load_cached_latent,
+    open_rgb_image,
     parse_cache_filename,
     parse_original_size,
     read_cache_metadata,
+    read_image_size,
 )
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
@@ -200,6 +203,14 @@ class DatasetConfig:
             )
         if self.min_source_area < 0.0:
             raise ValueError(f"dataset.min_source_area must be >= 0, got {self.min_source_area}")
+        for field_name in ("resolution", "min_bucket_reso", "max_bucket_reso", "bucket_reso_steps"):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"dataset.{field_name} must be a positive integer, got {val!r}")
+        if self.bucket_reso_steps % 16 != 0:
+            raise ValueError(
+                f"dataset.bucket_reso_steps must be a positive multiple of 16, got {self.bucket_reso_steps}"
+            )
         if self.resolutions is not None:
             if not self.resolutions:
                 raise ValueError("dataset.resolutions is empty; omit it for a single tier")
@@ -352,12 +363,14 @@ class MageFlowDataset(Dataset):
         self.bucket_mgr = self.bucket_managers[config.tiers[0]]
         self.entries: list[ImageEntry] = []
         self.require_cache = require_cache
+        self._require_captions = bool(require_cache) and not config.allow_missing_captions
         self.caption_seed = caption_seed
         self.texture_cfg = config.texture
         self.layout_tokenizer_path = layout_tokenizer_path
         self.max_text_tokens = max_text_tokens
         self.tier_report: TierReport | None = None
         self.masked = config.masked
+        self._weighted_epoch_counts: dict[int, Counter[int]] = {}
         self._scan()
 
     def _scan(self) -> None:
@@ -405,6 +418,19 @@ class MageFlowDataset(Dataset):
                 attach_moss_captions(fresh, self.bucket_managers, layout_variants=self.config.caption.layout_variants,
                                      use_cached=not self.encode_on_the_fly, tokenizer_path=self.layout_tokenizer_path,
                                      max_tokens=self.max_text_tokens)
+            blank_moss = sorted({
+                e.source_key for e in fresh
+                if not e.tags.strip() and (e.moss is not None or (root / f"{e.source_key}_moss.json").is_file())
+            })
+            if blank_moss:
+                import warnings
+                warnings.warn(
+                    f"{len(blank_moss)} source(s) in {root} have blank .txt tag files alongside "
+                    f"_moss.json sidecars (e.g. {blank_moss[:5]}); selecting a tags variant will "
+                    f"produce unintended unconditional (empty) captions.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             if not sub.texture:
                 for e in fresh:
                     e.texture_ok = False
@@ -427,11 +453,28 @@ class MageFlowDataset(Dataset):
         self.tier_report = _merge_tier_reports(reports)
         selected = self.epoch_indices(0)
         if not selected:
-            raise ValueError('Dataset weighting produces an empty dataset')
+            if not self.weighted or not any(groups for _, groups in self.source_pools):
+                raise ValueError('Dataset weighting produces an empty dataset')
+            import warnings
+            warnings.warn(
+                "Fractional dataset weighting yielded 0 presentations in epoch 0; "
+                "exposure will carry forward deterministically in later epochs.",
+                UserWarning,
+                stacklevel=3,
+            )
         if self.weighted:
             counts = Counter(selected)
             self.subset_report = [(sub, sum(counts[i] for group in groups.values() for i in group))
                                   for sub, groups in self.source_pools]
+            zero_subs = [sub.path for sub, n_sel in self.subset_report if n_sel == 0]
+            if zero_subs and selected:
+                import warnings
+                warnings.warn(
+                    f"Active subset(s) {zero_subs} received 0 presentations in epoch 0 due to "
+                    f"small fractional num_repeats; exposure carries forward in subsequent epochs.",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
     def _attach_masks(self, entries: list[ImageEntry], root: Path) -> None:
         """Give each entry its painted mask, cropped to the entry's own bucket.
@@ -503,6 +546,8 @@ class MageFlowDataset(Dataset):
 
     def epoch_indices(self, epoch, resolution=None):
         """Immutable candidate indices; selection rotates before tier expansion and rank sharding."""
+        if epoch < 0:
+            raise ValueError(f"epoch must be nonnegative, got {epoch}")
         if not self.weighted:
             return [i for i, e in enumerate(self.entries)
                     if resolution is None or e.resolution == resolution]
@@ -513,10 +558,15 @@ class MageFlowDataset(Dataset):
             if not n:
                 continue
             if sub.target_images is not None:
-                whole, extra = divmod(sub.target_images, n)
+                count = sub.target_images
             else:
-                whole = math.floor(sub.num_repeats)
-                extra = round((sub.num_repeats - whole) * n)
+                # Deterministic cumulative rounding carries fractional exposure across epochs
+                # so e.g. num_repeats=0.5 on 1 image alternates [1, 0, 1, 0, ...] instead of 0 forever.
+                rate = float(sub.num_repeats) * n
+                prev = 0 if epoch == 0 else math.floor(epoch * rate + 0.5 + 1e-12)
+                curr = math.floor((epoch + 1) * rate + 0.5 + 1e-12)
+                count = max(0, curr - prev)
+            whole, extra = divmod(count, n)
             key = f'{self.caption_seed}:{Path(sub.path).resolve()}:{epoch}'.encode()
             remainder = sources.copy()
             random.Random(int.from_bytes(hashlib.sha256(key).digest(), 'big')).shuffle(remainder)
@@ -524,6 +574,17 @@ class MageFlowDataset(Dataset):
                 result.extend(i for i in groups[source]
                               if resolution is None or self.entries[i].resolution == resolution)
         return result
+
+    def _weighted_prior_visits(self, index: int, local_epoch: int) -> int:
+        """Cumulative deterministic visits of entry `index` across epochs `0 .. local_epoch - 1`."""
+        total = 0
+        for ep in range(local_epoch):
+            counts = self._weighted_epoch_counts.get(ep)
+            if counts is None:
+                counts = Counter(self.epoch_indices(ep))
+                self._weighted_epoch_counts[ep] = counts
+            total += counts.get(index, 0)
+        return total
 
     def _resolve_source(self, root: Path) -> str:
         if not root.exists():
@@ -570,11 +631,27 @@ class MageFlowDataset(Dataset):
                 continue
 
             by_bucket = {b: p for p, b in variants}
-            size = None
-            for p, _ in variants:
-                size = parse_original_size(read_cache_metadata(p))
-                if size:
-                    break
+            metas = [read_cache_metadata(p) for p, _ in variants]
+            sizes = {parse_original_size(meta) for meta in metas}
+            non_none_sizes = {s for s in sizes if s is not None}
+            source_shas = {meta.get("source_sha256") for meta in metas if meta.get("source_sha256")}
+            if len(non_none_sizes) > 1:
+                formatted = sorted(f"{w}x{h}" for w, h in non_none_sizes)
+                raise RuntimeError(
+                    f"{stem}: conflicting cached latent generations disagree on original_size "
+                    f"({formatted}); delete stale caches and rebuild"
+                )
+            if len(source_shas) > 1:
+                raise RuntimeError(
+                    f"{stem}: conflicting cached latent generations disagree on source_sha256; "
+                    f"delete stale caches and rebuild"
+                )
+            if None in sizes and non_none_sizes:
+                raise RuntimeError(
+                    f"{stem}: mixes legacy cached latents without original_size with newer caches; "
+                    f"delete stale caches and rebuild"
+                )
+            size = next(iter(non_none_sizes)) if non_none_sizes else None
 
             if size is None:
                 # Pre-metadata cache: fall back to the area filter. Cannot attribute tiers, so
@@ -727,10 +804,11 @@ class MageFlowDataset(Dataset):
                     f"tier {tier} exceeds the native area of {frac * 100:.1f}% of your sources "
                     f"({report.collapsed_per_tier[tier]}/{report.n_sources}); those images "
                     f"duplicate a lower tier's bucket rather than gaining resolution"
-                    + ("  -- deduplicated, so they simply get fewer repeats."
+                    + ("  -- tier_collapse='dedup', so they are skipped in that tier rather than "
+                       "repeating the same bucket."
                        if self.config.tier_collapse == "dedup"
-                       else "  -- tier_collapse='repeat', so they are trained twice at the same "
-                            "bucket.")
+                       else "  -- tier_collapse='repeat', so they stay in that tier at the same "
+                            "lower-res bucket.")
                     + " Lower the top tier, or check `cache_latents.py audit` for a ladder that "
                       "fits this dataset's size distribution.",
                     stacklevel=3,
@@ -743,8 +821,7 @@ class MageFlowDataset(Dataset):
         )
         if not files:
             raise ValueError(f"no images found in {root}")
-
-        from PIL import Image
+        check_duplicate_image_stems(files, root)
 
         tiers = self.config.tiers
         min_px = self._min_source_pixels()
@@ -752,14 +829,17 @@ class MageFlowDataset(Dataset):
         collapsed = {t: 0 for t in tiers}
         dropped: list[str] = []
         missing_cache: list[tuple[str, tuple[int, int]]] = []
+        missing_captions: list[str] = []
 
         for p in files:
-            with Image.open(p) as im:
-                w, h = im.size
+            w, h = read_image_size(p)
 
             if min_px and w * h < min_px:
                 dropped.append(p.name)
                 continue
+
+            if not p.with_suffix(".txt").exists() and not self.config.allow_missing_captions:
+                missing_captions.append(p.name)
 
             for t in self._collapsed_tiers(w, h):
                 collapsed[t] += 1
@@ -786,6 +866,21 @@ class MageFlowDataset(Dataset):
                 f"{len(missing_cache)} (image, bucket) pair(s) have no cached latent (e.g. "
                 f"{shown}). Run latent caching for every tier "
                 f"({' '.join(str(t) for t in tiers)}) first."
+            )
+        if missing_captions:
+            if self._require_captions:
+                raise RuntimeError(
+                    f"{len(missing_captions)} image(s) in {root} have no .txt caption "
+                    f"(e.g. {missing_captions[:5]}). Add captions or set "
+                    f"dataset.allow_missing_captions = true to train them with an empty caption."
+                )
+            import warnings
+            warnings.warn(
+                f"{len(missing_captions)} image(s) in {root} have no .txt caption "
+                f"(e.g. {missing_captions[:5]}); they will train with an empty caption unless "
+                f"captions are added.",
+                UserWarning,
+                stacklevel=3,
             )
 
         self.tier_report = TierReport(
@@ -818,9 +913,14 @@ class MageFlowDataset(Dataset):
         if canvas is not None:
             return self._texture_sample(e, canvas, rng)
 
-        caption = (self.caption_variation_cache.caption(index, epoch, occurrence)
-                   if hasattr(self, "caption_variation_cache")
-                   else build_caption(e.tags, e.nl, self.config.caption, rng, e.moss))
+        if hasattr(self, "caption_variation_cache"):
+            visit = None
+            if self.weighted and occurrence is not None:
+                _, local_epoch = divmod(epoch, 1000003)
+                visit = self._weighted_prior_visits(index, local_epoch) + occurrence
+            caption = self.caption_variation_cache.caption(index, epoch, occurrence, visit=visit)
+        else:
+            caption = build_caption(e.tags, e.nl, self.config.caption, rng, e.moss)
         sample = {"caption": caption, "bucket": e.bucket, "path": str(e.path)}
         if self.masked:
             # An entry from an unmasked subset still carries a uniform mask, so every sample of a
@@ -845,19 +945,15 @@ class MageFlowDataset(Dataset):
         Always encodes live -- the crop is chosen per step from image content, so no cache can
         express it. That is the entire reason `source = "encode"` exists.
         """
-        from PIL import Image as _Image
-
         from .texture import crop_canvas, feather_mask
 
-        with _Image.open(e.path) as im:
-            img = im.convert("RGB")
+        img = open_rgb_image(e.path)
         crop, valid = crop_canvas(img, canvas, self.texture_cfg, rng)
         if crop is None:
-            # `oversize = "skip"` on an image that cannot hold the canvas. Returning a shape the
-            # batch cannot stack would be worse, so fall back to covering and say so once.
-            from .texture import TextureConfig
-            cover = TextureConfig(**{**self.texture_cfg.__dict__, "oversize": "cover"})
-            crop, valid = crop_canvas(img, canvas, cover, rng)
+            raise ValueError(
+                f"{e.path}: image {img.size[0]}x{img.size[1]} is smaller than texture canvas "
+                f"{canvas[0]}x{canvas[1]} under texture.oversize='skip'"
+            )
 
         cw, ch = canvas
         mask = feather_mask(ch // 16, cw // 16, self.texture_cfg, rng)
@@ -943,8 +1039,19 @@ class BucketBatchSampler(Sampler[list[int]]):
         self.seed = seed
         self.epoch = 0
 
-        self._by_tier = dict(batch_size) if isinstance(batch_size, dict) else None
-        self._flat = None if isinstance(batch_size, dict) else int(batch_size)
+        if isinstance(batch_size, dict):
+            if not batch_size:
+                raise ValueError("batch_size mapping must not be empty")
+            for k, v in batch_size.items():
+                if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                    raise ValueError(f"batch_size[{k!r}] must be a positive integer, got {v!r}")
+            self._by_tier = dict(batch_size)
+            self._flat = None
+        else:
+            if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+                raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+            self._by_tier = None
+            self._flat = int(batch_size)
 
         # `bucket_indices` stays keyed by bucket alone: it is what the trainer reads to size
         # `use_quantized_matmul` and to report the bucket table, and both want the whole dataset.
@@ -973,19 +1080,32 @@ class BucketBatchSampler(Sampler[list[int]]):
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
 
+    @property
+    def _split_by_texture(self) -> bool:
+        """Only split buckets by `texture_ok` when a texture curriculum phase is actually configured."""
+        curriculum = getattr(self, "curriculum", None)
+        if curriculum is None:
+            return False
+        phases = getattr(curriculum, "phases", None) or ()
+        return any(getattr(p, "mode", "fullres") == "texture" for p in phases)
+
     def _batches(self) -> list[list[int]]:
         rng = random.Random(self.seed + self.epoch)
         batches: list[list[int]] = []
-        # Grouped by (bucket, texture eligibility), not bucket alone. A batch gets ONE canvas, so a
-        # batch that mixed a texture-eligible entry with an exempt one could not honour both -- the
-        # exempt entry would either be cropped anyway or force the whole batch to fullres. Splitting
-        # here makes the guarantee structural: `__iter__` can read the flag off any member.
-        groups = self._groups
+        # Split by (bucket, texture eligibility) only when texture phases are active; otherwise
+        # keeping a bucket unified prevents small `texture=false` regularization subsets from being
+        # isolated into tiny batches that receive full optimizer updates.
+        split_texture = self._split_by_texture
         if getattr(self.dataset, 'weighted', False):
             groups = {}
             for i in self.dataset.epoch_indices(self.epoch):
                 e = self.dataset.entries[i]
-                groups.setdefault((e.bucket, e.texture_ok), []).append(i)
+                key = (e.bucket, e.texture_ok) if split_texture else (e.bucket, True)
+                groups.setdefault(key, []).append(i)
+        elif split_texture:
+            groups = self._groups
+        else:
+            groups = {(bucket, True): indices for bucket, indices in self.bucket_indices.items()}
         for (bucket, _), indices in groups.items():
             indices = list(indices)
             if self.shuffle:
@@ -1029,6 +1149,19 @@ class BucketBatchSampler(Sampler[list[int]]):
             batches + self.curriculum_batches_per_step - 1) // self.curriculum_batches_per_step
         self.curriculum_total_steps = max(
             1, total_steps if total_steps is not None else self.curriculum_steps_per_epoch * self.total_epochs)
+        if (
+            hasattr(self, "dataset")
+            and self._split_by_texture
+            and getattr(self.texture, "oversize", "pad") == "skip"
+        ):
+            actual = len(self._planned_batches())
+            self.curriculum_steps_per_epoch = (
+                actual + self.curriculum_batches_per_step - 1
+            ) // self.curriculum_batches_per_step
+            if total_steps is None:
+                self.curriculum_total_steps = max(
+                    1, self.curriculum_steps_per_epoch * self.total_epochs
+                )
 
     def _phase_for(self, batch_ordinal: int) -> object | None:
         if not getattr(self, "curriculum", None):
@@ -1039,23 +1172,49 @@ class BucketBatchSampler(Sampler[list[int]]):
                 + batch_ordinal // self.curriculum_batches_per_step)
         return self.curriculum.resolve(step / self.curriculum_total_steps)
 
+    def _planned_batches(self) -> list[tuple[list[int], object | None, tuple[int, int] | None]]:
+        """Deterministic list of `(batch_indices, phase, canvas)` for the current epoch.
+
+        Shared by `__len__()` and `__iter__()` so `texture.oversize == "skip"` filtering and empty-
+        batch drops always keep `len(sampler) == len(list(sampler))` and align `_phase_for` with
+        emitted batch ordinals.
+        """
+        rng = random.Random(self.seed + self.epoch)
+        planned: list[tuple[list[int], object | None, tuple[int, int] | None]] = []
+        raw_batches = self._batches()
+        skip_mode = (
+            self._split_by_texture
+            and getattr(getattr(self, "texture", None), "oversize", "pad") == "skip"
+        )
+        for batch in raw_batches:
+            if not batch:
+                continue
+            emitted_ordinal = len(planned)
+            phase = self._phase_for(emitted_ordinal)
+            canvas = None
+            # `_batches` guarantees the batch is homogeneous in `texture_ok` when texture phases
+            # are configured, so member 0 speaks for all of them. A `texture = false` subset
+            # therefore stays fullres -- captions intact -- no matter what the curriculum says.
+            if (phase is not None and getattr(phase, "mode", "fullres") == "texture"
+                    and self.dataset.entries[batch[0]].texture_ok):
+                if skip_mode:
+                    batch, canvas = self._select_skip_canvas(batch, rng)
+                    if not batch:
+                        continue
+                else:
+                    canvas = self._choose_canvas(batch, rng)
+            planned.append((batch, phase, canvas))
+        return planned
+
     def __iter__(self):
         # (index, epoch, phase, canvas): the dataset needs the epoch to seed its caption RNG, the
         # phase to know whether this is a texture crop, and the canvas so every sample in the
         # batch is the same shape. The canvas is drawn *here*, once per batch, for that reason --
         # drawing it per sample would produce a batch that cannot be stacked.
-        rng = random.Random(self.seed + self.epoch)
         visits = {}
-        for ordinal, batch in enumerate(self._batches()):
-            phase = self._phase_for(ordinal)
-            canvas = None
-            # `_batches` guarantees the batch is homogeneous in `texture_ok`, so member 0 speaks for
-            # all of them. A `texture = false` subset therefore stays fullres -- captions intact --
-            # no matter what the curriculum says.
-            if (phase is not None and getattr(phase, "mode", "fullres") == "texture"
-                    and self.dataset.entries[batch[0]].texture_ok):
-                canvas = self._choose_canvas(batch, rng)
-            if getattr(self.dataset, 'weighted', False):
+        weighted = getattr(self.dataset, "weighted", False)
+        for batch, phase, canvas in self._planned_batches():
+            if weighted:
                 samples = []
                 for i in batch:
                     occurrence = visits.get(i, 0)
@@ -1064,6 +1223,38 @@ class BucketBatchSampler(Sampler[list[int]]):
                 yield samples
             else:
                 yield [(i, self.epoch, phase, canvas) for i in batch]
+
+    def _entry_fits_canvas(self, index: int, canvas: tuple[int, int]) -> bool:
+        w, h = self.dataset.entries[index].source_size
+        return (w, h) == (0, 0) or (w >= canvas[0] and h >= canvas[1])
+
+    def _select_skip_canvas(
+        self, batch: list[int], rng: random.Random
+    ) -> tuple[list[int], tuple[int, int] | None]:
+        """Honor `texture.oversize == 'skip'` by excluding undersized entries for the chosen canvas."""
+        canvases = self.texture.canvases
+        if not getattr(self.texture, "fit_aware", True):
+            canvas = rng.choice(canvases)
+            kept = [i for i in batch if self._entry_fits_canvas(i, canvas)]
+            return kept, canvas
+        eligible = [i for i in batch if any(self._entry_fits_canvas(i, c) for c in canvases)]
+        if not eligible:
+            return [], None
+        sizes = [self.dataset.entries[i].source_size for i in eligible]
+        if any(s == (0, 0) for s in sizes):
+            canvas = rng.choice(canvases)
+            return [i for i in eligible if self._entry_fits_canvas(i, canvas)], canvas
+        w, h = min(s[0] for s in sizes), min(s[1] for s in sizes)
+        fits_all = fitting_canvases((w, h), canvases)
+        if fits_all:
+            return eligible, rng.choice(fits_all)
+        counts = [sum(1 for i in eligible if self._entry_fits_canvas(i, c)) for c in canvases]
+        best_count = max(counts)
+        if best_count <= 0:
+            return [], None
+        best_canvases = [c for c, cnt in zip(canvases, counts) if cnt == best_count]
+        canvas = rng.choice(best_canvases)
+        return [i for i in eligible if self._entry_fits_canvas(i, canvas)], canvas
 
     def _choose_canvas(self, batch: list[int], rng: random.Random) -> tuple[int, int]:
         """Pick the batch's canvas -- from those every image in it can hold, when possible.
@@ -1089,4 +1280,9 @@ class BucketBatchSampler(Sampler[list[int]]):
         return rng.choice(fits or canvases)
 
     def __len__(self) -> int:
+        if (
+            self._split_by_texture
+            and getattr(getattr(self, "texture", None), "oversize", "pad") == "skip"
+        ):
+            return len(self._planned_batches())
         return len(self._batches())

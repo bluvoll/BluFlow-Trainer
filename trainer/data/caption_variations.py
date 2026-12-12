@@ -1,8 +1,10 @@
 """Persistent caption slots with exact embedding deduplication and bounded reads."""
 
+import functools
 import hashlib
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -33,20 +35,38 @@ def digest(value):
 
 def _encoder_fingerprint_payload(cfg):
     root = Path(cfg.train.model_path)
-    files = []
-    overrides = any(getattr(cfg.train, k, None) for k in ("text_encoder_path", "tokenizer_path"))
-    if overrides:
-        from ..modeling.loader import ASSETS, text_sources
+    from ..modeling.loader import resolve_model_family
+    family = resolve_model_family(root, getattr(cfg.train, "model_family", "auto"))
 
-        if getattr(cfg.train, 'model_family', None) == 'moss_image':
-            from ..modeling.moss_loader import component_config, text_sources as moss_text_sources
-            sources = list(moss_text_sources(root, cfg.train.text_encoder_path, cfg.train.tokenizer_path))
-        else:
-            sources = list(text_sources(root, getattr(cfg.train, "text_encoder_path", None),
-                                        getattr(cfg.train, "tokenizer_path", None)))
+    files = []
+    text_encoder_path = getattr(cfg.train, "text_encoder_path", None)
+    tokenizer_path = getattr(cfg.train, "tokenizer_path", None)
+    overrides = any((text_encoder_path, tokenizer_path))
+    if family == "moss_image":
+        from ..modeling.moss_loader import (
+            ASSETS as MOSS_ASSETS,
+            component_config,
+            text_sources as moss_text_sources,
+        )
+        sources = list(moss_text_sources(root, text_encoder_path, tokenizer_path))
+        if not tokenizer_path:
+            tok_dir = sources[1]
+            if (
+                tok_dir.is_dir()
+                and tok_dir != MOSS_ASSETS
+                and not any(
+                    (tok_dir / name).is_file()
+                    for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json")
+                )
+            ):
+                sources[1] = MOSS_ASSETS
         if sources[0].is_file():
-            sources.append(component_config(root, 'text_encoder') if getattr(cfg.train, "model_family", None) == "moss_image"
-                           else ASSETS / "qwen3vl4b/config.json")
+            sources.append(component_config(root, "text_encoder"))
+    elif overrides:
+        from ..modeling.loader import ASSETS, text_sources
+        sources = list(text_sources(root, text_encoder_path, tokenizer_path))
+        if sources[0].is_file():
+            sources.append(ASSETS / "qwen3vl4b/config.json")
     else:
         # Preserve existing cache keys for the original directory loading method.
         sources = [root / folder for folder in ("text_encoder", "tokenizer")]
@@ -82,12 +102,11 @@ def _encoder_fingerprint_payload(cfg):
         quant=quant_payload,
     )
 
-    from ..modeling.loader import resolve_model_family
-    if resolve_model_family(root, getattr(cfg.train, "model_family", "auto")) == 'flux3':
+    if family == 'flux3':
         from ..modeling.flux3_loader import TEXT_TEMPLATE, TEXT_LAYERS
         payload.update(model_family='flux3', template=TEXT_TEMPLATE, layers=TEXT_LAYERS,
                        padding_multiple=80, padding_cap="max_text_tokens", final_norm="encoder_last_layer", padding_positions=1)
-    if resolve_model_family(root, getattr(cfg.train, "model_family", "auto")) == 'moss_image':
+    if family == 'moss_image':
         from ..modeling.moss_loader import TEXT_TEMPLATE_VERSION
         payload.update(model_family='moss_image', template=TEXT_TEMPLATE_VERSION,
                        layers='last_hidden_state', padding='individual_unpadded')
@@ -144,6 +163,24 @@ def encoder_fingerprint(cfg, cache_path=None):
         (count, key == canonical, key) for key, count in namespaces if key in compatible
     ]
     return max(matches)[2] if matches else canonical
+
+
+@functools.lru_cache(maxsize=64)
+def _low_discrepancy_order(n: int) -> tuple[int, ...]:
+    """Deterministic van der Corput permutation of 0..n-1 with maximal spacing."""
+    if n <= 1:
+        return (0,) if n == 1 else ()
+    bits = (n - 1).bit_length()
+    order = []
+    for k in range(1 << bits):
+        rev = 0
+        v = k
+        for _ in range(bits):
+            rev = (rev << 1) | (v & 1)
+            v >>= 1
+        if rev < n:
+            order.append(rev)
+    return tuple(order)
 
 
 class CaptionVariationCache:
@@ -203,7 +240,12 @@ class CaptionVariationCache:
             identity = (str(entry.path.parent.resolve()), stem, entry.tags, entry.nl)
             moss = getattr(entry, "moss", None)
             if moss is None:
-                pool = digest((identity, asdict(legacy), seed, "caption-slots-v1"))
+                sig = (identity, asdict(legacy), seed, "caption-slots-v1")
+                if legacy.nl_shuffle_sentences:
+                    sig += ("nl-sentence-shuffle-v2",)
+                if legacy.protected_tags:
+                    sig += ("protected-tags-v2",)
+                pool = digest(sig)
                 sampling = pool
             else:
                 # A layout changes with the crop. Draw the same caption variant and tag
@@ -212,6 +254,8 @@ class CaptionVariationCache:
                 signature = (sampling, asdict(aug), moss)
                 if aug.nl_shuffle_sentences:
                     signature += ("moss-prose-shuffle-v1",)
+                if aug.protected_tags:
+                    signature += ("protected-tags-v2",)
                 pool = digest(signature)
                 self.sampling_pools[pool] = sampling
             ordinal = totals.get(sampling, 0)
@@ -325,26 +369,56 @@ class CaptionVariationCache:
             db.commit()
             db.close()
 
-    def caption(self, index, epoch, occurrence=None):
+    def caption(self, index, epoch, occurrence=None, *, visit=None):
         pool, ordinal = self.indices[index]
         sampling = self.sampling_pools.get(pool, pool)
-        if occurrence is not None:
-            # Pair epoch and within-epoch appearance without colliding with another visit.
-            epoch = (epoch + occurrence) * (epoch + occurrence + 1) // 2 + occurrence
-        visit = epoch * self.totals[sampling] + ordinal
-        cycle, offset = divmod(visit, self.count)
-        # Affine permutation is O(1) space/time and visits each slot once per cycle.
-        import math
+        totals = self.totals[sampling]
+        count = self.count
+        stage, local_epoch = divmod(epoch, 1000003)
 
-        rng = random.Random(digest((self.seed, sampling, cycle)))
-        a = rng.randrange(1, self.count + 1)
-        while math.gcd(a, self.count) != 1:
-            a = a % self.count + 1
-        slot = (a * offset + rng.randrange(self.count)) % self.count
-        if (
-            random.Random(digest((sampling, epoch, ordinal, "dropout"))).random()
-            < self.dropout
-        ):
+        # Partition each cycle cleanly across ordinals so both multi-tier non-staged runs AND
+        # single-tier staged runs visit every slot without stride-induced cycle skipping.
+        if totals <= count:
+            ord_cycle = 0
+            block_start = (ordinal * count) // totals
+        else:
+            ord_cycle, block_start = divmod(ordinal, count)
+
+        if visit is not None:
+            vis_cycle, vis_off = divmod(visit, count)
+            offset = (block_start + vis_off) % count
+            cycle_key = (
+                vis_cycle
+                if stage == 0 and ord_cycle == 0
+                else (stage, vis_cycle, ord_cycle)
+            )
+        else:
+            if occurrence is None:
+                occ_cycle = 0
+                occ_shift = 0
+            else:
+                occ_cycle, occ_rem = divmod(occurrence, count)
+                occ_shift = _low_discrepancy_order(count)[occ_rem]
+            ep_cycle, ep_off = divmod(local_epoch, count)
+            offset = (block_start + ep_off + occ_shift) % count
+            cycle_key = (
+                ep_cycle
+                if stage == 0 and ord_cycle == 0 and occ_cycle == 0
+                else (stage, ep_cycle, ord_cycle, occ_cycle)
+            )
+
+        # Affine permutation is O(1) space/time and visits each slot once per cycle.
+        rng = random.Random(digest((self.seed, sampling, cycle_key)))
+        a = rng.randrange(1, count + 1)
+        while math.gcd(a, count) != 1:
+            a = a % count + 1
+        slot = (a * offset + rng.randrange(count)) % count
+        drop_key = (
+            (sampling, epoch, ordinal, "dropout")
+            if occurrence is None
+            else (sampling, epoch, ordinal, occurrence, "dropout")
+        )
+        if random.Random(digest(drop_key)).random() < self.dropout:
             return ""
         row = (
             self.reader()

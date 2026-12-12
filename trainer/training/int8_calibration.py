@@ -158,11 +158,17 @@ def write_profile(path, data):
             handle.unlink(missing_ok=True)
 
 
+def _clear_device_tile_cache(index: int) -> None:
+    for key in [k for k in _TILE_CACHE if k[0] == index]:
+        _TILE_CACHE.pop(key, None)
+
+
 def activate(device, profile):
     import torch
     device = torch.device(device)
-    _ACTIVE[device.index if device.index is not None else torch.cuda.current_device()] = profile
-    _TILE_CACHE.clear()
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    _ACTIVE[index] = profile
+    _clear_device_tile_cache(index)
 
 
 def has_profile(device):
@@ -183,15 +189,15 @@ def select_tile(device, m, n, k, contiguous):
     import torch
     if device.type != 'cuda':
         return None
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    key = (index, m, n, k, contiguous)
-    if key in _TILE_CACHE and not has_kernel_overrides():
-        return _TILE_CACHE[key]
     if has_kernel_overrides():
         return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
     profile = _ACTIVE.get(index)
     if not profile:
         return None
+    key = (index, m, n, k, contiguous)
+    if key in _TILE_CACHE:
+        return _TILE_CACHE[key]
     entries = [e for e in profile['entries'] if (e['n'], e['k'], e['contiguous']) == (n, k, contiguous)]
     tile = min(entries, key=lambda e: abs(math.log2(max(m, 1) / e['m'])))['tile'] if entries else None
     _TILE_CACHE[key] = tile
@@ -261,7 +267,8 @@ def _measure(fn, device):
     graph = None
     if torch.cuda.memory.get_allocator_backend() != 'cudaMallocAsync':
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        capture_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.graph(graph, stream=capture_stream):
             for _ in range(repeats):
                 out = fn()
         graph.replay()
@@ -377,6 +384,7 @@ def _prepare(device, shapes, *, mode='auto', force=False, root=None, tokens=TOKE
         raise ValueError('INT8 calibration currently supports NVIDIA CUDA only')
     index = device.index if device.index is not None else torch.cuda.current_device()
     _ACTIVE.pop(index, None)
+    _clear_device_tile_cache(index)
     if mode == 'off' and not force:
         return None
     if has_kernel_overrides() or not kernel_wrappers.use_triton_scaled_mm:

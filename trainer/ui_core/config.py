@@ -135,6 +135,12 @@ def normalize(flat, previous=None):
             for k, v in QUANT_PRESETS.get(value.get("quant.preset"), {}).items()
         }
     )
+    if previous is not None and value.get("quant.mode") == "training":
+        if (
+            previous.get("quant.mode") != "training"
+            or previous.get("quant.preset") in QUANT_PRESETS
+        ):
+            value["quant.use_stochastic_rounding"] = True
     if value.get("flow.timestep_sample_method") == "moss":
         value.update(
             {
@@ -146,10 +152,14 @@ def normalize(flat, previous=None):
         )
     elif value.get("flow.flux_shift") and not value.get("flow.cabal_shift") and not value.get("flow.res_shift"):
         value["flow.shift"] = None
-    if not value.get("train.pack_resolutions") or value.get("resolution_schedule.enabled"):
+    if (
+        previous is not None
+        and previous.get("train.pack_resolutions")
+        and not value.get("train.pack_resolutions")
+    ):
         value["train.pack_mode"] = "samples"
         value["train.pack_token_budget"] = 8576
-    elif value.get("train.pack_mode", "samples") != "tokens":
+    if value.get("train.pack_mode", "samples") != "tokens":
         value["train.pack_token_budget"] = 8576
     if not value.get("train.resume_from"):
         value["train.resume_mode"] = "exact"
@@ -171,7 +181,7 @@ def normalize(flat, previous=None):
         and value.get("quant.use_quantized_matmul") is True
     ):
         value["quant.use_hadamard"] = False
-    if value.get("train.model_family") != "moss_image":
+    if (value.get("train.model_family") or "auto") not in ("auto", "moss_image"):
         value["train.moss_checkpoint_inside_compile"] = False
         value["train.moss_qkv_format"] = "auto"
     if value.get("dataset.subsets"):
@@ -179,7 +189,15 @@ def normalize(flat, previous=None):
         value["dataset.mask_path"] = None
     for key in ("train.batch_size",):
         if isinstance(value.get(key), dict):
-            value[key] = {int(k): v for k, v in value[key].items()}
+            normalized_bs = {}
+            for k, v in value[key].items():
+                if isinstance(k, str):
+                    s = k.strip()
+                    if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+                        normalized_bs[int(s)] = v
+                        continue
+                normalized_bs[k] = v
+            value[key] = normalized_bs
     return value
 
 
@@ -283,7 +301,7 @@ def evaluate(flat, processes=1, show_experimental=False, latent_h=64, latent_w=6
     }
     try:
         block_lr_preview = dict(multipliers=BlockLRConfig(**block_lr_settings).expanded(), error="")
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         block_lr_preview = dict(multipliers=None, error=str(exc))
     experiments = show_experimental or any(
         flat.get(k)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import replace
 
 import torch
@@ -23,15 +24,62 @@ def _strip(groups: list[dict]) -> list[dict]:
     return [{k: v for k, v in g.items() if k not in _BOOKKEEPING_KEYS} for g in groups]
 
 
-def build_optimizer(
+def _validate_optimizer_precision_and_options(groups: list[dict], cfg: OptimizerConfig) -> None:
+    kind = cfg.kind.lower()
+    spec = OPTIMIZERS.get(kind)
+    if spec is not None and spec.eps is None and cfg.eps is not None:
+        raise ValueError(
+            f"optimizer.eps is not supported by {kind!r}; omit optimizer.eps for this optimizer"
+        )
+
+    params = [p for g in groups for p in g["params"]]
+    has_fp16 = any(p.dtype == torch.float16 for p in params)
+    has_bf16 = any(p.dtype == torch.bfloat16 for p in params)
+    has_sdnq_tensor = any(hasattr(p, "sdnq_dequantizer") for p in params)
+
+    if kind == "adamw":
+        if has_fp16:
+            raise ValueError(
+                "Plain torch.optim.AdamW does not support FP16 trainable parameters "
+                "(eps=1e-8 rounds to 0 in FP16 and produces NaN/Inf on step 1). "
+                "Use BF16/FP32 parameters or an Optimi/SDNQ optimizer."
+            )
+        if has_sdnq_tensor:
+            raise ValueError(
+                "Plain torch.optim.AdamW does not support SDNQ training tensors; "
+                "use an SDNQ optimizer such as 'adamw8bit' or 'adafactor'."
+            )
+        if has_bf16:
+            warnings.warn(
+                "Using stock torch.optim.AdamW with BF16 trainable parameters has no "
+                "Kahan summation or stochastic rounding; small updates (e.g. low LR or "
+                "block_lr multipliers) can silently round to zero. Consider 'optimi_adamw' "
+                "(kahan_sum='auto') or an SDNQ optimizer (e.g. 'adamw8bit').",
+                UserWarning,
+                stacklevel=3,
+            )
+    elif kind == "optimi_adan" and has_bf16 and cfg.kahan_sum is False:
+        warnings.warn(
+            "Using optimi_adan with BF16 trainable parameters and kahan_sum=False can "
+            "silently discard small updates due to BF16 rounding. Set "
+            "optimizer.kahan_sum=true or 'auto' for BF16 training.",
+            UserWarning,
+            stacklevel=3,
+        )
+    elif kind == "optimi_ranger" and has_bf16 and cfg.kahan_sum in (True, "auto", None):
+        warnings.warn(
+            "Using optimi_ranger with BF16 Kahan summation hits an upstream Lookahead "
+            "Kahan residual bug that doubles slow-weight residual displacement. "
+            "Prefer 'optimi_adamw' or FP32 trainable parameters.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _build_single_optimizer(
     groups: list[dict],
     cfg: OptimizerConfig,
-    param_order: list[torch.nn.Parameter] | None = None,
 ) -> torch.optim.Optimizer:
-    if cfg.fused_optimizer_groups > 0:
-        from .fused_optim import FusedOptimizerGroups
-        return FusedOptimizerGroups(groups, cfg, param_order=param_order)
-
     kind = cfg.kind.lower()
     clean = _strip(groups)
 
@@ -113,6 +161,18 @@ def build_optimizer(
         from .sdnq_compat import migrate_optimizer_state
         optimizer.register_load_state_dict_pre_hook(migrate_optimizer_state)
     return optimizer
+
+
+def build_optimizer(
+    groups: list[dict],
+    cfg: OptimizerConfig,
+    param_order: list[torch.nn.Parameter] | None = None,
+) -> torch.optim.Optimizer:
+    _validate_optimizer_precision_and_options(groups, cfg)
+    if cfg.fused_optimizer_groups > 0:
+        from .fused_optim import FusedOptimizerGroups
+        return FusedOptimizerGroups(groups, cfg, param_order=param_order, _validated=True)
+    return _build_single_optimizer(groups, cfg)
 
 
 def _release_state_dict(optimizer, state_dict):

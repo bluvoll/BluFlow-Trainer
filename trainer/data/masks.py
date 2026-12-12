@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 MASK_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 LATENT_SCALE = 16
@@ -89,19 +89,29 @@ def feather_mask(mask: np.ndarray, px: float) -> np.ndarray:
 
 
 def _open_mask_float_image(path: str | Path) -> Image.Image:
-    """Load a mask image as float32 luminance in [0, 1], handling 16-bit and alpha-masked PNGs."""
+    """Load a mask image as float32 luminance in [0, 1], handling EXIF, 16-bit and transparent PNGs."""
     with Image.open(path) as im:
+        try:
+            if im.getexif().get(0x0112, 1) != 1:
+                im = ImageOps.exif_transpose(im)
+        except Exception:
+            pass
         if im.mode in ("I;16", "I;16B", "I;16L", "I;16N"):
             arr = np.asarray(im, dtype=np.float32) / 65535.0
             return Image.fromarray(np.clip(arr, 0.0, 1.0), mode="F")
         if im.mode == "I":
             arr = np.asarray(im, dtype=np.float32)
-            scale = 65535.0 if arr.max() > 255.0 else 255.0
+            scale = 65535.0 if (im.format == "PNG" or arr.max() > 255.0) else 255.0
             return Image.fromarray(np.clip(arr / scale, 0.0, 1.0), mode="F")
         if im.mode == "F":
             arr = np.asarray(im, dtype=np.float32)
             return Image.fromarray(np.clip(arr, 0.0, 1.0), mode="F")
-        if im.mode in ("RGBA", "LA", "PA"):
+        has_alpha = (
+            im.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+            or bool(getattr(im, "has_transparency_data", False))
+            or "transparency" in im.info
+        )
+        if has_alpha:
             rgba = im.convert("RGBA")
             bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
             gray = Image.alpha_composite(bg, rgba).convert("L")

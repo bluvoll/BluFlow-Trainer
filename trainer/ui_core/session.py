@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from .config import bridge, descriptors, normalize, evaluate
@@ -92,6 +92,7 @@ class Session:
         self.storage = tempfile.TemporaryDirectory(prefix="bluflow-desktop-")
         self.entries: list[QueueEntry] = []
         self.next_id = 0
+        self._run_seq = 0
         self.reservations = {}
         self.busy = False
         self.queue_active = False
@@ -478,6 +479,69 @@ class Session:
             for p in self._paths(flat)
         ]
 
+    def _write_run_snapshot(self, flat) -> tuple[Path, str]:
+        with self.lock:
+            self._run_seq += 1
+            seq = self._run_seq
+        snapshot = Path(self.storage.name) / f"run-{seq:04d}-{time.time_ns()}.toml"
+        bridge.write_toml(snapshot, flat)
+        data = snapshot.read_bytes()
+        return snapshot, hashlib.sha256(data).hexdigest()
+
+    def _check_encode_captions(self, flat):
+        if flat.get("dataset.source") != "encode" or captions_optional(flat):
+            return
+        from ..data.cache import CACHE_SUFFIX
+        from ..data.caption import CaptionConfig, LEGACY_VARIANTS
+        from ..data.dataset import IMAGE_EXTENSIONS
+
+        restored = bridge._restore_imported_caption(flat)
+        caption_cfg = CaptionConfig(
+            caption_mode=restored.get("dataset.caption.caption_mode") or "tags",
+            mixed_weights=restored.get("dataset.caption.mixed_weights"),
+        )
+        uses_legacy_nl = any(
+            caption_cfg.uses(v) for v in LEGACY_VARIANTS if v != "tags"
+        )
+        missing_by_dir = []
+        for path_str in self._paths(flat):
+            root = Path(path_str)
+            if not root.is_dir():
+                continue
+            images = sorted(
+                p
+                for p in root.iterdir()
+                if p.is_file()
+                and p.suffix.lower() in IMAGE_EXTENSIONS
+                and not p.name.endswith(CACHE_SUFFIX)
+            )
+            missing = []
+            for p in images:
+                has_txt = p.with_suffix(".txt").is_file()
+                if has_txt:
+                    continue
+                has_nl = p.with_name(p.stem + "_nl.txt").is_file()
+                has_moss = p.with_name(p.stem + "_moss.json").is_file()
+                if caption_cfg.uses("tags"):
+                    ok = False
+                elif caption_cfg.uses_moss:
+                    ok = has_moss and (not uses_legacy_nl or has_nl)
+                else:
+                    ok = has_nl
+                if not ok:
+                    missing.append(p.name)
+            if missing:
+                missing_by_dir.append((root, missing))
+        if missing_by_dir:
+            root, missing = missing_by_dir[0]
+            total = sum(len(m) for _, m in missing_by_dir)
+            sample = ", ".join(missing[:3])
+            raise ValueError(
+                f"{total} image(s) have no caption sidecar for dataset.source='encode' "
+                f"(e.g. {sample} in {root}). Add caption files or enable "
+                f"dataset.allow_missing_captions."
+            )
+
     def _prepare_entry(self, entry):
         if (
             hashlib.sha256(Path(entry.snapshot).read_bytes()).hexdigest()
@@ -491,6 +555,7 @@ class Session:
         cfg = load_config(entry.snapshot)
         flat = bridge.flatten(asdict(cfg))
         self.check(flat)
+        self._check_encode_captions(flat)
         destination = self._destination(flat)
         owner = self.reservations.get(destination)
         if (
@@ -511,6 +576,7 @@ class Session:
         flat = copy.deepcopy(self.flat)
         if action == "train":
             self.check(flat)
+            self._check_encode_captions(flat)
             if self.entries and not confirmed:
                 return dict(
                     confirm="queue",
@@ -520,16 +586,17 @@ class Session:
                 saved = self.save(overwrite=overwrite)
                 if saved.get("confirm"):
                     return saved
-                path = saved["path"]
-            else:
-                path = Path(self.storage.name) / f"run-{time.time_ns()}.toml"
-                bridge.write_toml(path, flat)
+            snapshot, digest = self._write_run_snapshot(flat)
             cache = [] if flat.get("dataset.source") == "encode" else self.cache_jobs(flat)
-            jobs = (
-                toolchain_jobs(path)
+            steps = (
+                toolchain_jobs(snapshot)
                 + cache
-                + [Job(train_launch(path, len(self.selected)), training=True)]
+                + [Job(train_launch(snapshot, len(self.selected)), training=True)]
             )
+            jobs = [
+                replace(job, config_path=snapshot, config_digest=digest)
+                for job in steps
+            ]
         elif action in ("cache", "dry-run"):
             jobs = self.cache_jobs(flat, action == "dry-run")
         elif action == "audit":
@@ -657,6 +724,16 @@ class Session:
             ):
                 raise ValueError(
                     "Queued snapshot was modified; remove it and add the config again."
+                )
+            if (
+                not entry
+                and job.config_path is not None
+                and job.config_digest is not None
+                and hashlib.sha256(Path(job.config_path).read_bytes()).hexdigest()
+                != job.config_digest
+            ):
+                raise ValueError(
+                    "Run snapshot was modified before launch; start the run again."
                 )
             with self.lock:
                 if entry:

@@ -1,9 +1,34 @@
 """Standalone FLUX.2 VAE loading, including original LDM safetensors exports."""
 
+import math
 from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+
+
+def _validate_flux2_vae_bn(vae, source: Path) -> None:
+    bn = getattr(vae, "bn", None)
+    if bn is None:
+        raise ValueError(f"{source}: FLUX.2 VAE is missing batch-norm normalization statistics (`bn`)")
+    mean = getattr(bn, "running_mean", None)
+    var = getattr(bn, "running_var", None)
+    if not isinstance(mean, torch.Tensor) or not isinstance(var, torch.Tensor):
+        raise ValueError(f"{source}: FLUX.2 VAE `bn` must provide running_mean and running_var tensors")
+    if tuple(mean.shape) != (128,) or tuple(var.shape) != (128,):
+        raise ValueError(
+            f"{source}: FLUX.2 VAE `bn` stats must have shape (128,), "
+            f"got running_mean={tuple(mean.shape)}, running_var={tuple(var.shape)}"
+        )
+    if not bool(torch.isfinite(mean).all()):
+        raise ValueError(f"{source}: FLUX.2 VAE `bn.running_mean` contains non-finite values")
+    if not bool(torch.isfinite(var).all()) or not bool((var > 0).all()):
+        raise ValueError(
+            f"{source}: FLUX.2 VAE `bn.running_var` must be finite and strictly positive"
+        )
+    eps = getattr(bn, "eps", None)
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps < 0:
+        raise ValueError(f"{source}: FLUX.2 VAE `bn.eps` must be finite and nonnegative, got {eps!r}")
 
 
 def load_flux2_vae(source, dtype=torch.float32):
@@ -12,9 +37,25 @@ def load_flux2_vae(source, dtype=torch.float32):
 
     source = Path(source)
     if source.is_dir():
-        return AutoencoderKLFlux2.from_pretrained(
-            source, torch_dtype=dtype, local_files_only=True
+        vae, info = AutoencoderKLFlux2.from_pretrained(
+            source, torch_dtype=dtype, local_files_only=True, output_loading_info=True
         )
+        missing = list(info.get("missing_keys") or [])
+        critical_missing = [
+            k for k in missing if k.startswith(("encoder.", "quant_conv.", "bn."))
+        ]
+        if critical_missing:
+            raise ValueError(
+                f"{source}: incomplete FLUX.2 VAE directory; missing required encoder/bn keys: "
+                f"{critical_missing[:8]}"
+            )
+        mismatched = list(info.get("mismatched_keys") or [])
+        if mismatched:
+            raise ValueError(
+                f"{source}: FLUX.2 VAE directory has mismatched keys: {mismatched[:8]}"
+            )
+        _validate_flux2_vae_bn(vae, source)
+        return vae
     state = load_file(str(source))
     state = {
         k.removeprefix("first_stage_model.").removeprefix("module."): v
@@ -61,4 +102,6 @@ def load_flux2_vae(source, dtype=torch.float32):
     with torch.device("meta"):
         vae = AutoencoderKLFlux2(**config)
     vae.load_state_dict(state, strict=True, assign=True)
-    return vae.to(dtype=dtype)
+    vae = vae.to(dtype=dtype)
+    _validate_flux2_vae_bn(vae, source)
+    return vae

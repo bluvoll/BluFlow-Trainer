@@ -13,7 +13,34 @@ from torch.utils.checkpoint import checkpoint
 from trainer.training.activation_offload import (
     checkpoint_with_offload, configure_activation_offload,
 )
-from trainer.training.frozen_matmul import apply_shared_frozen_qkv
+from trainer.training.frozen_matmul import (
+    apply_shared_frozen_qkv,
+    apply_sm89_frozen_ffn,
+    apply_sm89_frozen_linear,
+)
+try:
+    from trainer.training.sm89_kernels import (
+        apply_sm89_adaln_qkv,
+        apply_sm89_post_attn_ffn,
+        apply_sm89_res_gate,
+        apply_sm89_rmsnorm_adaln,
+        sm89_kernels_enabled,
+    )
+except ImportError:
+    def sm89_kernels_enabled(_device) -> bool:
+        return False
+
+    def apply_sm89_adaln_qkv(*_args, **_kwargs):
+        return None
+
+    def apply_sm89_post_attn_ffn(*_args, **_kwargs):
+        return None
+
+    def apply_sm89_res_gate(*_args, **_kwargs):
+        raise RuntimeError("SM89 Triton kernels require Triton to be installed")
+
+    def apply_sm89_rmsnorm_adaln(*_args, **_kwargs):
+        raise RuntimeError("SM89 Triton kernels require Triton to be installed")
 
 
 class _RMSNorm(nn.Module):
@@ -130,9 +157,49 @@ class _Block(nn.Module):
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
 
     def forward(self, x, rope, modulation, packed):
+        dtype = x.dtype
+        if isinstance(modulation, tuple):
+            mod_c, sid = modulation
+            qkv = apply_sm89_adaln_qkv(
+                self.norm1.weight,
+                self.proj["q"], self.proj["k"], self.proj["v"],
+                x, mod_c, sid,
+            )
+            if qkv is not None:
+                q_raw, k_raw, v_raw = qkv
+            else:
+                y = apply_sm89_rmsnorm_adaln(x, self.norm1.weight, mod_c, sid, 0, 1)
+                qkv = apply_shared_frozen_qkv(self.proj["q"], self.proj["k"], self.proj["v"], y)
+                if qkv is not None:
+                    q_raw, k_raw, v_raw = qkv
+                else:
+                    q_raw, k_raw, v_raw = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
+            q = self.q_norm(q_raw.unflatten(-1, (self.heads, -1))).flatten(2)
+            k = self.k_norm(k_raw.unflatten(-1, (self.heads, -1))).flatten(2)
+            attn_out = _attention(q, k, v_raw, rope, self.heads, packed)
+            o_out = apply_sm89_frozen_linear(self.proj["o"], attn_out)
+            if o_out is None:
+                o_out = self.proj["o"](attn_out)
+            x_out = apply_sm89_post_attn_ffn(
+                self.norm2.weight,
+                self.proj["ffn_up_gate"], self.proj["ffn_down"],
+                x, o_out, mod_c, sid,
+            )
+            if x_out is not None:
+                return x_out
+            x = apply_sm89_res_gate(x, o_out, mod_c, sid, 2)
+            y = apply_sm89_rmsnorm_adaln(x, self.norm2.weight, mod_c, sid, 3, 4)
+            ug_out = apply_sm89_frozen_linear(self.proj["ffn_up_gate"], y)
+            if ug_out is None:
+                ug_out = self.proj["ffn_up_gate"](y)
+            hidden, gate = ug_out.chunk(2, -1)
+            s_out = _situ(hidden, gate)
+            ffn_out = apply_sm89_frozen_linear(self.proj["ffn_down"], s_out)
+            if ffn_out is None:
+                ffn_out = self.proj["ffn_down"](s_out)
+            return apply_sm89_res_gate(x, ffn_out, mod_c, sid, 5)
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         y = self.norm1(x) * (1 + scale_a) + shift_a
-        dtype = x.dtype
         y = y.to(dtype)
         qkv = apply_shared_frozen_qkv(self.proj["q"], self.proj["k"], self.proj["v"], y)
         if qkv is not None:
@@ -141,16 +208,25 @@ class _Block(nn.Module):
             q_raw, k_raw, v_raw = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
         q = self.q_norm(q_raw.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k_raw.unflatten(-1, (self.heads, -1))).flatten(2)
-        x = (
-            x
-            + self.proj["o"](
-                _attention(q, k, v_raw, rope, self.heads, packed)
-            )
-            * gate_a
+        attn_out = _attention(q, k, v_raw, rope, self.heads, packed)
+        o_out = apply_sm89_frozen_linear(self.proj["o"], attn_out)
+        if o_out is None:
+            o_out = self.proj["o"](attn_out)
+        x = x + o_out * gate_a
+        y = (self.norm2(x) * (1 + scale_f) + shift_f).to(dtype)
+        ffn_out = apply_sm89_frozen_ffn(
+            self.proj["ffn_up_gate"], self.proj["ffn_down"], y
         )
-        y = self.norm2(x) * (1 + scale_f) + shift_f
-        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
-        return x + self.proj["ffn_down"](_situ(hidden, gate)) * gate_f
+        if ffn_out is None:
+            ug_out = apply_sm89_frozen_linear(self.proj["ffn_up_gate"], y)
+            if ug_out is None:
+                ug_out = self.proj["ffn_up_gate"](y)
+            hidden, gate = ug_out.chunk(2, -1)
+            s_out = _situ(hidden, gate)
+            ffn_out = apply_sm89_frozen_linear(self.proj["ffn_down"], s_out)
+            if ffn_out is None:
+                ffn_out = self.proj["ffn_down"](s_out)
+        return x + ffn_out * gate_f
 
 
 def _checkpointed_block_forward(block, *args):
@@ -390,13 +466,29 @@ class MOSSImage(nn.Module):
             ],
             1,
         )
-        modulation = torch.cat(
-            [
-                mod[i : i + 1, :, None, :].expand(1, 6, n, -1)
-                for i, n in enumerate(lengths)
-            ],
-            2,
-        )
+        if (
+            x.dtype == torch.bfloat16
+            and not mod.requires_grad
+            and sm89_kernels_enabled(x.device)
+            and not any(
+                b.norm1.weight.requires_grad or b.norm2.weight.requires_grad
+                for b in self.layers
+            )
+        ):
+            mod_c = mod.to(x.dtype).contiguous()
+            sid = torch.repeat_interleave(
+                torch.arange(len(lengths), device=x.device, dtype=torch.int32),
+                torch.tensor(lengths, device=x.device, dtype=torch.int64),
+            )
+            modulation = (mod_c, sid)
+        else:
+            modulation = torch.cat(
+                [
+                    mod[i : i + 1, :, None, :].expand(1, 6, n, -1)
+                    for i, n in enumerate(lengths)
+                ],
+                2,
+            )
         rope = torch.cat(ropes, 1)
         jp = packed(lengths)
         for i, block in enumerate(self.layers):

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 
 from dataclasses import dataclass, field, replace
+import math
+import warnings
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 _ADALN_ALL = ["img_mod", "txt_mod"]
 _ADALN_FIRST_BLOCK = [
     "transformer_blocks.0.img_mod.1.weight",
     "transformer_blocks.0.txt_mod.1.weight",
 ]
-_MLP_DOWN_ALL = ["*.img_mlp.net.2.weight", "*.txt_mlp.net.2.weight"]
+_MLP_DOWN_ALL = ["*.img_mlp.net.2.weight", "*.txt_mlp.net.2.weight", "ffn_down"]
 _HIGH_PRECISION = [
     "region_interface",
     "time_text_embed",
@@ -77,11 +80,34 @@ class QuantConfig:
             raise ValueError(
                 f"unknown skip_policy: {self.skip_policy!r} (expected {SKIP_POLICIES})"
             )
-        if self.use_quantized_matmul not in (True, False, "auto"):
+        if not (isinstance(self.use_quantized_matmul, bool) or self.use_quantized_matmul == "auto"):
             raise ValueError(
                 f'use_quantized_matmul must be true, false, or "auto", '
                 f"got {self.use_quantized_matmul!r}"
             )
+        if not isinstance(self.use_hadamard, bool):
+            raise ValueError(f"use_hadamard must be a bool, got {self.use_hadamard!r}")
+        if not isinstance(self.use_stochastic_rounding, bool):
+            raise ValueError(
+                f"use_stochastic_rounding must be a bool, got {self.use_stochastic_rounding!r}"
+            )
+        if not isinstance(self.quantize_text_encoder, bool):
+            raise ValueError(
+                f"quantize_text_encoder must be a bool, got {self.quantize_text_encoder!r}"
+            )
+        if not isinstance(self.group_size, int) or isinstance(self.group_size, bool):
+            raise ValueError(f"group_size must be an int, got {self.group_size!r}")
+        if self.dynamic_loss_threshold is not None:
+            if (
+                isinstance(self.dynamic_loss_threshold, bool)
+                or not isinstance(self.dynamic_loss_threshold, (int, float))
+                or not math.isfinite(self.dynamic_loss_threshold)
+                or self.dynamic_loss_threshold <= 0
+            ):
+                raise ValueError(
+                    f"dynamic_loss_threshold must be a finite positive number or None, "
+                    f"got {self.dynamic_loss_threshold!r}"
+                )
 
     @property
     def frozen_matmul(self) -> bool:
@@ -113,6 +139,7 @@ def text_encoder_quant_config(cfg: QuantConfig) -> QuantConfig | None:
         extra_skip=["lm_head"],
         use_quantized_matmul=False,
         use_hadamard=False,
+        use_stochastic_rounding=False,
     )
 
 
@@ -137,13 +164,21 @@ def build_sdnq_config(
 ):
     from sdnq import SDNQConfig
 
+    use_dynamic = cfg.dynamic_loss_threshold is not None
+    if use_dynamic and (is_training or cfg.frozen_matmul or cfg.backend != "sdnq"):
+        raise ValueError(
+            "quant.dynamic_loss_threshold is only supported with frozen storage-only "
+            "SDNQ quantization (not training mode, frozen INT8 matmul, or ConvRot)"
+        )
+
     return SDNQConfig(
         weights_dtype=cfg.weights_dtype,
         use_quantized_matmul=resolve_quantized_matmul(cfg, None)
         if use_qmm is None
         else use_qmm,
         group_size=cfg.group_size,
-        dynamic_loss_threshold=cfg.dynamic_loss_threshold,
+        use_dynamic_quantization=use_dynamic,
+        dynamic_loss_threshold=float(cfg.dynamic_loss_threshold) if use_dynamic else None,
         use_stochastic_rounding=cfg.use_stochastic_rounding,
         modules_to_not_convert=cfg.skip_keys(),
         add_skip_keys=True,  # also apply SDNQ's generic list
@@ -154,6 +189,80 @@ def build_sdnq_config(
         hadamard_group_size=256,
         **({"quantized_matmul_dtype": "int8"} if cfg.frozen_matmul else {}),
     )
+
+
+class _FrozenSDNQLinearFn(torch.autograd.Function):
+    """Differentiable frozen storage-only SDNQ linear without caching dequantized weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        input: torch.Tensor,
+        bias: torch.Tensor | None,
+        dequantizer,
+        keys: tuple[str, ...],
+        *tensors: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.input_shape = input.shape
+        ctx.dequantizer = dequantizer
+        ctx.keys = keys
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(*tensors)
+        else:
+            ctx.save_for_backward()
+        params = dict(zip(keys, tensors))
+        weight = dequantizer(**params, skip_compile=torch.compiler.is_compiling())
+        return F.linear(input, weight, bias)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        need_dx = ctx.needs_input_grad[0]
+        need_db = ctx.needs_input_grad[1]
+        n_tail = 2 + len(ctx.keys)
+        if not need_dx and not need_db:
+            return (None, None) + (None,) * n_tail
+        grad_2d = grad_output.reshape(-1, grad_output.shape[-1])
+        grad_input = None
+        if need_dx:
+            params = dict(zip(ctx.keys, ctx.saved_tensors))
+            weight = ctx.dequantizer(**params, skip_compile=torch.compiler.is_compiling())
+            if weight.dtype != grad_2d.dtype:
+                weight = weight.to(grad_2d.dtype)
+            grad_input = torch.mm(grad_2d, weight).view(ctx.input_shape)
+        grad_bias = None
+        if need_db:
+            grad_bias = grad_2d.sum(dim=0)
+            if ctx.bias_dtype is not None and grad_bias.dtype != ctx.bias_dtype:
+                grad_bias = grad_bias.to(ctx.bias_dtype)
+        return (grad_input, grad_bias) + (None,) * n_tail
+
+
+def _frozen_sdnq_linear_forward(self, input: torch.Tensor) -> torch.Tensor:
+    from sdnq.utils import get_sdnq_params
+
+    params = get_sdnq_params(self)
+    if not torch.is_grad_enabled() or (
+        not input.requires_grad and (self.bias is None or not self.bias.requires_grad)
+    ):
+        with torch.no_grad():
+            weight = self.sdnq_dequantizer(**params, skip_compile=torch.compiler.is_compiling())
+            return F.linear(input, weight, self.bias)
+    items = [(k, v) for k, v in params.items() if v is not None]
+    keys = tuple(k for k, _ in items)
+    tensors = tuple(v for _, v in items)
+    return _FrozenSDNQLinearFn.apply(input, self.bias, self.sdnq_dequantizer, keys, *tensors)
+
+
+def _install_differentiable_frozen_sdnq(module: nn.Module) -> nn.Module:
+    """Replace SDNQ's @no_grad inference linear forward with a differentiable recomputing path."""
+    from sdnq.layers import SDNQLinear
+    from sdnq.layers.linear.forward import quantized_linear_forward
+
+    for m in module.modules():
+        if isinstance(m, SDNQLinear) and m.forward_func is quantized_linear_forward:
+            m.forward_func = _frozen_sdnq_linear_forward
+    return module
 
 
 def quantize_module(
@@ -187,7 +296,10 @@ def quantize_module(
     is_training = cfg.mode == "training"
     if is_training and (resolve_quantized_matmul(cfg) if use_qmm is None else use_qmm):
         from .sdnq_compat import fix_training_tensor_detach
+        from .sm89_kernels import install_sm89_training_matmul, warmup_sm89_cache
         fix_training_tensor_detach()
+        warmup_sm89_cache(torch.device(device))
+        install_sm89_training_matmul()
     if cfg.frozen_matmul:
         if (getattr(module, "model_family", None) != "moss_image"
                 or torch.device(device).type != "cuda" or dtype != torch.bfloat16
@@ -201,6 +313,16 @@ def quantize_module(
         from .sdnq_rounding import enable_unbiased_integer_rounding
 
         enable_unbiased_integer_rounding()
+    elif is_training and not cfg.use_stochastic_rounding:
+        warnings.warn(
+            "quant.mode='training' with quant.use_stochastic_rounding=False uses deterministic "
+            "rounding on SDNQTensor weight updates, which can silently discard small gradient "
+            "updates (especially with low learning rates or block_lr multipliers). Enable "
+            "quant.use_stochastic_rounding=True (and/or optimizer.use_kahan=True) for quantized "
+            "full finetuning.",
+            UserWarning,
+            stacklevel=2,
+        )
     if getattr(getattr(module, "params", None), "modulation_rank", 0):
         cfg = replace(
             cfg,
@@ -223,6 +345,8 @@ def quantize_module(
     if cfg.frozen_matmul:
         from .frozen_matmul import install_frozen_matmul
         module = install_frozen_matmul(module)
+    elif not is_training:
+        module = _install_differentiable_frozen_sdnq(module)
     return module
 
 

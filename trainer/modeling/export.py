@@ -3,6 +3,7 @@
 from dataclasses import asdict
 import json
 from pathlib import Path
+import warnings
 import torch
 from safetensors.torch import save_file
 
@@ -11,12 +12,41 @@ def export_checkpoint(model, dest, stem, cfg, dtype, step, *, runtime=None):
     dest = Path(dest)
     family = getattr(model, "model_family", "mage_flow")
     qkv_format = getattr(cfg.train, "moss_qkv_format", "auto")
-    if qkv_format == 'auto':
-        plain_adapter = family == 'moss_image' and (cfg.adapter.kind in ('none', 'lora') or (
-            cfg.adapter.kind == 'lycoris_lora' and cfg.adapter.lycoris_algo == 'locon'))
-        qkv_format = 'fused' if family == 'moss_image' and plain_adapter else 'separated'
-    if qkv_format == 'fused' and family != 'moss_image':
-        raise ValueError("Fused QKV export is only supported for MOSS-Image")
+    if qkv_format not in ("auto", "separated", "fused"):
+        raise ValueError("train.moss_qkv_format must be auto, separated or fused")
+    adapter_cfg = getattr(cfg, "adapter", None)
+    plain_adapter = family == "moss_image" and (
+        adapter_cfg is None
+        or adapter_cfg.kind in ("none", "lora")
+        or (adapter_cfg.kind == "lycoris_lora" and adapter_cfg.lycoris_algo == "locon")
+    )
+    if qkv_format == "auto":
+        qkv_format = "fused" if family == "moss_image" and plain_adapter else "separated"
+    if qkv_format == "fused":
+        if family != "moss_image":
+            raise ValueError("Fused QKV export is only supported for MOSS-Image")
+        if not plain_adapter:
+            raise ValueError(
+                "Fused QKV export supports full finetuning and plain LoRA/LoCon; "
+                "use separated for LoKr/DoRA"
+            )
+        if cfg.is_lora:
+            warnings.warn(
+                "Exporting a fused-QKV MOSS adapter: current ComfyUI and Forge Neo match "
+                "separated MOSS adapters on both fused and separated bases (252/252), "
+                "whereas fused adapters drop all 42 QKV patches on separated bases. "
+                "Set train.moss_qkv_format='separated' if targeting separated bases.",
+                UserWarning,
+                stacklevel=2,
+            )
+        elif not getattr(cfg.train, "save_native", True):
+            warnings.warn(
+                "Exporting a fused-QKV MOSS transformer directory (save_native=false): "
+                "stock diffusers MOSS loaders expect separated Q/K/V weights "
+                "(train.moss_qkv_format='separated').",
+                UserWarning,
+                stacklevel=2,
+            )
     modulation_rank = getattr(getattr(model, "params", None), "modulation_rank", 0)
     metadata = {"step": str(step), "run": cfg.train.run_name, "model": family}
     from .checkpoint_metadata import training_metadata
@@ -39,7 +69,7 @@ def export_checkpoint(model, dest, stem, cfg, dtype, step, *, runtime=None):
     if cfg.is_lora and hasattr(model, "_lycoris_config"):
         from ..training.lycoris import lycoris_state_dict
 
-        state = {k: v.detach().to("cpu", torch.float32 if k.endswith(".alpha") else dtype).contiguous()
+        state = {k: v.detach().to("cpu", torch.float32 if k.endswith((".alpha", ".dora_scale")) else dtype).contiguous()
                  for k, v in lycoris_state_dict(model).items()}
         metadata["adapter_config"] = json.dumps(model._lycoris_config)
         metadata["adapter_format"] = "lycoris_lora_native"

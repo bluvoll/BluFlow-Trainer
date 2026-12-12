@@ -116,3 +116,114 @@ def test_peft_lokr_bf16_compiled_frozen_storage():
     assert all(torch.isfinite(p).all() for p in model.parameters() if p.requires_grad)
     print('PASS PEFT LoKr BF16 compiled UINT8-storage base unchanged; adapter updates finite',flush=True)
     torch._dynamo.reset()
+
+
+def test_peft_lokr_moss_width_3072_standard_sdnq():
+    from types import SimpleNamespace
+    from peft import inject_adapter_in_model
+    from sdnq import SDNQConfig, apply_sdnq_to_module
+    from trainer.training.quant import QuantConfig, quantize_module, quantized_layer_report
+
+    class WideMOSS(torch.nn.Module):
+        model_family = 'moss_image'
+        params = SimpleNamespace(num_layers=4)
+
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([
+                torch.nn.ModuleDict({
+                    'proj': torch.nn.ModuleDict({
+                        'q': torch.nn.Linear(3072 if i == 1 else 32, 3072 if i == 1 else 32, bias=False)
+                    })
+                })
+                for i in range(4)
+            ])
+
+        def add_adapter(self, config):
+            inject_adapter_in_model(config, self)
+
+    torch.manual_seed(7)
+    # 1. Real QuantConfig(preset='standard') at MOSS width 3072 (group_size=0 -> 3D [3072, 3, 1024] grouped storage).
+    model = WideMOSS().to(torch.bfloat16)
+    model = quantize_module(model, QuantConfig(preset='standard'), torch.device('cpu'), torch.bfloat16)
+    assert quantized_layer_report(model)[0] == 1
+    q_weight = model.layers[1]['proj']['q'].weight
+    storage = getattr(q_weight, 'weight', q_weight)
+    assert tuple(storage.shape) == (3072, 3, 1024)
+    apply_adapter(
+        model,
+        AdapterConfig(kind='lokr', rank=16, alpha=16, lokr_factor=4,
+                      components=['image_attn'], moss_train_text_refiner=False),
+    )
+    layer = model.layers[1]['proj']['q']
+    assert layer.get_delta_weight('default').shape == (3072, 3072)
+    x = torch.randn(2, 3072, dtype=torch.bfloat16, requires_grad=True)
+    y = layer(x)
+    assert y.shape == (2, 3072) and torch.isfinite(y).all()
+    y.float().square().mean().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all() and x.grad.float().norm().item() > 0
+    grads = [p.grad for p in layer.parameters() if p.requires_grad]
+    assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
+    assert any(g.float().norm().item() > 0 for g in grads)
+
+    # 2. Direct 3D base_layer.weight shape [3072, 3, 1024] from SDNQ storage-only quantization.
+    model3d = WideMOSS().to(torch.bfloat16)
+    sdnq_cfg = SDNQConfig(
+        weights_dtype='uint8', group_size=0, use_quantized_matmul=False,
+        modules_to_not_convert=['.layers.0.', '.layers.2.', '.layers.3.'],
+        add_skip_keys=True, quantization_device=torch.device('cpu'),
+        return_device=torch.device('cpu'), is_training=False,
+    )
+    model3d, _ = apply_sdnq_to_module(model3d, sdnq_cfg, torch_dtype=torch.bfloat16)
+    assert tuple(model3d.layers[1]['proj']['q'].weight.shape) == (3072, 3, 1024)
+    apply_adapter(
+        model3d,
+        AdapterConfig(kind='lokr', rank=16, alpha=16, lokr_factor=4,
+                      components=['image_attn'], moss_train_text_refiner=False),
+    )
+    layer3d = model3d.layers[1]['proj']['q']
+    assert tuple(layer3d.get_base_layer().weight.shape) == (3072, 3, 1024)
+    assert layer3d.get_delta_weight('default').shape == (3072, 3072)
+    x3d = torch.randn(2, 3072, dtype=torch.bfloat16)
+    y3d = layer3d(x3d)
+    assert y3d.shape == (2, 3072) and torch.isfinite(y3d).all()
+    y3d.float().square().mean().backward()
+    grads3d = [p.grad for p in layer3d.parameters() if p.requires_grad]
+    assert grads3d and all(g is not None and torch.isfinite(g).all() for g in grads3d)
+    assert any(g.float().norm().item() > 0 for g in grads3d)
+
+
+def test_peft_lokr_zero_module_dropout_deterministic_non_skip(monkeypatch):
+    torch.manual_seed(19)
+    model = tiny()
+    apply_adapter(
+        model,
+        AdapterConfig(kind='lokr', rank=4, alpha=4, lokr_factor=4, dropout=0.0,
+                      components=['image_attn'], moss_train_text_refiner=False),
+    )
+    layer = model.layers[0].proj['q']
+    assert layer.module_dropout['default'] == 0.0
+    assert layer.rank_dropout['default'] == 0.0
+    with torch.no_grad():
+        for p in layer.parameters():
+            if p.requires_grad:
+                p.fill_(0.05)
+    assert layer.get_delta_weight('default').abs().sum().item() > 0
+
+    x = torch.randn(4, 32)
+    layer.eval()
+    expected = layer(x)
+    base_only = layer.get_base_layer()(x)
+    assert not torch.allclose(expected, base_only)
+
+    # In training mode with module_dropout=0, forward must never consume RNG or skip the adapter.
+    layer.train()
+    rng_before = torch.get_rng_state().clone()
+    out = layer(x)
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    # Even if torch.rand draws exact 0.0 (where `0.0 > 0.0` would be False), LoKr must not skip.
+    monkeypatch.setattr(torch, 'rand', lambda *args, **kwargs: torch.zeros(*args, **kwargs))
+    out_zero = layer(x)
+    torch.testing.assert_close(out_zero, expected, rtol=0, atol=0)

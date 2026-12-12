@@ -80,7 +80,7 @@ def test_gui_enabling_stages_hides_epochs_and_seeds_valid_plan(gui, kind):
     assert {s['resolution']: s['lr_mul'] for s in flat['resolution_schedule.stages']} == {
         256: 1., 384: 1., 512: .8, 640: 1., 768: .9, 1024: 1.}
     assert all(w.isHidden() for w in gui.rows['train.epochs'])
-    assert not gui.editors['dataset.tier_collapse'].widget.isEnabled()
+    assert gui.editors['dataset.tier_collapse'].widget.isEnabled()
     ok, error = bridge.validate(flat)
     assert ok, error
     gui.editors['resolution_schedule.enabled'].set(False)

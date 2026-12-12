@@ -83,8 +83,12 @@ class CaptionConfig:
             self.mixed_weights = {k: v for k, v in self.mixed_weights.items() if k in allowed}
         # GUI editors also serialize unused fields. Keep existing caption-cache identities.
         self.mixed_weights = {k: v for k, v in self.mixed_weights.items() if k not in MOSS_FALLBACK or v}
-        if self.uses_moss:
-            self.mixed_weights = {k: self.mixed_weights[k] for k in CAPTION_VARIANTS if k in self.mixed_weights}
+        # Canonicalize variant ordering for EVERY mode so equivalent weights never depend on dict order.
+        self.mixed_weights = {k: self.mixed_weights[k] for k in CAPTION_VARIANTS if k in self.mixed_weights}
+        self.protected_tags = {
+            t.strip().lower() for t in (self.protected_tags or ())
+            if isinstance(t, str) and t.strip()
+        }
         if not 0.0 <= self.tag_dropout_percent <= 1.0:
             raise ValueError("tag_dropout_percent must be in [0,1]")
         if not 0.0 <= self.caption_dropout_percent <= 1.0:
@@ -96,7 +100,7 @@ class CaptionConfig:
         path = d.pop("protected_tags_file", None)
         cfg = cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
         if path:
-            cfg.protected_tags = load_protected_tags(path)
+            cfg.protected_tags = cfg.protected_tags | load_protected_tags(path)
         return cfg
 
     def uses(self, variant):
@@ -150,69 +154,47 @@ def process_tags(tags: list[str], cfg: CaptionConfig, rng: random.Random) -> lis
 
     keep_n = min(cfg.shuffle_keep_first_n, len(tags))
     head, tail = tags[:keep_n], tags[keep_n:]
+    protected = {
+        p.strip().lower() for p in (cfg.protected_tags or ())
+        if isinstance(p, str) and p.strip()
+    }
 
     if cfg.tag_dropout_percent > 0 and tail:
         # Leading pinned tags and protected tags are exempt from dropout.
-        keepable = [t for t in tail if t.lower() in cfg.protected_tags]
-        droppable = [t for t in tail if t.lower() not in cfg.protected_tags]
+        # Track indices into `tail` so dropping one copy of a duplicate tag never resurrects it.
+        keepable_idx = [i for i, t in enumerate(tail) if t.lower() in protected]
+        droppable_idx = [i for i, t in enumerate(tail) if t.lower() not in protected]
 
-        n_drop = int(len(droppable) * cfg.tag_dropout_percent + 0.5)
+        n_drop = int(len(droppable_idx) * cfg.tag_dropout_percent + 0.5)
         # Enforce the floor across the whole caption, not just the droppable subset.
-        max_droppable = max(0, len(head) + len(keepable) + len(droppable) - cfg.min_tags_kept)
+        max_droppable = max(0, len(head) + len(keepable_idx) + len(droppable_idx) - cfg.min_tags_kept)
         n_drop = min(n_drop, max_droppable)
 
         if n_drop > 0:
-            survivors = set(rng.sample(range(len(droppable)), len(droppable) - n_drop))
-            droppable = [t for i, t in enumerate(droppable) if i in survivors]
+            survivors = set(rng.sample(droppable_idx, len(droppable_idx) - n_drop))
+        else:
+            survivors = set(droppable_idx)
 
-        # Rebuild preserving original relative order.
-        kept = set(keepable) | set(droppable)
-        tail = [t for t in tail if t in kept]
+        kept_indices = set(keepable_idx) | survivors
+        tail = [t for i, t in enumerate(tail) if i in kept_indices]
 
-    if cfg.shuffle_tags:
-        rng.shuffle(tail)
+    if cfg.shuffle_tags and tail:
+        if protected:
+            # Pin protected tags in place; shuffle only unprotected positions.
+            movable_idx = [i for i, t in enumerate(tail) if t.lower() not in protected]
+            movable_vals = [tail[i] for i in movable_idx]
+            rng.shuffle(movable_vals)
+            for idx, val in zip(movable_idx, movable_vals):
+                tail[idx] = val
+        else:
+            rng.shuffle(tail)
 
     return head + tail
 
 
-def process_nl(nl: str, cfg: CaptionConfig, rng: random.Random) -> str:
-    """Optionally shuffle sentences; the first often carries framing/subject and can be pinned."""
-    if not nl or not cfg.nl_shuffle_sentences:
-        return nl
-
-    parts = [s.strip() for s in nl.split(". ") if s.strip()]
-    if len(parts) < 2:
-        return nl
-
-    if cfg.nl_keep_first_sentence:
-        head, rest = parts[:1], parts[1:]
-        rng.shuffle(rest)
-        parts = head + rest
-    else:
-        rng.shuffle(parts)
-
-    out = ". ".join(parts)
-    return out if out.endswith(".") else out + "."
-
-
-def select_variant(cfg: CaptionConfig, has_nl: bool, rng: random.Random) -> str:
-    """Pick a caption form. Falls back to tags-only when the sample has no NL caption."""
-    if cfg.caption_mode not in MIX_DEFAULTS:
-        variant = cfg.caption_mode
-    else:
-        weights = {k: v for k, v in cfg.mixed_weights.items() if v > 0}
-        if not weights:
-            return "tags"
-        keys = list(weights)
-        variant = rng.choices(keys, weights=[weights[k] for k in keys], k=1)[0]
-
-    if not has_nl and variant in ("nl", "tags_nl", "nl_tags"):
-        return "tags"
-    return variant
-
-
-def shuffle_moss_prose(text: str, cfg: CaptionConfig, rng: random.Random) -> str:
-    if not cfg.nl_shuffle_sentences:
+def _shuffle_sentences(text: str, cfg: CaptionConfig, rng: random.Random) -> str:
+    """Shuffle sentences while preserving sentence-ending punctuation and quoted spans."""
+    if not text or not cfg.nl_shuffle_sentences:
         return text
     # Keep punctuation on its sentence, including closing quotes. Decimal points
     # have no following whitespace and stay within the sentence.
@@ -220,15 +202,43 @@ def shuffle_moss_prose(text: str, cfg: CaptionConfig, rng: random.Random) -> str
     start = 0
     for match in _QUOTES_OR_BOUNDARIES.finditer(text):
         if match[0].isspace() and match.end() < len(text):
-            sentences.append(text[start:match.start()])
+            part = text[start:match.start()].strip()
+            if part:
+                sentences.append(part)
             start = match.end()
-    sentences.append(text[start:])
+    tail_part = text[start:].strip()
+    if tail_part:
+        sentences.append(tail_part)
     first = int(cfg.nl_keep_first_sentence)
     if len(sentences) - first < 2:
         return text
-    tail = sentences[first:]
-    rng.shuffle(tail)
-    return " ".join(sentences[:first] + tail)
+    rest = sentences[first:]
+    rng.shuffle(rest)
+    return " ".join(sentences[:first] + rest)
+
+
+def process_nl(nl: str, cfg: CaptionConfig, rng: random.Random) -> str:
+    """Optionally shuffle sentences; the first often carries framing/subject and can be pinned."""
+    return _shuffle_sentences(nl, cfg, rng)
+
+
+def select_variant(cfg: CaptionConfig, has_nl: bool, rng: random.Random) -> str:
+    """Pick a caption form. Falls back to tags-only when the sample has no NL caption."""
+    if cfg.caption_mode not in MIX_DEFAULTS:
+        variant = cfg.caption_mode
+    else:
+        keys = [k for k in CAPTION_VARIANTS if cfg.mixed_weights.get(k, 0) > 0]
+        if not keys:
+            return "tags"
+        variant = rng.choices(keys, weights=[cfg.mixed_weights[k] for k in keys], k=1)[0]
+
+    if not has_nl and variant in ("nl", "tags_nl", "nl_tags"):
+        return "tags"
+    return variant
+
+
+def shuffle_moss_prose(text: str, cfg: CaptionConfig, rng: random.Random) -> str:
+    return _shuffle_sentences(text, cfg, rng)
 
 
 def build_caption(

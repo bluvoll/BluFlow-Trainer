@@ -57,6 +57,8 @@ weights_dtype = "uint8"
 quantize_text_encoder = false
 [adapter]
 kind = "none"
+[optimizer]
+kind = "adamw8bit"
 ''')
             cfg = load_config(path)
         self.assertTrue(cfg.train.compile_text_encoder)

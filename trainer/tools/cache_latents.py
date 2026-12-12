@@ -24,7 +24,14 @@ import torch
 
 from ..training.config import DEFAULT_MODEL_PATH
 from ..data.bucket import verify_max_resolution
-from ..data.cache import CACHE_SUFFIX, LatentCacher, audit_cache, cache_path
+from ..data.cache import (
+    CACHE_SUFFIX,
+    LatentCacher,
+    audit_cache,
+    cache_path,
+    check_duplicate_image_stems,
+    read_image_size,
+)
 from ..data.dataset import IMAGE_EXTENSIONS, DatasetConfig
 
 
@@ -125,6 +132,7 @@ def cmd_cache(args) -> int:
             return 0
         print(f"no images in {root}")
         return 1
+    check_duplicate_image_stems(files, root)
 
     tiers = sorted(set(args.resolution))
     cfg = DatasetConfig(
@@ -138,17 +146,11 @@ def cmd_cache(args) -> int:
     )
     managers = cfg.build_bucket_managers()
 
-    from PIL import Image
-
-    # Assign every bucket first: a RoPE-illegal bucket must fail before we write 2000 files.
-    # Dedup per (image, bucket) matches what the dataset will actually ask for -- a tier above an
-    # image's native area yields the same bucket, hence the same file.
     plan: dict[Path, list[tuple[int, tuple[int, int]]]] = {}
     sizes: dict[Path, tuple[int, int]] = {}
     collapsed = {t: 0 for t in tiers}
     for p in files:
-        with Image.open(p) as im:
-            sizes[p] = im.size
+        sizes[p] = read_image_size(p)
         seen, keep = set(), []
         for t in tiers:
             b = managers[t].select_bucket(*sizes[p])[0]
@@ -164,7 +166,7 @@ def cmd_cache(args) -> int:
           f"{sum(len(v) for v in plan.values())} cache files")
     for t in tiers:
         bs = [b for v in plan.values() for tt, b in v if tt == t]
-        mb = sum(16 * 4 * (b[0] * b[1] // 64) for b in bs) / 1e6
+        mb = sum(128 * 4 * (b[0] // 16) * (b[1] // 16) for b in bs) / 1e6
         note = f", {collapsed[t]} collapsed onto a lower tier" if collapsed[t] else ""
         print(f"  tier {t:>5}: {len(bs):>5} images, {len(set(bs)):>4} buckets, ~{mb:>7.0f} MB{note}")
 
@@ -210,7 +212,7 @@ def cmd_cache(args) -> int:
     vae_label = "FLUX.2" if args.flux2_vae else "Mage"
     print(f"\nloading {vae_label} VAE from {args.vae_path or args.model_path}")
     components = load_components(
-        args.model_path, dtype=torch.bfloat16,
+        args.model_path, dtype=torch.float32 if args.flux2_vae else torch.bfloat16,
         vae_path=args.vae_path,
         model_family=args.model_family,
         flux2_vae=args.flux2_vae,
@@ -244,23 +246,24 @@ def cmd_cache(args) -> int:
 
 def _source_sizes(root: Path) -> list[tuple[int, int]]:
     """Source dimensions, from the images if present, else from the caches' `original_size`."""
-    from PIL import Image
-
     files = _images(root)
     if files:
-        out = []
-        for p in files:
-            with Image.open(p) as im:
-                out.append(im.size)
-        return out
+        return [read_image_size(p) for p in files]
 
     from ..data.cache import find_cached_latents, parse_original_size, read_cache_metadata
 
     out = []
     for variants in find_cached_latents(root).values():
-        size = parse_original_size(read_cache_metadata(variants[0][0]))
-        if size:
-            out.append(size)
+        sizes = set()
+        for p, _ in variants:
+            try:
+                size = parse_original_size(read_cache_metadata(p))
+            except Exception:
+                continue
+            if size:
+                sizes.add(size)
+        if len(sizes) == 1:
+            out.append(next(iter(sizes)))
     return out
 
 
@@ -310,6 +313,11 @@ def cmd_audit(args) -> int:
     print(f"  trainable (cache + caption)  {len(report.trainable)}")
     print(f"  cached but no caption        {len(report.missing_caption)}")
     print(f"  images with no cache         {len(report.uncached_images)}")
+    print(f"  corrupt/unreadable caches    {len(report.corrupt_caches)}")
+    print(f"  duplicate source stems       {len(report.duplicate_stems)}")
+    print(f"  source hash mismatches       {len(report.mismatched_sources)}")
+    print(f"  conflicting generations      {len(report.conflicting_generations)}")
+    print(f"  unverified provenance        {len(report.unverified_provenance)}")
     print(f"  cached under >1 bucket       {len(report.multi_bucket)}")
     print(f"  cache size                   {report.total_cache_bytes / 1e6:.1f} MB")
     print(f"  image size                   {report.total_image_bytes / 1e6:.1f} MB")
@@ -317,10 +325,19 @@ def cmd_audit(args) -> int:
         print(f"  ratio                        "
               f"{report.total_image_bytes / report.total_cache_bytes:.1f}x smaller")
 
-    for label, items in (("no caption", report.missing_caption),
-                         ("no cache", report.uncached_images)):
+    for label, items in (
+        ("no caption", report.missing_caption),
+        ("no cache", report.uncached_images),
+        ("corrupt cache", report.corrupt_caches),
+        ("source hash mismatch", report.mismatched_sources),
+        ("conflicting cache generations", report.conflicting_generations),
+        ("unverified provenance", report.unverified_provenance),
+    ):
         if items:
             print(f"\n  {label}: {items[:5]}{' ...' if len(items) > 5 else ''}")
+    if report.duplicate_stems:
+        shown = dict(list(report.duplicate_stems.items())[:5])
+        print(f"\n  duplicate stems: {shown}")
     if report.multi_bucket:
         n = len(report.multi_bucket)
         widths = sorted({len(v) for v in report.multi_bucket.values()})
@@ -332,11 +349,12 @@ def cmd_audit(args) -> int:
     _report_size_distribution(root, args.bucket_reso_steps)
 
     if report.safe_to_delete_images:
-        print("\nSAFE to delete source images: every image is cached and every cache has a caption.")
-        print("Training then continues with source = \"latents\" (or \"auto\").")
+        print("\nSAFE to delete source images: every image is cached with readable verified float32")
+        print("latents, consistent provenance, and a caption. Confirm all required resolution tiers")
+        print("are cached; training then continues with source = \"latents\" (or \"auto\").")
         return 0
 
-    print("\nNOT safe to delete source images -- the items listed above would be lost.")
+    print("\nNOT safe to delete source images -- the items listed above would be lost or remain unverified.")
     return 1
 
 

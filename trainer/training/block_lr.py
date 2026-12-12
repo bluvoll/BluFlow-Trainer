@@ -73,7 +73,7 @@ class BlockLRConfig:
         # Old states predate this option and used multiplier 1 everywhere.
         expected = [1.0] * BLOCK_COUNT if saved_multipliers is None else saved_multipliers
         if expected != self.expanded():
-            raise ValueError('Full-state resume block LR multipliers changed; use weights-only adapter resume or load the finetuned checkpoint as model_path in a fresh run to start a new LR plan')
+            raise ValueError('Full-state resume block LR multipliers changed; use weights-only adapter resume or load the finetuned checkpoint as train.transformer_path (keeping the original train.model_path) in a fresh run to start a new LR plan')
 
     def summary(self):
         values = self.expanded()

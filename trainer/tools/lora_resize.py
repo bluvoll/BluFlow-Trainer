@@ -63,14 +63,22 @@ def resize_state(state, rank=None, progress=None, *, method='fixed', threshold=0
             qu, ru = torch.linalg.qr(u, mode='reduced')
             qd, rd = torch.linalg.qr(d.T, mode='reduced')
             left, singular, right = torch.linalg.svd(ru @ rd.T, full_matrices=False)
-            squared = singular.double().square()
-            energy = float(squared.sum())
+            top_sv = float(singular[0]) if len(singular) else 0.0
+            is_zero = (top_sv == 0.0) or (scale == 0.0)
+            if is_zero:
+                squared = torch.zeros_like(singular, dtype=torch.float64)
+                energy = 0.0
+            else:
+                # Normalize by singular[0] before squaring so arbitrarily small nonzero
+                # spectra never underflow FP64 and still obey relative energy retention.
+                squared = (singular.double() / top_sv).square()
+                energy = float(squared.sum())
             available = min(old_rank, len(singular))
             needed = available
             if method == 'sv_fro':
                 # sd-scripts uses a Frobenius NORM ratio, not squared energy:
                 # 0.99 therefore requests 0.9801 of cumulative squared singular values.
-                if singular[0] <= 1e-6 or scale == 0:
+                if is_zero:
                     needed = 1
                 else:
                     cumulative = squared.cumsum(0) / energy
@@ -78,13 +86,24 @@ def resize_state(state, rank=None, progress=None, *, method='fixed', threshold=0
                     # than overshooting because Python rounds 0.8**2 upward.
                     needed = min(available, int(torch.searchsorted(cumulative.sqrt(), threshold)) + 1)
             k = min(needed, rank if rank is not None else available)
-            # Bake the old scale into the up factor; new alpha=rank gives scale 1.
-            new_up = (qu @ left[:, :k]) * (singular[:k] * scale)
-            new_down = right[:k] @ qd.T
-            result[key] = new_down.reshape(k, *down.shape[1:]).to(down.dtype).contiguous()
-            result[prefix + us] = new_up.reshape(up.shape[0], k, *up.shape[2:]).to(up.dtype).contiguous()
+            # Distribute sqrt(|singular * scale|) across down and up so narrow dtypes
+            # like FP16 do not overflow the up factor; new alpha=rank gives scale 1.
+            abs_scaled = singular[:k].double() * abs(scale)
+            root = abs_scaled.sqrt().to(torch.float32)
+            sign = -1.0 if scale < 0 else 1.0
+            new_up = (qu @ left[:, :k]) * (root * sign)
+            new_down = root[:, None] * (right[:k] @ qd.T)
+            cast_down = new_down.reshape(k, *down.shape[1:]).to(down.dtype).contiguous()
+            cast_up = new_up.reshape(up.shape[0], k, *up.shape[2:]).to(up.dtype).contiguous()
+            if not torch.isfinite(cast_down).all() or not torch.isfinite(cast_up).all():
+                raise ValueError(
+                    f'{prefix}: resized factors overflow {down.dtype}/{up.dtype}; '
+                    'values are nonfinite after casting'
+                )
+            result[key] = cast_down
+            result[prefix + us] = cast_up
             result[prefix + '.alpha'] = torch.tensor(float(k))
-            retained = min(1.0, float(squared[:k].sum()) / energy) if energy and scale else 1.0
+            retained = min(1.0, float(squared[:k].sum()) / energy) if not is_zero and energy else 1.0
             reports[prefix] = dict(old_rank=old_rank, rank=k, retained_energy=retained,
                                    retained_fro=math.sqrt(retained),
                                    rank_cap_limited=(method == 'sv_fro' and k < needed))
@@ -96,7 +115,7 @@ def resize_state(state, rank=None, progress=None, *, method='fixed', threshold=0
                         fro_threshold=threshold if method == 'sv_fro' else None,
                         capped_modules=sum(v['rank_cap_limited'] for v in reports.values()),
                         modules=reports, fused_qkv=fused,
-                        method='factor-QR/SVD; alpha baked into up, output alpha=rank')
+                        method='factor-QR/SVD; sqrt(singular*scale) split between down and up, output alpha=rank')
 
 
 def output_suffix(rank=None, method='fixed', threshold=0.99):

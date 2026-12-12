@@ -1,7 +1,9 @@
 """Rectified flow: x_t=(1-t)*latent+t*noise; target=noise-latent. Mage-Flow defaults to shift 6."""
 
+import json
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
@@ -140,9 +142,8 @@ class FlowConfig:
         if self.phase_mapping not in ("rescale", "truncate"):
             raise ValueError(
                 f"flow.phase_mapping must be 'rescale' or 'truncate', got {self.phase_mapping!r}")
-        # OT needs an assignment solver. Without scipy the pairing silently degrades to the
-        # identity permutation -- i.e. `use_ot = true` trains exactly as if it were false, for the
-        # whole run, with nothing to show for it. Checked once here rather than swallowed per step.
+        # OT needs an assignment solver. Without a working scipy solver the pairing cannot run;
+        # validate eagerly at config time so broken installs fail upfront rather than mid-run.
         if self.use_ot:
             import importlib.util
 
@@ -151,6 +152,17 @@ class FlowConfig:
                     "flow.use_ot = true needs scipy for linear_sum_assignment. Install it with "
                     "`uv sync --extra ot`, or set use_ot = false. (Without it the noise pairing "
                     "would fall back to the identity permutation and do nothing.)"
+                )
+            try:
+                from scipy.optimize import linear_sum_assignment
+            except Exception as exc:
+                raise ValueError(
+                    "flow.use_ot = true requires a working scipy.optimize.linear_sum_assignment "
+                    f"solver, but importing it failed: {exc}"
+                ) from exc
+            if not callable(linear_sum_assignment):
+                raise ValueError(
+                    "flow.use_ot = true requires a callable scipy.optimize.linear_sum_assignment"
                 )
         if not math.isfinite(self.hf_scale) or self.hf_scale < 0.0:
             raise ValueError(f"flow.hf_scale must be >= 0, got {self.hf_scale}")
@@ -288,9 +300,11 @@ _TRUNCATE_MAX_ROUNDS = 64
 def cosine_optimal_transport(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Reorder `y` so each row pairs with its most cosine-similar row in `x`.
 
-    Straighter flow trajectories -> faster convergence. Falls back to the identity permutation if
-    no assignment solver is available, rather than silently changing the objective.
+    Straighter flow trajectories -> faster convergence. Fails explicitly if SciPy's
+    `linear_sum_assignment` solver cannot be imported.
     """
+    from scipy.optimize import linear_sum_assignment
+
     n = x.shape[0]
     if n < 2:
         return torch.arange(n, device=x.device)
@@ -299,13 +313,8 @@ def cosine_optimal_transport(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     yn = torch.nn.functional.normalize(y.flatten(1).float(), dim=1)
     cost = -(xn @ yn.T)  # maximise similarity == minimise negative similarity
 
-    try:
-        from scipy.optimize import linear_sum_assignment
-
-        _, col = linear_sum_assignment(cost.cpu().numpy())
-        return torch.as_tensor(col, device=x.device)
-    except ImportError:
-        return torch.arange(n, device=x.device)
+    _, col = linear_sum_assignment(cost.cpu().numpy())
+    return torch.as_tensor(col, device=x.device)
 
 
 def prepare_flow_batch(
@@ -458,17 +467,239 @@ def _tokenize(x: torch.Tensor, patch: int) -> torch.Tensor:
     return cols.transpose(1, 2).reshape(b, (h // patch) * (w // patch), c * patch * patch)
 
 
+def _validate_flux2_bn(
+    mean: torch.Tensor,
+    var: torch.Tensor,
+    eps: float,
+    *,
+    source: str = "flux2_bn",
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    if not isinstance(mean, torch.Tensor) or not isinstance(var, torch.Tensor):
+        raise ValueError(f"{source}: running_mean and running_var must be torch.Tensors")
+    mean = mean.detach().float().cpu().contiguous()
+    var = var.detach().float().cpu().contiguous()
+    eps = float(eps)
+    if mean.ndim != 1 or var.ndim != 1 or mean.shape != var.shape or mean.numel() == 0:
+        raise ValueError(
+            f"{source}: expected matching 1D non-empty BN stats, got {tuple(mean.shape)} and {tuple(var.shape)}"
+        )
+    if mean.numel() % 4 != 0:
+        raise ValueError(f"{source}: channel count must be divisible by 4, got {mean.numel()}")
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError(f"{source}: batch_norm_eps must be finite and >= 0, got {eps}")
+    if not torch.isfinite(mean).all() or not torch.isfinite(var).all():
+        raise ValueError(f"{source}: BN running_mean and running_var must be finite")
+    if (var < 0).any() or not ((var + eps) > 0).all():
+        raise ValueError(f"{source}: BN running_var must be >= 0 with running_var + eps > 0")
+    return mean, var, eps
+
+
+def _read_flux2_bn_eps(config_path: Path) -> float:
+    if not config_path.is_file():
+        return 1e-4
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{config_path}: expected JSON object for VAE config")
+    raw = data.get("batch_norm_eps")
+    return 1e-4 if raw is None else float(raw)
+
+
+def _load_bn_from_safetensors(path: Path, eps: float) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        mean_key = var_key = None
+        for key in f.keys():
+            norm = key.removeprefix("first_stage_model.").removeprefix("module.")
+            if norm == "bn.running_mean":
+                mean_key = key
+            elif norm == "bn.running_var":
+                var_key = key
+        if mean_key is None and var_key is None:
+            return None
+        if mean_key is None or var_key is None:
+            missing = "bn.running_mean" if mean_key is None else "bn.running_var"
+            raise ValueError(f"{path}: incomplete FLUX.2 BN stats (missing {missing})")
+        mean = f.get_tensor(mean_key)
+        var = f.get_tensor(var_key)
+    return _validate_flux2_bn(mean, var, eps, source=str(path))
+
+
+def load_flux2_bn_stats(source: object) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+    """Extract `(running_mean, running_var, eps)` for FLUX.2 VAE latent denormalization.
+
+    Accepts a loaded VAE module exposing `.bn`, a VAE directory, a model directory containing
+    `vae/`, or a standalone FLUX.2 VAE `.safetensors` file (header-only lookup; does not load
+    VAE conv weights). Returns `None` if `source` is `None`, missing on disk, or has no `bn.*`
+    tensors (e.g. Mage-VAE). Raises `ValueError` on partial or corrupted BN statistics.
+    """
+    if source is None:
+        return None
+    if not isinstance(source, (str, Path)):
+        bn = getattr(source, "bn", None)
+        if bn is None:
+            return None
+        mean = getattr(bn, "running_mean", None)
+        var = getattr(bn, "running_var", None)
+        if mean is None or var is None:
+            raise ValueError("FLUX.2 VAE bn must expose running_mean and running_var")
+        eps = float(getattr(bn, "eps", 1e-4))
+        return _validate_flux2_bn(mean, var, eps, source="vae.bn")
+
+    text = str(source).strip()
+    if not text:
+        return None
+    p = Path(text)
+    if not p.exists():
+        return None
+
+    if p.is_file():
+        if p.suffix != ".safetensors":
+            return None
+        eps = _read_flux2_bn_eps(p.parent / "config.json") if p.name == "diffusion_pytorch_model.safetensors" else 1e-4
+        return _load_bn_from_safetensors(p, eps)
+
+    if not p.is_dir():
+        return None
+
+    vae_dir = p
+    single = vae_dir / "diffusion_pytorch_model.safetensors"
+    index = vae_dir / "diffusion_pytorch_model.safetensors.index.json"
+    if not single.is_file() and not index.is_file() and (p / "vae").is_dir():
+        vae_dir = p / "vae"
+        single = vae_dir / "diffusion_pytorch_model.safetensors"
+        index = vae_dir / "diffusion_pytorch_model.safetensors.index.json"
+
+    eps = _read_flux2_bn_eps(vae_dir / "config.json")
+    if single.is_file():
+        return _load_bn_from_safetensors(single, eps)
+
+    if index.is_file():
+        from safetensors import safe_open
+
+        data = json.loads(index.read_text(encoding="utf-8"))
+        weight_map = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"{index}: invalid safetensors index weight_map")
+        mean_entry = var_entry = None
+        for key, shard in weight_map.items():
+            norm = key.removeprefix("first_stage_model.").removeprefix("module.")
+            if norm == "bn.running_mean":
+                mean_entry = (key, shard)
+            elif norm == "bn.running_var":
+                var_entry = (key, shard)
+        if mean_entry is None and var_entry is None:
+            return None
+        if mean_entry is None or var_entry is None:
+            missing = "bn.running_mean" if mean_entry is None else "bn.running_var"
+            raise ValueError(f"{index}: incomplete FLUX.2 BN stats (missing {missing})")
+        with safe_open(str(vae_dir / mean_entry[1]), framework="pt", device="cpu") as f:
+            mean = f.get_tensor(mean_entry[0])
+        with safe_open(str(vae_dir / var_entry[1]), framework="pt", device="cpu") as f:
+            var = f.get_tensor(var_entry[0])
+        return _validate_flux2_bn(mean, var, eps, source=str(index))
+
+    return None
+
+
+def _mask_to_tokens(mask: torch.Tensor, b: int, h: int, w: int, patch: int) -> torch.Tensor:
+    """Normalize a token-level `(B,N)` or spatial mask to `(B,N)` float32 token weights."""
+    n = (h // patch) * (w // patch)
+    m = mask.detach().float()
+    if m.ndim == 2 and m.shape == (b, n):
+        return m
+    if m.ndim == 3 and m.shape == (b, h, w):
+        m = m.unsqueeze(1)
+    elif m.ndim == 5 and m.shape == (b, 1, 1, h, w):
+        m = m.reshape(b, 1, h, w)
+    elif m.ndim == 4 and m.shape == (b, 1, h, w):
+        pass
+    else:
+        raise ValueError(
+            f"mask shape {tuple(mask.shape)} is incompatible with clean {(b, h, w)} and patch {patch}"
+        )
+    return _tokenize(m, patch).mean(dim=-1)
+
+
 def hf_token_weights(
-    clean: torch.Tensor, patch: int, exponent: float, eps: float = 1e-6
+    clean: torch.Tensor,
+    patch: int,
+    exponent: float,
+    eps: float = 1e-6,
+    *,
+    mask: torch.Tensor | None = None,
+    unpack_2x2: bool = False,
+    flux2_bn: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ) -> torch.Tensor:
     """Per-token detail weights from the clean target, (B,C,H,W) -> (B,N), per-sample mean 1.
 
     The mean-1 rescale keeps the term's scale comparable to a plain x0-MSE for any `exponent`, so
     `hf_scale` means the same thing as `hf_exponent` is tuned.
+
+    When `unpack_2x2=True` (and `C % 4 == 0`), reverses optional `flux2_bn` `(mean, var, eps)`,
+    unpacks 2x2-packed FLUX.2 latents via `pixel_shuffle(..., 2)` onto the 8px grid, computes
+    `_laplacian_energy` there, and area-averages back onto the `(H // patch) * (W // patch)` token
+    grid via `patch * 2`.
+
+    Weights are computed in log-domain (shifted by the per-sample maximum) so arbitrarily large
+    exponents stay finite. When `mask` is provided, normalization is restricted to supervised
+    tokens (`m_tok > 0`) so outside-mask detail cannot collapse weights on smooth masked regions.
     """
-    detail = _tokenize(_laplacian_energy(clean), patch).mean(dim=-1)
-    raw = ((detail + eps) / (detail.mean(dim=-1, keepdim=True) + eps)) ** exponent
-    return raw / raw.mean(dim=-1, keepdim=True)
+    if clean.ndim != 4:
+        raise ValueError(f"hf_token_weights expects 4D (B,C,H,W), got {tuple(clean.shape)}")
+    b, c, h, w = clean.shape
+    if patch < 1 or h % patch or w % patch:
+        raise ValueError(f"latent {h}x{w} is not divisible by the patch size {patch}")
+    if not math.isfinite(exponent) or exponent < 0.0:
+        raise ValueError(f"hf_exponent must be finite and >= 0, got {exponent}")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+
+    z = clean.detach().float()
+    if flux2_bn is not None and not unpack_2x2:
+        raise ValueError("flux2_bn requires unpack_2x2=True")
+
+    if unpack_2x2 and c % 4 == 0:
+        if flux2_bn is not None:
+            mean, var, bn_eps = flux2_bn
+            if mean.ndim != 1 or var.ndim != 1 or mean.shape != (c,) or var.shape != (c,):
+                raise ValueError(
+                    f"flux2_bn stats shape mismatch: expected ({c},), got {tuple(mean.shape)} and {tuple(var.shape)}"
+                )
+            bn_eps = float(bn_eps)
+            if not math.isfinite(bn_eps) or bn_eps < 0.0:
+                raise ValueError(f"flux2_bn eps must be finite and >= 0, got {bn_eps}")
+            std = (var.detach().to(device=z.device, dtype=z.dtype) + bn_eps).sqrt().view(1, c, 1, 1)
+            mean_t = mean.detach().to(device=z.device, dtype=z.dtype).view(1, c, 1, 1)
+            z = z * std + mean_t
+        z_unpacked = torch.nn.functional.pixel_shuffle(z, 2)
+        detail = _tokenize(_laplacian_energy(z_unpacked), patch * 2).mean(dim=-1)
+    else:
+        if flux2_bn is not None:
+            raise ValueError(f"unpack_2x2 with flux2_bn requires channels divisible by 4, got {c}")
+        detail = _tokenize(_laplacian_energy(z), patch).mean(dim=-1)
+
+    log_d = torch.log(detail + eps)
+    if mask is None:
+        scaled = exponent * (log_d - log_d.max(dim=-1, keepdim=True).values)
+        raw = torch.exp(scaled)
+        return raw / raw.mean(dim=-1, keepdim=True)
+
+    m_tok = _mask_to_tokens(mask, b, h, w, patch).to(device=detail.device, dtype=detail.dtype)
+    support = m_tok > 0
+    has_support = support.any(dim=-1, keepdim=True)
+    masked_log_d = log_d.masked_fill(~support, float("-inf"))
+    log_max = masked_log_d.max(dim=-1, keepdim=True).values
+    log_max = torch.where(has_support, log_max, torch.zeros_like(log_max))
+    scaled = torch.where(support, exponent * (log_d - log_max), torch.zeros_like(log_d))
+    raw = torch.where(support, torch.exp(scaled), torch.zeros_like(log_d))
+
+    m_pos = torch.where(support, m_tok, torch.zeros_like(m_tok))
+    m_sum = m_pos.sum(dim=-1, keepdim=True)
+    wm_sum = (raw * m_pos).sum(dim=-1, keepdim=True)
+    valid = has_support & (wm_sum > 0)
+    safe_wm = torch.where(valid, wm_sum, torch.ones_like(wm_sum))
+    return torch.where(valid, raw * (m_sum / safe_wm), torch.zeros_like(raw))
 
 
 def hf_snr_gate(timesteps, snr_cut=1.0/9.0, min_gate=0.1, power=1.0):
@@ -490,6 +721,8 @@ def hf_loss(
     snr_cut: float | None = None,
     min_gate: float = 0.1,
     power: float = 1.0,
+    unpack_2x2: bool = False,
+    flux2_bn: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ) -> torch.Tensor:
     """Detail-weighted MSE on the *predicted clean estimate*, for 5D (B,C,T,H,W) latents with T=1.
 
@@ -503,6 +736,10 @@ def hf_loss(
     A supplied SNR gate attenuates high-noise tokens without renormalizing it away.
     Direct callers can omit snr_cut for the historical ungated result; the trainer
     passes its configured gate (default cutoff 1/9, floor 0.1, power 1).
+
+    For 2x2-packed FLUX.2 128ch latents (e.g. MOSS-Image), pass `unpack_2x2=True` (and optional
+    `flux2_bn=(running_mean, running_var, eps)` from `load_flux2_bn_stats`) so Laplacian energy is
+    measured on the unpacked 8px grid before area-pooling back to model tokens.
     """
     b, c, t_dim, h, w = clean.shape
     if t_dim != 1:
@@ -517,10 +754,21 @@ def hf_loss(
     x0_pred = noisy.detach().float() - times * model_pred.float()
     x0_pred = x0_pred.reshape(b, c, h, w)
 
+    m_tok = None
+    if mask is not None:
+        m_tok = _mask_to_tokens(mask, b, h, w, patch).to(device=clean.device, dtype=torch.float32)
+
     # `clean` is data and carries no grad, so the weights are already constant; detach anyway so a
     # future change that puts the target in the graph cannot silently start training the weights.
     with torch.no_grad():
-        w_tok = hf_token_weights(clean, patch, exponent)
+        w_tok = hf_token_weights(
+            clean,
+            patch,
+            exponent,
+            mask=m_tok,
+            unpack_2x2=unpack_2x2,
+            flux2_bn=flux2_bn,
+        )
 
     per_token = _tokenize(x0_pred - clean, patch).square().mean(dim=-1)
     if snr_cut is not None and min_gate != 1.0:
@@ -529,16 +777,16 @@ def hf_loss(
         gate = hf_snr_gate(times, snr_cut, min_gate, power).expand(b,1,1,h,w)
         per_token = per_token * _tokenize(gate.reshape(b,1,h,w),patch).mean(dim=-1)
 
-    if mask is None:
+    if m_tok is None:
         return (w_tok * per_token).mean(dim=-1).mean()
 
     # Pool the mask to token resolution the same way the loss is tokenized, so a partially
-    # feathered token contributes in proportion to how much of it is supervised. Normalised by
-    # the mask's own weight, not by token count: dividing by the full token count would shrink
-    # the loss simply because fewer tokens are supervised, making the term's magnitude depend
-    # on mask size rather than on error.
-    m = mask.reshape(b, 1, h, w).expand(b, c, h, w).float()
-    m_tok = _tokenize(m, patch).mean(dim=-1)
-    num = (w_tok * per_token * m_tok).sum(dim=-1)
-    den = (w_tok * m_tok).sum(dim=-1).clamp_min(1e-8)
-    return (num / den).mean()
+    # feathered token contributes in proportion to how much of it is supervised. Weights were
+    # normalized over the supervised support above; guard only true zero-mask denominators so a
+    # small supervised region is never crushed by an arbitrary floor.
+    with torch.no_grad():
+        wm = w_tok * m_tok.clamp_min(0.0)
+        den = wm.sum(dim=-1, keepdim=True)
+        safe_den = torch.where(den > 0, den, torch.ones_like(den))
+        norm_w = torch.where(den > 0, wm / safe_den, torch.zeros_like(wm))
+    return (norm_w * per_token).sum(dim=-1).mean()

@@ -60,7 +60,7 @@ class TokenBudgetBatchSampler(BucketBatchSampler):
         super().__init__(dataset, batch_size=1, shuffle=shuffle, drop_last=drop_last, seed=seed)
         self.token_budget = int(token_budget)
         self.max_text_tokens = int(max_text_tokens)
-        self.ddp_group_size = max(2, int(ddp_group_size))
+        self.ddp_group_size = max(1, int(ddp_group_size))
         self._entry_tokens = [
             estimate_entry_tokens(e, self.max_text_tokens) for e in dataset.entries
         ]
@@ -106,14 +106,38 @@ class TokenBudgetBatchSampler(BucketBatchSampler):
 
         all_packs = closed_packs + open_packs
         all_packs.sort(key=lambda item: item[1], reverse=True)
-        # Keep only complete DDP-sized groups in the shuffled pool; keep any trailing
+        # Keep only complete DDP-sized groups in the balanced pool; keep any trailing
         # remainder at the end so it never shifts subsequent rank-matched groups out of phase.
         group = self.ddp_group_size
         full_end = (len(all_packs) // group) * group
         groups = [all_packs[i : i + group] for i in range(0, full_end, group)]
         tail = all_packs[full_end:]
-        if self.shuffle:
-            rng.shuffle(groups)
+        if groups:
+            # Randomize rank positions inside each balanced group and rotate both group order
+            # and within-group rank positions deterministically across epochs. This avoids
+            # systematically assigning heavier packs to earlier ranks and ensures Accelerate's
+            # `even_batches` padding (which repeats index 0) rotates fairly instead of doubling
+            # the largest pack every epoch.
+            n_groups = len(groups)
+            for g_idx, chunk in enumerate(groups):
+                if len(chunk) > 1:
+                    chunk_cycle, chunk_offset = divmod(
+                        self.epoch // max(1, n_groups), len(chunk)
+                    )
+                    if self.shuffle:
+                        random.Random(
+                            self.seed * 1000003 + g_idx * 9176 + chunk_cycle
+                        ).shuffle(chunk)
+                    if chunk_offset:
+                        chunk[:] = chunk[chunk_offset:] + chunk[:chunk_offset]
+            if n_groups > 1:
+                grp_cycle, grp_offset = divmod(self.epoch, n_groups)
+                if self.shuffle:
+                    random.Random(self.seed * 1000003 + grp_cycle).shuffle(groups)
+                if grp_offset:
+                    groups = groups[grp_offset:] + groups[:grp_offset]
+        if self.shuffle and len(tail) > 1:
+            rng.shuffle(tail)
         batches = [pack for chunk in groups for pack, _ in chunk] + [pack for pack, _ in tail]
         self._cached_epoch = self.epoch
         self._cached_batches = batches

@@ -382,7 +382,10 @@ SPEC: dict[str, Spec] = {
     ),
     "train.max_text_tokens": _spec(
         "Maximum text tokens",
-        "Caption token budget after removing the Qwen3-VL system prefix.",
+        "Maximum encoded text sequence length. On MOSS-Image, the full chat-templated prompt "
+        "(including user/assistant markers and the thinking suffix) is right-truncated at this "
+        "limit without stripping a system prefix; on Mage-Flow, it bounds the caption after "
+        "removing the Qwen3-VL system prefix. Increase if long captions exceed 512 tokens.",
         lambda: F.IntEditor(1, 4096),
     ),
     # ------------------------------------------------------------------ train
@@ -707,9 +710,13 @@ SPEC: dict[str, Spec] = {
     ),
     "dataset.tier_collapse": _spec(
         "Tier collapse handling",
-        "What to do when two tiers pick the same bucket for one image, which happens above that "
-        "image's native area.\n\ndedup: one entry (default). repeat: keep both, so a small image's "
-        "repeat factor silently equals the ladder length.",
+        "What to do when a higher tier picks the same bucket as a lower tier for an image, "
+        "which happens above that image's native area.\n\ndedup (default): keep only the first "
+        "tier where the bucket appears — in simultaneous multi-resolution each collapsed image "
+        "trains once, and in staged resolution schedules upper stages train only on images whose "
+        "bucket genuinely grew.\nrepeat: keep smaller images in every tier/stage at their native "
+        "bucket (in simultaneous multi-res this multiplies their repeat count; in staged schedules "
+        "it keeps them in upper stages at lower resolution).",
         lambda: F.ChoiceEditor(["dedup", "repeat"]),
     ),
     "dataset.min_source_area": _spec(
@@ -732,8 +739,8 @@ SPEC: dict[str, Spec] = {
     ),
     "dataset.bucket_reso_steps": _spec(
         "Bucket step",
-        "Bucket sides are multiples of this. 64 matches sd-scripts.",
-        lambda: F.IntEditor(8, 256, 8),
+        "Bucket sides are multiples of this (minimum 16; FLUX.2 / MOSS require multiples of 16 for 2x2 latent packing). 64 matches sd-scripts.",
+        lambda: F.IntEditor(16, 256, 16),
     ),
     "dataset.bucket_no_upscale": _spec(
         "Never upscale",
@@ -1110,7 +1117,9 @@ SPEC: dict[str, Spec] = {
     ),
     "flow.hf_exponent": _spec(
         "High-frequency exponent",
-        "Controls detail weighting in the auxiliary token loss. Mage-Flow uses one latent pixel per token, so patch-local variance is zero and this exponent has no effect.",
+        "Exponent applied to each token's normalized spatial Laplacian detail energy in the auxiliary HF loss. "
+        "Higher values (> 1) concentrate weighting more sharply on high-detail edges and textures, including at patch size 1; "
+        "1.0 weights linearly by Laplacian energy.",
         lambda: F.FloatEditor(0.1, 5.0, 0.1, 2),
     ),
     # ------------------------------------------------------------------ optimizer
@@ -1285,8 +1294,9 @@ SPEC: dict[str, Spec] = {
         "Train AdaLN",
         "Full finetuning only. Enabled by default; disable to freeze AdaLN modulation and timestep projections. "
         "Leave AdaLN LR blank to use the main optimizer LR, or enter a separate rate (e.g. 2e-6). "
-        "Applies to shared and per-block modulation, timestep projections, and final normalization. Zero freezes AdaLN. "
-        "Training AdaLN adds gradient and optimizer-state memory. LoRA always freezes AdaLN.",
+        "Applies to shared/per-block modulation, timestep projections, and head modulation (on MOSS-Image, "
+        "final_norm_video belongs to 'base' and stays trainable when AdaLN is frozen; on Mage-Flow, norm_out is included). "
+        "Zero freezes AdaLN. Training AdaLN adds gradient and optimizer-state memory. LoRA always freezes AdaLN.",
         lambda: F.TrainComponentEditor("Train AdaLN"),
         inline_label=True,
     ),
@@ -1356,7 +1366,7 @@ SPEC: dict[str, Spec] = {
         "Multiplies PEFT lora_B learning rate relative to lora_A (1.0 = standard LoRA). "
         "Because PEFT Gaussian init starts lora_A large while lora_B starts at zero, 2–4x helps lora_B grow faster "
         "without destabilizing lora_A. Composes with component LRs and MOSS block LRs. PEFT LoRA only.",
-        lambda: F.FloatEditor(0.1, 64.0, step=0.5, decimals=2),
+        lambda: F.FloatEditor(1e-6, float_info.max, step=0.5, decimals=6),
     ),
     "adapter.lokr_factor": _spec(
         "LoKr factor",
@@ -1474,7 +1484,9 @@ SPEC: dict[str, Spec] = {
     ),
     "quant.group_size": _spec(
         "Group size",
-        "0 = per-channel; -1 = row-wise for frozen INT8 matmul. SDNQ internal.",
+        "SDNQ group size. 0 = SDNQ automatic grouping (per-channel on small matrices, but auto-groups wide "
+        "matrices such as MOSS 3072 into groups of 1024); -1 = strict row-wise per-channel (required for "
+        "frozen/training INT8 matmul); positive values set an explicit group width.",
         lambda: F.IntEditor(-1, 1024),
     ),
     "quant.use_stochastic_rounding": _spec(

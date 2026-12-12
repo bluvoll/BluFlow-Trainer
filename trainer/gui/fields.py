@@ -12,6 +12,8 @@ the only honest spelling: `component_lr.mlp` unset inherits `optimizer.lr`, whil
 
 from __future__ import annotations
 
+import copy
+import math
 from sys import float_info
 
 from PySide6 import QtCore, QtWidgets
@@ -139,13 +141,32 @@ class IntEditor(_Blockable):
         w.setRange(lo, hi)
         w.setSingleStep(step)
         super().__init__(w)
-        w.valueChanged.connect(self._emit)
+        self._has_original = False
+        w.valueChanged.connect(self._on_changed)
+
+    def _on_changed(self, *_):
+        if not self._applying:
+            self._has_original = False
+            self._emit()
 
     def get(self):
-        return int(self.widget.value())
+        current = int(self.widget.value())
+        if self._has_original and current == getattr(self, "_rendered_value", None):
+            return self._original_value
+        return current
 
     def _set(self, value):
-        self.widget.setValue(int(value or 0))
+        if value is None:
+            self._has_original = False
+            self.widget.setValue(0)
+            return
+        self._original_value = value
+        self._has_original = True
+        if isinstance(value, int) and not isinstance(value, bool):
+            self.widget.setValue(max(self.widget.minimum(), min(self.widget.maximum(), value)))
+        else:
+            self.widget.setValue(self.widget.minimum())
+        self._rendered_value = int(self.widget.value())
 
 
 class OptIntEditor(_Blockable):
@@ -219,23 +240,41 @@ class FloatEditor(_Blockable):
         w.setSingleStep(step)
         w.setDecimals(decimals)
         super().__init__(w)
-        w.valueChanged.connect(self._emit)
+        self._has_original = False
+        w.valueChanged.connect(self._on_changed)
+
+    def _on_changed(self, *_):
+        if not self._applying:
+            self._has_original = False
+            self._emit()
 
     def get(self):
         current = float(self.widget.value())
-        # Display precision must not change an untouched TOML value (e.g. 1/9).
-        if current == getattr(self, '_rendered_value', None):
+        # Display precision or widget bounds must not rewrite an untouched TOML value
+        # (e.g. 1/9, LoRA+ ratios outside spinbox bounds, or negative block_lr ramp minima).
+        if self._has_original and current == getattr(self, '_rendered_value', None):
             return self._original_value
         return current
 
     def _set(self, value):
-        original = float(value or 0.0)
-        self.widget.setValue(original)
+        if value is None:
+            self._has_original = False
+            self.widget.setValue(0.0)
+            return
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            self._original_value = value
+            self._has_original = True
+            self.widget.setValue(self.widget.minimum())
+            self._rendered_value = float(self.widget.value())
+            return
+        original = float(value)
+        if math.isfinite(original):
+            self.widget.setValue(original)
+        else:
+            self.widget.setValue(self.widget.minimum())
         self._rendered_value = float(self.widget.value())
-        self._original_value = (
-            original if self.widget.minimum() <= original <= self.widget.maximum()
-            else self._rendered_value
-        )
+        self._original_value = original
+        self._has_original = True
 
 
 class SciEditor(_Blockable):
@@ -496,13 +535,24 @@ class BucketMapEditor(_Blockable):
         super().__init__(w)
         w.textChanged.connect(self._emit)
 
+    @staticmethod
+    def _parse_int(text: str) -> int:
+        # Strict integer parsing only: never silently truncate floats like "2.5" -> 2.
+        s = text.strip()
+        if not s:
+            raise ValueError("empty integer")
+        digits = s[1:] if s[0] in "+-" else s
+        if not digits.isdigit():
+            raise ValueError(f"not an integer: {text!r}")
+        return int(s)
+
     def get(self):
         text = self.widget.text().strip()
         if not text:
             return text
         if "=" not in text:
             try:
-                return int(float(text))
+                return self._parse_int(text)
             except ValueError:
                 return text
         out = {}
@@ -514,17 +564,22 @@ class BucketMapEditor(_Blockable):
                 return text
             k, _, v = part.partition("=")
             try:
-                out[int(float(k.strip()))] = int(float(v.strip()))
+                out[self._parse_int(k)] = self._parse_int(v)
             except ValueError:
                 return text
         return out or text
 
     def _set(self, value):
         if isinstance(value, dict):
-            items = sorted((int(k), int(v)) for k, v in value.items())
+            def _sort_key(item):
+                k = item[0]
+                return (0, k) if type(k) is int else (1, str(k))
+            items = sorted(value.items(), key=_sort_key)
             self.widget.setText(", ".join(f"{k}={v}" for k, v in items))
+        elif value is None:
+            self.widget.setText("")
         else:
-            self.widget.setText(str(int(value or 1)))
+            self.widget.setText(str(value))
 
 
 class WeightsEditor(_Blockable):
@@ -1048,6 +1103,7 @@ class BlockLRRangesEditor(_Blockable):
     def __init__(self):
         box = QtWidgets.QWidget()
         super().__init__(box)
+        self._raw_invalid = None
         layout = QtWidgets.QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
         self.table = QtWidgets.QTableWidget(0, 4)
@@ -1069,8 +1125,17 @@ class BlockLRRangesEditor(_Blockable):
         layout.addWidget(note)
 
     def _add(self, *_):
+        if self._raw_invalid is not None:
+            self._raw_invalid = None
         ranges = self.get()
-        covered = {i for row in ranges for i in range(row['start'], row['end'] + 1)}
+        covered = {
+            i
+            for row in ranges
+            if isinstance(row, dict)
+            and type(row.get('start')) is int
+            and type(row.get('end')) is int
+            for i in range(row['start'], row['end'] + 1)
+        }
         remaining = sorted(set(range(BLOCK_COUNT)) - covered)
         if remaining:
             self.set(ranges + [dict(start=remaining[0], end=remaining[0], lr_mul=1.0)])
@@ -1079,11 +1144,29 @@ class BlockLRRangesEditor(_Blockable):
     def _remove(self):
         row = self.table.currentRow()
         if row >= 0:
+            self._raw_invalid = None
             self.table.removeRow(row)
             self._emit()
 
     def _set(self, value):
+        self._raw_invalid = None
         self.table.setRowCount(0)
+        if value is not None and not isinstance(value, list):
+            self._raw_invalid = copy.deepcopy(value)
+            return
+        for entry in value or []:
+            if (
+                not isinstance(entry, dict)
+                or not {'start', 'end', 'lr_mul'} <= entry.keys()
+                or type(entry['start']) is not int
+                or type(entry['end']) is not int
+                or isinstance(entry['lr_mul'], bool)
+                or not isinstance(entry['lr_mul'], (int, float))
+                or not math.isfinite(entry['lr_mul'])
+            ):
+                self.table.setRowCount(0)
+                self._raw_invalid = copy.deepcopy(value)
+                return
         for entry in value or []:
             row = self.table.rowCount()
             self.table.insertRow(row)
@@ -1108,11 +1191,18 @@ class BlockLRRangesEditor(_Blockable):
             scale.setAccessibleName(f'Range {row + 1} Scale LR by depth')
             scale.setChecked(entry.get('scale_by_depth') is True)
             scale.setProperty('scaleByDepth', entry.get('scale_by_depth'))
+            scale._extra_keys = {
+                k: copy.deepcopy(v)
+                for k, v in entry.items()
+                if k not in ('start', 'end', 'lr_mul', 'scale_by_depth')
+            }
             scale.toggled.connect(lambda checked, box=scale: box.setProperty('scaleByDepth', checked))
             scale.toggled.connect(self._emit)
             self.table.setCellWidget(row, 3, scale)
 
     def get(self):
+        if self._raw_invalid is not None:
+            return copy.deepcopy(self._raw_invalid)
         ranges = []
         for row in range(self.table.rowCount()):
             target = self.table.cellWidget(row, 2)
@@ -1121,9 +1211,13 @@ class BlockLRRangesEditor(_Blockable):
                 multiplier = target.property('originalMultiplier')
             entry = dict(start=self.table.cellWidget(row, 0).value(),
                          end=self.table.cellWidget(row, 1).value(), lr_mul=multiplier)
-            scale = self.table.cellWidget(row, 3).property('scaleByDepth')
+            scale_widget = self.table.cellWidget(row, 3)
+            scale = scale_widget.property('scaleByDepth')
             if scale is not None:
                 entry['scale_by_depth'] = scale
+            extra = getattr(scale_widget, '_extra_keys', None)
+            if extra:
+                entry.update(copy.deepcopy(extra))
             ranges.append(entry)
         return ranges
 

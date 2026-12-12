@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import time
+import uuid
 from dataclasses import replace, asdict
 from itertools import islice, accumulate
 from pathlib import Path
@@ -47,7 +48,7 @@ from tqdm import tqdm
 from ..data.dataset import MageFlowDataset, BucketBatchSampler, collate, resume_caption_fields
 from ..modeling.loader import model_load_kwargs, load_components, encode_prompts
 from .config import Config, load_config
-from .flow import flow_loss, hf_loss, prepare_training_flow_batch, effective_timesteps
+from .flow import flow_loss, hf_loss, load_flux2_bn_stats, prepare_training_flow_batch, effective_timesteps
 from .optim import StageLRScheduler, build_optimizer, build_scheduler, estimate_optimizer_bytes
 from .params import (
     apply_adapter,
@@ -195,6 +196,7 @@ class Trainer:
             mixed_precision="no",
             dynamo_plugin=self._dynamo_plugin(),
         )
+        self._validate_accelerator_state()
         if (cfg.quant.mode == "training" or cfg.quant.backend == "convrot" or cfg.quant.frozen_matmul) and self.accelerator.num_processes > 1:
             from .distributed import configure_quantized_ddp
             self.accelerator.ddp_handler = configure_quantized_ddp(find_unused_parameters=need_unused)
@@ -334,6 +336,8 @@ class Trainer:
         self.successful_updates = 0
         self.skipped_updates = 0
         self.consecutive_nonfinite = 0
+        self.total_images_seen = 0
+        self.total_supervised_tokens = 0.0
         self.global_step = 0
         self.start_epoch = 0
         self.resume_skip_batches = 0
@@ -342,7 +346,28 @@ class Trainer:
             self._resume(cfg.train.resume_from)
 
     def _dynamo_plugin(self):
-        return None
+        # Regional compilation is managed explicitly by `transformer.configure_execution(...)`.
+        # Returning an explicit disabled plugin prevents ACCELERATE_DYNAMO_BACKEND from silently
+        # wrapping the model when train.compile is disabled (or double-compiling when enabled).
+        from accelerate.utils import TorchDynamoPlugin
+        return TorchDynamoPlugin(backend="no")
+
+    def _validate_accelerator_state(self) -> None:
+        cfg = self.cfg
+        effective_accum = self.accelerator.gradient_accumulation_steps
+        if effective_accum != cfg.train.gradient_accumulation_steps:
+            raise RuntimeError(
+                f"Accelerate resolved gradient_accumulation_steps={effective_accum}, which does "
+                f"not match train.gradient_accumulation_steps={cfg.train.gradient_accumulation_steps}. "
+                f"Unset ACCELERATE_GRADIENT_ACCUMULATION_STEPS or align your Accelerate config."
+            )
+        if (
+            cfg.optimizer.gradient_release or cfg.optimizer.fused_optimizer_groups > 0
+        ) and effective_accum != 1:
+            raise RuntimeError(
+                f"gradient_release / fused_optimizer_groups require effective "
+                f"gradient_accumulation_steps=1, got {effective_accum}."
+            )
 
 
     # ---------------------------------------------------------------- data
@@ -350,7 +375,7 @@ class Trainer:
     def _build_data(self) -> None:
         cfg = self.cfg
         cfg.resolution_schedule.validate(cfg)
-        dataset_cfg = replace(cfg.dataset, tier_collapse='repeat') if cfg.resolution_schedule.enabled else cfg.dataset
+        dataset_cfg = cfg.dataset
         if cfg.slider.enabled:
             # Slider steps never read dataset captions, so uncaptioned latents and stale caption
             # modes (including MOSS JSON/bbox sidecars) must not trigger dataset caption loading.
@@ -405,29 +430,59 @@ class Trainer:
                 # `batch_sampler.__iter__()` always executes in the main process and encodes
                 # epoch in each yielded index tuple, so workers can stay resident across epochs.
                 persistent_workers=cfg.train.num_workers > 0,
-                generator=torch.Generator().manual_seed(cfg.train.seed) if self.dataset.weighted else None,
+                # Always isolate DataLoader worker seeding from global CPU RNG so mid-epoch
+                # resume never shifts PEFT LoKr dropout or other CPU random draws.
+                generator=torch.Generator().manual_seed(cfg.train.seed),
             )
+
+            if cfg.curriculum:
+                # Attach curriculum/texture before measuring sampler lengths so
+                # texture_ok bucket splitting and oversize="skip" filtering are active.
+                self.sampler.set_curriculum(
+                    cfg.curriculum, cfg.train.epochs, cfg.dataset.texture,
+                    total_steps=cfg.train.max_steps,
+                    gradient_accumulation_steps=cfg.train.gradient_accumulation_steps,
+                    num_processes=self.accelerator.num_processes,
+                )
 
             # `self.sampler` is unsharded; Accelerate's BatchSamplerShard splits it across ranks and
             # pads with even_batches, so each rank sees ceil(total / num_processes) batches. The
             # trailing partial accumulation group still steps (end_of_dataloader sync), hence ceil()
             # again -- nothing is dropped.
-            total_batches = len(self.sampler)
-            per_rank = math.ceil(total_batches / self.accelerator.num_processes)
-            steps_per_epoch = math.ceil(per_rank / cfg.train.gradient_accumulation_steps)
+            has_skip_texture = bool(
+                cfg.curriculum
+                and any(getattr(p, "mode", "fullres") == "texture" for p in cfg.curriculum.phases)
+                and getattr(cfg.dataset.texture, "oversize", "pad") == "skip"
+            )
+            variable_epoch_steps = (
+                getattr(self.dataset, "weighted", False)
+                or (cfg.train.pack_resolutions and cfg.train.pack_mode == "tokens")
+                or has_skip_texture
+            )
 
-            self.total_batches = total_batches
-            self.total_steps = cfg.train.max_steps or steps_per_epoch * cfg.train.epochs
-            self.steps_per_epoch = steps_per_epoch
-            if getattr(self.dataset, 'weighted', False):
-                self.epoch_steps = []
-                for epoch in range(cfg.train.epochs):
-                    self.sampler.set_epoch(epoch)
-                    self.epoch_steps.append(math.ceil(math.ceil(len(self.sampler) / self.accelerator.num_processes)
-                                                      / cfg.train.gradient_accumulation_steps))
+            def _measure_horizon() -> None:
                 self.sampler.set_epoch(0)
-                self.sampler.epoch_step_offsets = [0] + list(accumulate(self.epoch_steps))[:-1]
-                self.total_steps = cfg.train.max_steps or sum(self.epoch_steps)
+                total_batches = len(self.sampler)
+                per_rank = math.ceil(total_batches / self.accelerator.num_processes)
+                steps_per_epoch = math.ceil(per_rank / cfg.train.gradient_accumulation_steps)
+                self.total_batches = total_batches
+                self.steps_per_epoch = steps_per_epoch
+                self.total_steps = cfg.train.max_steps or steps_per_epoch * cfg.train.epochs
+                if variable_epoch_steps:
+                    self.epoch_steps = []
+                    for epoch in range(cfg.train.epochs):
+                        self.sampler.set_epoch(epoch)
+                        self.epoch_steps.append(
+                            math.ceil(
+                                math.ceil(len(self.sampler) / self.accelerator.num_processes)
+                                / cfg.train.gradient_accumulation_steps
+                            )
+                        )
+                    self.sampler.set_epoch(0)
+                    self.sampler.epoch_step_offsets = [0] + list(accumulate(self.epoch_steps))[:-1]
+                    self.total_steps = cfg.train.max_steps or sum(self.epoch_steps)
+
+            _measure_horizon()
             if cfg.curriculum:
                 self.sampler.set_curriculum(
                     cfg.curriculum, cfg.train.epochs, cfg.dataset.texture,
@@ -435,25 +490,19 @@ class Trainer:
                     gradient_accumulation_steps=cfg.train.gradient_accumulation_steps,
                     num_processes=self.accelerator.num_processes,
                 )
+                if has_skip_texture:
+                    _measure_horizon()
+                    self.sampler.set_curriculum(
+                        cfg.curriculum, cfg.train.epochs, cfg.dataset.texture,
+                        total_steps=self.total_steps,
+                        gradient_accumulation_steps=cfg.train.gradient_accumulation_steps,
+                        num_processes=self.accelerator.num_processes,
+                    )
 
         self.data_epoch = self.data_cursor = 0
         self.sampling_identity = None
-        if (
-            getattr(self.dataset, "weighted", False)
-            or (cfg.train.pack_resolutions and cfg.train.pack_mode == "tokens")
-        ) and not cfg.resolution_schedule.enabled:
-            import hashlib
-            payload = dict(version=2, dataset=asdict(cfg.dataset),
-                           entries=[(str(e.latent_path.resolve()), e.bucket, e.resolution, *resume_caption_fields(e),
-                                     (e.path if self.dataset.encode_on_the_fly else e.latent_path).stat().st_size,
-                                     (e.path if self.dataset.encode_on_the_fly else e.latent_path).stat().st_mtime_ns)
-                                    for e in self.dataset.entries],
-                           batch=cfg.train.batch_size, world=self.accelerator.num_processes,
-                           accumulation=cfg.train.gradient_accumulation_steps, seed=cfg.train.seed,
-                           epochs=cfg.train.epochs, max_steps=cfg.train.max_steps,
-                           **({"pack_mode": cfg.train.pack_mode, "pack_token_budget": cfg.train.pack_token_budget}
-                              if cfg.train.pack_resolutions and cfg.train.pack_mode == "tokens" else {}))
-            self.sampling_identity = hashlib.sha256(json.dumps(payload, sort_keys=True, default=sorted).encode()).hexdigest()
+        if not cfg.resolution_schedule.enabled:
+            self.sampling_identity = self._compute_sampling_identity()
 
         # Progress display. The bar is main-process-only: under DDP every rank runs this loop, and
         # N ranks writing \r to the same terminal is unreadable.
@@ -466,6 +515,63 @@ class Trainer:
         # excludes torch.compile and the first dataloader fork -- both one-off costs that would
         # otherwise inflate every estimate for the rest of the run.
         self._eta_anchor: tuple[float, int] | None = None
+
+    @staticmethod
+    def _mask_fingerprint(mask: torch.Tensor | None):
+        if mask is None:
+            return None
+        import hashlib
+        arr = mask.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        return (list(arr.shape), hashlib.sha256(arr.numpy().tobytes()).hexdigest())
+
+    def _compute_sampling_identity(self) -> str:
+        import hashlib
+        cfg = self.cfg
+        encode_live = bool(getattr(self.dataset, "encode_on_the_fly", False))
+        entries = []
+        for e in self.dataset.entries:
+            data_file = e.path if encode_live else e.latent_path
+            st = data_file.stat()
+            entries.append((
+                str(e.latent_path.resolve()),
+                e.bucket,
+                e.resolution,
+                getattr(e, "texture_ok", True),
+                *resume_caption_fields(e),
+                st.st_size,
+                st.st_mtime_ns,
+                self._mask_fingerprint(getattr(e, "mask", None)),
+            ))
+        payload = dict(
+            version=3,
+            dataset=asdict(cfg.dataset),
+            entries=entries,
+            batch=cfg.train.batch_size,
+            world=self.accelerator.num_processes,
+            accumulation=cfg.train.gradient_accumulation_steps,
+            seed=cfg.train.seed,
+            epochs=cfg.train.epochs,
+            max_steps=cfg.train.max_steps,
+            pack_resolutions=bool(cfg.train.pack_resolutions),
+            pack_mode=cfg.train.pack_mode,
+            pack_token_budget=(
+                cfg.train.pack_token_budget
+                if cfg.train.pack_resolutions and cfg.train.pack_mode == "tokens"
+                else None
+            ),
+            max_text_tokens=cfg.train.max_text_tokens,
+            curriculum=[asdict(p) for p in cfg.curriculum.phases] if getattr(cfg, "curriculum", None) else [],
+        )
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=sorted).encode()).hexdigest()
+
+    def _hf_loss_kwargs(self, channels: int) -> dict:
+        kwargs = dict(self.cfg.flow.hf_gate_kwargs())
+        if getattr(self, "hf_unpack_2x2", False) and channels % 4 == 0:
+            kwargs["unpack_2x2"] = True
+            bn = getattr(self, "hf_flux2_bn", None)
+            if bn is not None and bn[0].numel() == channels:
+                kwargs["flux2_bn"] = bn
+        return kwargs
 
     # --------------------------------------------------------------- model
 
@@ -513,11 +619,29 @@ class Trainer:
         # model rather than configured -- a mismatch would weight the wrong spatial extent.
         # patch_size is (T, H, W); T is 1 for images and the spatial dims are square.
         self.hf_patch = None
+        self.hf_unpack_2x2 = False
+        self.hf_flux2_bn = None
         if cfg.flow.hf_scale > 0.0:
             ph = pw = self.transformer.patch_size
             if ph != pw:
                 raise ValueError(f"hf loss assumes a square patch, got {ph}x{pw}")
             self.hf_patch = ph
+            self.hf_unpack_2x2 = bool(cfg.train.model_family == "moss_image" or cfg.train.flux2_vae)
+            if self.hf_unpack_2x2:
+                bn_stats = None
+                if self.components.vae is not None:
+                    bn_stats = load_flux2_bn_stats(self.components.vae)
+                if bn_stats is None:
+                    bn_source = cfg.train.vae_path or cfg.train.model_path
+                    if bn_source:
+                        bn_stats = load_flux2_bn_stats(bn_source)
+                if bn_stats is not None:
+                    mean, var, eps = bn_stats
+                    self.hf_flux2_bn = (
+                        mean.to(device=self.accelerator.device, dtype=torch.float32),
+                        var.to(device=self.accelerator.device, dtype=torch.float32),
+                        float(eps),
+                    )
 
         if cfg.rti.enabled:
             self.rti_interface = self.transformer.configure_rti(
@@ -640,10 +764,15 @@ class Trainer:
 
     def _build_optimizer(self) -> None:
         cfg = self.cfg
+        param_order = (
+            list(self.transformer.parameters())
+            if getattr(self, "transformer", None) is not None
+            else None
+        )
         self.optimizer = build_optimizer(
             self.groups,
             cfg.optimizer,
-            param_order=list(self.transformer.parameters()),
+            param_order=param_order,
         )
         # Accelerate's scheduler wrapper advances the inner scheduler `num_processes` times per
         # `step()` call (accelerate/scheduler.py: it assumes the dataloader batch was multiplied by
@@ -891,6 +1020,12 @@ class Trainer:
         mask = batch.get("mask")
         if mask is not None:
             mask = mask.to(device, torch.float32, non_blocking=True).unsqueeze(2)
+            has_pos = (mask > 0).any()
+            self._last_step_weight = torch.where(
+                has_pos,
+                mask.new_tensor(float(latents.shape[0])),
+                mask.new_zeros(()),
+            )
 
         loss = flow_loss(pred, target, mask=mask)
         if self.paired_texture is not None:
@@ -907,7 +1042,8 @@ class Trainer:
         # would put a target back on exactly the region the mask exists to exclude.
         hf = self.cfg.flow.hf_scale * hf_loss(
             pred, noisy, latents, effective_timesteps(timesteps, second_t, token_mask),
-            self.hf_patch, self.cfg.flow.hf_exponent, mask=mask, **self.cfg.flow.hf_gate_kwargs()
+            self.hf_patch, self.cfg.flow.hf_exponent, mask=mask,
+            **self._hf_loss_kwargs(latents.shape[1]),
         )
         return loss + hf, hf
 
@@ -1055,7 +1191,7 @@ class Trainer:
         )
         if self.cfg.train.pack_mode == "tokens":
             # MOSS paper Eq. (3): per-token normalization across all valid image tokens in the pack,
-            # preserving mask weights when painted loss masks are present.
+            # preserving exact positive fractional mask weights and guarding only zero division.
             sq = sum(
                 (((y.float() - t.float()) ** 2) * m).sum()
                 if m is not None
@@ -1066,27 +1202,43 @@ class Trainer:
                 (m.expand_as(t).sum() if m is not None else t.numel())
                 for y, t, m in zip(predictions[:ordinary_count], targets[:ordinary_count], masks)
             )
-            denom_safe = denom.clamp(min=1.0) if isinstance(denom, torch.Tensor) else max(1, denom)
-            loss = sq / denom_safe
-            # Weight this microbatch by its spatial token count so variable-length packs
-            # maintain true Eq. (3) per-token weighting across accumulation & DDP ranks.
+            if isinstance(denom, torch.Tensor):
+                pos_denom = denom > 0
+                safe_denom = torch.where(pos_denom, denom, denom.new_ones(()))
+                loss = torch.where(pos_denom, sq / safe_denom, sq * 0.0)
+            else:
+                loss = sq / denom if denom > 0 else sq * 0.0
+            # Weight this microbatch by its exact positive spatial mask/token mass so variable-length
+            # packs and fractional masks maintain true Eq. (3) weighting across accumulation & DDP.
             if any(m is not None for m in masks):
                 tok_w = sum(
-                    m.sum() if m is not None else float(t.shape[-2] * t.shape[-1])
+                    m.sum().clamp(min=0.0)
+                    if m is not None
+                    else torch.tensor(float(t.shape[-2] * t.shape[-1]), device=device, dtype=torch.float32)
                     for t, m in zip(targets[:ordinary_count], masks)
                 )
                 self._last_step_weight = (
-                    tok_w.clamp(min=1.0) if isinstance(tok_w, torch.Tensor) else max(1.0, tok_w)
+                    tok_w.clamp(min=0.0) if isinstance(tok_w, torch.Tensor) else max(0.0, float(tok_w))
                 )
             else:
-                self._last_step_weight = max(
-                    1, sum(t.shape[-2] * t.shape[-1] for t in targets[:ordinary_count])
-                )
+                self._last_step_weight = sum(t.shape[-2] * t.shape[-1] for t in targets[:ordinary_count])
         else:
             # Legacy equal sample weighting: a large image must not gain extra influence merely
             # because it contributes more tokens to the packed attention kernel.
             loss = torch.stack([flow_loss(y,t,mask=m) for y,t,m in
                                 zip(predictions[:ordinary_count],targets[:ordinary_count],masks)]).mean()
+            if any(m is not None for m in masks):
+                has_pos = sum(
+                    (m > 0).any().to(torch.int32)
+                    if m is not None
+                    else torch.ones((), device=device, dtype=torch.int32)
+                    for m in masks
+                ) > 0
+                self._last_step_weight = torch.where(
+                    has_pos,
+                    torch.tensor(float(ordinary_count), device=device, dtype=torch.float32),
+                    torch.zeros((), device=device, dtype=torch.float32),
+                )
         if dedicated:
             # Keep ordinary loss unchanged; extra example has one full-batch sample's weight.
             denom_batch = (
@@ -1121,24 +1273,45 @@ class Trainer:
         hf_masks = masks + [None] * (len(predictions) - ordinary_count)
         if self.cfg.train.pack_mode == "tokens":
             weights = [
-                (lm.sum() if lm is not None else x.shape[-2] * x.shape[-1])
+                (lm.sum().clamp(min=0.0) if lm is not None else float(x.shape[-2] * x.shape[-1]))
                 for x, lm in zip(latents, hf_masks)
             ]
             total_w = sum(weights)
-            total_w_safe = total_w.clamp(min=1.0) if isinstance(total_w, torch.Tensor) else max(1, total_w)
-            hf = self.cfg.flow.hf_scale * sum(
-                (w / total_w_safe) * hf_loss(y, n, x, effective_timesteps(t, s, m), self.hf_patch,
-                                             self.cfg.flow.hf_exponent, mask=lm, **self.cfg.flow.hf_gate_kwargs())
-                for w, y, n, x, t, s, m, lm in zip(
-                    weights, predictions, noisy, latents, times, second_times, token_masks, hf_masks
+            if isinstance(total_w, torch.Tensor):
+                pos_w = total_w > 0
+                safe_total_w = torch.where(pos_w, total_w, total_w.new_ones(()))
+                hf_raw = sum(
+                    (w / safe_total_w) * hf_loss(
+                        y, n, x, effective_timesteps(t, s, m), self.hf_patch,
+                        self.cfg.flow.hf_exponent, mask=lm, **self._hf_loss_kwargs(x.shape[1]),
+                    )
+                    for w, y, n, x, t, s, m, lm in zip(
+                        weights, predictions, noisy, latents, times, second_times, token_masks, hf_masks
+                    )
                 )
-            )
+                hf = self.cfg.flow.hf_scale * torch.where(pos_w, hf_raw, hf_raw * 0.0)
+            elif total_w > 0:
+                hf = self.cfg.flow.hf_scale * sum(
+                    (w / total_w) * hf_loss(
+                        y, n, x, effective_timesteps(t, s, m), self.hf_patch,
+                        self.cfg.flow.hf_exponent, mask=lm, **self._hf_loss_kwargs(x.shape[1]),
+                    )
+                    for w, y, n, x, t, s, m, lm in zip(
+                        weights, predictions, noisy, latents, times, second_times, token_masks, hf_masks
+                    )
+                )
+            else:
+                hf = loss * 0.0
         else:
             hf = self.cfg.flow.hf_scale * torch.stack([
-                hf_loss(y,n,x,effective_timesteps(t,s,m),self.hf_patch,self.cfg.flow.hf_exponent,
-                        mask=lm,**self.cfg.flow.hf_gate_kwargs())
-                for y,n,x,t,s,m,lm in zip(
-                    predictions,noisy,latents,times,second_times,token_masks,hf_masks)]).mean()
+                hf_loss(
+                    y, n, x, effective_timesteps(t, s, m), self.hf_patch, self.cfg.flow.hf_exponent,
+                    mask=lm, **self._hf_loss_kwargs(x.shape[1]),
+                )
+                for y, n, x, t, s, m, lm in zip(
+                    predictions, noisy, latents, times, second_times, token_masks, hf_masks
+                )
+            ]).mean()
         return loss+hf,hf
 
     def _preserve_term(self) -> torch.Tensor | float:
@@ -1272,7 +1445,8 @@ class Trainer:
             return None
         state = dict(identity=self.sampler.identity, stage=self.stage_index, cursor=self.stage_cursor,
                     images=self.stage_images, attempts=self.stage_attempts, plan=self.sampler.plan,
-                    lr_multipliers=[s.lr_mul for s in self.cfg.resolution_schedule.stages])
+                    lr_multipliers=[s.lr_mul for s in self.cfg.resolution_schedule.stages],
+                    tier_collapse=self.cfg.dataset.tier_collapse)
         if self.cfg.resolution_schedule.restart_lr_each_stage:
             state['stage_lr_schedule'] = asdict(self.cfg.schedule)
         if self.cfg.resolution_schedule.epoch_based:
@@ -1315,9 +1489,15 @@ class Trainer:
             scale_gradients,
         )
         local_weight = 0
+        local_images = 0
+        local_tokens = 0.0
+        if not hasattr(self, "total_images_seen"):
+            self.total_images_seen = 0
+        if not hasattr(self, "total_supervised_tokens"):
+            self.total_supervised_tokens = 0.0
         finite_losses = torch.ones((), dtype=torch.bool, device=acc.device)
-        loss_sum = torch.zeros((), device=acc.device)
-        hf_sum = torch.zeros((), device=acc.device)
+        loss_sum = torch.zeros((), device=acc.device, dtype=torch.float64)
+        hf_sum = torch.zeros((), device=acc.device, dtype=torch.float64)
         hf_present = False
 
         if self.progress_mode == "bar":
@@ -1331,7 +1511,14 @@ class Trainer:
                 self.stage_lr_scheduler.begin_stage(self.stage_index)
             self.transformer.train()
             t0 = time.time()
+            try:
+                loader_len = len(loader)
+            except TypeError:
+                loader_len = None
+            batches_in_epoch = 0
+            broke_mid_loop = False
             for batch in loader:
+                batches_in_epoch += 1
                 if cfg.resolution_schedule.enabled:
                     self.stage_cursor += 1
                     self.stage_images[self.stage_index] += len(batch['captions']) * acc.num_processes
@@ -1345,103 +1532,150 @@ class Trainer:
                 with acc.accumulate(self.transformer):
                     self._last_step_weight = None
                     loss, hf = self._step(batch)
-                    if immediate_optim:
-                        self._apply_lr_mul()  # Hook updates happen inside backward.
-                        if cfg.resolution_schedule.enabled or (
-                            getattr(self, "phase", None) is not None and self.phase.lr_mul != 1.0
-                        ):
-                            self._last_update_lrs = [group["lr"] for group in self.optimizer.param_groups]
-                        else:
-                            self._last_update_lrs = None
                     samples = len(batch["captions"])
                     step_weight = self._last_step_weight if self._last_step_weight is not None else samples
                     local_weight = local_weight + step_weight
+                    local_images += samples
+                    if getattr(cfg.train, "pack_resolutions", False) and getattr(cfg.train, "pack_mode", "samples") == "tokens":
+                        local_tokens = local_tokens + step_weight
+                    elif "latents" in batch:
+                        bl = batch["latents"]
+                        if isinstance(bl, list):
+                            local_tokens = local_tokens + sum(x.shape[-2] * x.shape[-1] for x in bl)
+                        else:
+                            local_tokens = local_tokens + bl.shape[0] * bl.shape[-2] * bl.shape[-1]
                     finite_losses &= torch.isfinite(loss.detach())
-                    loss_sum += loss.detach().float() * step_weight
+                    weight_f64 = (
+                        step_weight.detach().to(device=loss_sum.device, dtype=torch.float64)
+                        if isinstance(step_weight, torch.Tensor)
+                        else float(step_weight)
+                    )
+                    loss_sum += loss.detach().to(dtype=torch.float64) * weight_f64
                     if hf is not None:
-                        hf_sum += hf.detach().float() * step_weight
+                        hf_sum += hf.detach().to(dtype=torch.float64) * weight_f64
                         hf_present = True
+                    zero_weight_update = False
                     if immediate_optim:
                         loss_ok = finite_losses.to(torch.int32)
                         if acc.num_processes > 1:
                             torch.distributed.all_reduce(loss_ok, op=torch.distributed.ReduceOp.MIN)
                         if not bool(loss_ok.item()):
                             raise FloatingPointError("Nonfinite loss before backward optimizer update")
-                    if fused_groups:
-                        if acc.num_processes > 1:
+                        if (
+                            isinstance(step_weight, torch.Tensor)
+                            or step_weight <= 0
+                            or (fused_groups and acc.num_processes > 1)
+                        ):
                             count = (
                                 step_weight.detach().to(device=acc.device, dtype=torch.float64)
                                 if isinstance(step_weight, torch.Tensor)
                                 else torch.tensor(float(step_weight), device=acc.device, dtype=torch.float64)
                             )
-                            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
+                            if acc.num_processes > 1:
+                                torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
                             total_weight = float(count.item())
-                            if total_weight <= 0:
-                                raise ValueError("An optimizer update must contain at least one image")
-                            grad_scale = 1.0 / total_weight
-                            backward_loss = loss * step_weight
                         else:
-                            grad_scale = 1.0
-                            backward_loss = loss
-                        self._fused_optimizer.begin_step(self.global_step, grad_scale=grad_scale)
+                            total_weight = float(step_weight)
+                        if total_weight <= 0.0:
+                            zero_weight_update = True
+                        else:
+                            self._apply_lr_mul()  # Hook updates happen inside backward.
+                            self._last_update_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
+                            if fused_groups:
+                                if acc.num_processes > 1:
+                                    grad_scale = 1.0 / total_weight
+                                    backward_loss = loss * step_weight
+                                else:
+                                    grad_scale = 1.0
+                                    backward_loss = loss
+                                self._fused_optimizer.begin_step(self.global_step, grad_scale=grad_scale)
+                            else:
+                                backward_loss = loss
                     else:
-                        backward_loss = loss if cfg.optimizer.gradient_release else loss * step_weight
+                        backward_loss = loss * step_weight
                     # Accelerate divides by accumulation_steps; DDP averages ranks.
                     # Restore an equal-per-image (or per-token for pack_mode='tokens') mean across the update.
-                    try:
-                        acc.backward(backward_loss)
-                        if fused_groups:
-                            self._fused_optimizer.finish_step()
-                    finally:
-                        if getattr(self, "slider", None) is not None:
-                            # The last slider pass ran at strength -1 and its backward (which may
-                            # recompute checkpointed blocks) has now finished, or raised; back to +1.
-                            self.slider.after_backward()
+                    if not (immediate_optim and zero_weight_update):
+                        try:
+                            acc.backward(backward_loss)
+                            if fused_groups:
+                                self._fused_optimizer.finish_step()
+                        finally:
+                            if getattr(self, "slider", None) is not None:
+                                # The last slider pass ran at strength -1 and its backward (which may
+                                # recompute checkpointed blocks) has now finished, or raised; back to +1.
+                                self.slider.after_backward()
                     update_ok = False
                     if acc.sync_gradients:
                         if not immediate_optim:
-                            scale = global_sample_scale(local_weight, cfg.train.gradient_accumulation_steps, acc.device)
-                            scale_gradients(trainable, scale)
-                            self.last_grad_norm = gradient_norm(trainable, acc.device).detach()
-                            update_ok = globally_finite(finite_losses, self.last_grad_norm)
-                        else:
-                            update_ok = True  # Per-parameter guards run before optimizer hooks.
-                        if update_ok:
-                            if not immediate_optim:
-                                if cfg.optimizer.max_grad_norm > 0:
-                                    clip_gradients_with_norm(trainable, cfg.optimizer.max_grad_norm, self.last_grad_norm)
-                                self._apply_lr_mul()
-                                if cfg.resolution_schedule.enabled or (
-                                    getattr(self, "phase", None) is not None and self.phase.lr_mul != 1.0
-                                ):
-                                    self._last_update_lrs = [group['lr'] for group in self.optimizer.param_groups]
-                                else:
-                                    self._last_update_lrs = None
+                            if isinstance(local_weight, torch.Tensor) or local_weight <= 0:
+                                global_w = (
+                                    local_weight.detach().to(device=acc.device, dtype=torch.float64)
+                                    if isinstance(local_weight, torch.Tensor)
+                                    else torch.tensor(float(local_weight), device=acc.device, dtype=torch.float64)
+                                )
                                 if acc.num_processes > 1:
-                                    from .distributed import quantized_optimizer_rng
-                                    with quantized_optimizer_rng(acc.device, cfg.train.seed, self.global_step):
-                                        self.optimizer.step()
+                                    torch.distributed.all_reduce(global_w, op=torch.distributed.ReduceOp.SUM)
+                                if float(global_w.item()) <= 0.0:
+                                    zero_weight_update = True
                                 else:
-                                    self.optimizer.step()
-                            self.scheduler.step()
-                            self.successful_updates += 1
-                            self.consecutive_nonfinite = 0
-                        else:
-                            self.skipped_updates += 1
-                            self.consecutive_nonfinite += 1
-                            from .step_safety import nonfinite_names
-                            bad_names = nonfinite_names(self._unwrap(self.transformer).named_parameters())
-                            reports = [None] * acc.num_processes
-                            if acc.num_processes > 1:
-                                torch.distributed.all_gather_object(reports, bad_names)
+                                    scale = (
+                                        acc.num_processes * cfg.train.gradient_accumulation_steps / global_w
+                                    ).to(torch.float32)
                             else:
-                                reports[0] = bad_names
-                            _emit(self, f"Nonfinite gradients by rank (first eight names): {reports}")
-                            _emit(self, f"Skipped nonfinite update {self.global_step + 1}; "
-                                       f"consecutive={self.consecutive_nonfinite}")
+                                scale = global_sample_scale(
+                                    local_weight, cfg.train.gradient_accumulation_steps, acc.device
+                                )
+                            if not zero_weight_update:
+                                scale_gradients(trainable, scale)
+                                self.last_grad_norm = gradient_norm(trainable, acc.device).detach()
+                                update_ok = globally_finite(finite_losses, self.last_grad_norm)
+                        else:
+                            update_ok = not zero_weight_update  # Per-parameter guards run before optimizer hooks.
+                        if not zero_weight_update:
+                            if update_ok:
+                                if not immediate_optim:
+                                    if cfg.optimizer.max_grad_norm > 0:
+                                        clip_gradients_with_norm(trainable, cfg.optimizer.max_grad_norm, self.last_grad_norm)
+                                    self._apply_lr_mul()
+                                    self._last_update_lrs = [float(group["lr"]) for group in self.optimizer.param_groups]
+                                    if acc.num_processes > 1:
+                                        from .distributed import quantized_optimizer_rng
+                                        with quantized_optimizer_rng(acc.device, cfg.train.seed, self.global_step):
+                                            self.optimizer.step()
+                                    else:
+                                        self.optimizer.step()
+                                self.scheduler.step()
+                                self.successful_updates += 1
+                                self.consecutive_nonfinite = 0
+                            else:
+                                self.skipped_updates += 1
+                                self.consecutive_nonfinite += 1
+                                from .step_safety import nonfinite_names
+                                bad_names = nonfinite_names(self._unwrap(self.transformer).named_parameters())
+                                reports = [None] * acc.num_processes
+                                if acc.num_processes > 1:
+                                    torch.distributed.all_gather_object(reports, bad_names)
+                                else:
+                                    reports[0] = bad_names
+                                _emit(self, f"Nonfinite gradients by rank (first eight names): {reports}")
+                                _emit(self, f"Skipped nonfinite update {self.global_step + 1}; "
+                                           f"consecutive={self.consecutive_nonfinite}")
                         self.optimizer.zero_grad(set_to_none=True)
 
                 if not acc.sync_gradients:
+                    continue
+
+                if zero_weight_update:
+                    hf_sum.zero_()
+                    hf_present = False
+                    local_weight = 0
+                    local_images = 0
+                    local_tokens = 0.0
+                    finite_losses.fill_(True)
+                    loss_sum.zero_()
+                    if acc.is_main_process:
+                        _emit(self, f"Skipped zero-weight masked update at step {self.global_step}")
                     continue
 
                 if update_ok and self.self_flow_ema is not None and not acc.optimizer_step_was_skipped:
@@ -1450,18 +1684,29 @@ class Trainer:
                         self.self_flow_ema.update()
                 # Log the same global weight-averaged loss that supplies the gradients.
                 weight_t = (
-                    local_weight.detach().to(device=loss_sum.device, dtype=loss_sum.dtype)
+                    local_weight.detach().to(device=loss_sum.device, dtype=torch.float64)
                     if isinstance(local_weight, torch.Tensor)
-                    else loss_sum.new_tensor(local_weight)
+                    else loss_sum.new_tensor(float(local_weight))
                 )
-                totals = torch.stack((loss_sum, weight_t, hf_sum))
+                images_t = loss_sum.new_tensor(float(local_images))
+                tokens_t = (
+                    local_tokens.detach().to(device=loss_sum.device, dtype=torch.float64)
+                    if isinstance(local_tokens, torch.Tensor)
+                    else loss_sum.new_tensor(float(local_tokens))
+                )
+                totals = torch.stack((loss_sum, weight_t, hf_sum, images_t, tokens_t))
                 if acc.num_processes > 1:
                     torch.distributed.all_reduce(totals)
-                loss = totals[0] / totals[1]
-                hf = totals[2] / totals[1] if hf_present else None
+                loss = (totals[0] / totals[1]).float()
+                hf = (totals[2] / totals[1]).float() if hf_present else None
+                if update_ok:
+                    self.total_images_seen += int(round(totals[3].item()))
+                    self.total_supervised_tokens += float(totals[4].item())
                 hf_sum.zero_()
                 hf_present = False
                 local_weight = 0
+                local_images = 0
+                local_tokens = 0.0
                 finite_losses.fill_(True)
                 loss_sum.zero_()
                 if self.consecutive_nonfinite >= cfg.train.nonfinite_patience:
@@ -1488,9 +1733,21 @@ class Trainer:
 
                 if self.global_step >= self.total_steps:
                     done = True
+                    broke_mid_loop = True
                     break
 
-            if (not cfg.resolution_schedule.enabled or cfg.resolution_schedule.epoch_based) and cfg.train.save_every_epochs and (epoch + 1) % cfg.train.save_every_epochs == 0:
+            epoch_completed = batches_in_epoch > 0 and (
+                not broke_mid_loop or (loader_len is not None and batches_in_epoch >= loader_len)
+            )
+            if epoch_completed and not cfg.resolution_schedule.enabled:
+                self.data_epoch = epoch + 1
+                self.data_cursor = 0
+            if (
+                epoch_completed
+                and (not cfg.resolution_schedule.enabled or cfg.resolution_schedule.epoch_based)
+                and cfg.train.save_every_epochs
+                and (epoch + 1) % cfg.train.save_every_epochs == 0
+            ):
                 self.save(f"epoch{epoch + 1:03d}")
             if done:
                 break
@@ -1540,10 +1797,15 @@ class Trainer:
         # NCCL buffers and does the checkpoint export, so reporting only its number both overstates
         # the typical rank and hides which rank is actually the batch-size ceiling.
         if torch.cuda.is_available():
-            free, total = torch.cuda.mem_get_info(acc.device)
-            local_memory = [torch.cuda.max_memory_allocated(acc.device),
-                            torch.cuda.memory_allocated(acc.device),
-                            torch.cuda.memory_reserved(acc.device), total - free]
+            try:
+                free, total = torch.cuda.mem_get_info(acc.device)
+                local_memory = [torch.cuda.max_memory_allocated(acc.device),
+                                torch.cuda.memory_allocated(acc.device),
+                                torch.cuda.memory_reserved(acc.device), total - free]
+            except (ValueError, RuntimeError):
+                if getattr(acc.device, "type", str(acc.device)).startswith("cuda"):
+                    raise
+                local_memory = [0, 0, 0, 0]
         else:
             local_memory = [0, 0, 0, 0]
         memory = acc.gather(torch.tensor([local_memory], device=acc.device,
@@ -1558,15 +1820,13 @@ class Trainer:
         # A/B GB` convention already used for per-rank memory, and collapsed to one number when the
         # groups agree, so the common case reads as before. The startup report names the groups in
         # this same order.
-        # The scheduler has already advanced to the next unscaled rate. Staged and
-        # curriculum-phase logs must show the scaled LR that produced the reported update.
-        has_scaled_lr = (
-            self.cfg.resolution_schedule.enabled
-            or (getattr(self, "phase", None) is not None and self.phase.lr_mul != 1.0)
+        # The scheduler has already advanced to the next step's LR. Always prefer the
+        # applied LR snapshot captured immediately before the optimizer update.
+        lrs = (
+            self._last_update_lrs
+            if getattr(self, "_last_update_lrs", None) is not None
+            else self.scheduler.get_last_lr()
         )
-        lrs = (self._last_update_lrs
-               if (has_scaled_lr and getattr(self, "_last_update_lrs", None) is not None)
-               else self.scheduler.get_last_lr())
         lr = "/".join(f"{v:.2e}" for v in lrs) if len(set(lrs)) > 1 else f"{lrs[0]:.2e}"
         dt = (time.time() - t0) / max(1, self.cfg.train.log_every)
         def memory_field(column):
@@ -1806,8 +2066,12 @@ class Trainer:
                       f"{cfg.schedule.num_segments} segments, weight_power={cfg.schedule.weight_power}")
         print(f"sched    {sched}")
         if self.hf_patch is not None:
+            extra = ""
+            if getattr(self, "hf_unpack_2x2", False):
+                bn_note = "with FLUX.2 BN stats" if getattr(self, "hf_flux2_bn", None) is not None else "no BN stats"
+                extra = f", unpacked 8x ({bn_note})"
             print(f"hf loss  scale {cfg.flow.hf_scale}, exponent {cfg.flow.hf_exponent}, "
-                  f"patch {self.hf_patch}")
+                  f"patch {self.hf_patch}{extra}")
         if cfg.curriculum:
             print(cfg.curriculum.report(self.total_steps)
                   + f"\n        mapping {cfg.flow.phase_mapping}")
@@ -1908,11 +2172,38 @@ class Trainer:
         # groups can contain different actual sample counts.
         batch_scale = cfg.train.gradient_accumulation_steps * acc.num_processes
         batch_size = cfg.train.batch_size
-        effective_batch_size = (
-            {tier: size * batch_scale for tier, size in batch_size.items()}
-            if isinstance(batch_size, dict) else batch_size * batch_scale
+        token_packing = bool(
+            getattr(cfg.train, "pack_resolutions", False)
+            and getattr(cfg.train, "pack_mode", "samples") == "tokens"
         )
+        total_images_seen = int(getattr(self, "total_images_seen", 0))
+        total_supervised_tokens = float(getattr(self, "total_supervised_tokens", 0.0))
+        if token_packing:
+            effective_batch_size = {
+                "pack_mode": "tokens",
+                "token_budget": cfg.train.pack_token_budget,
+                "effective_token_budget": cfg.train.pack_token_budget * batch_scale,
+                "measured_avg_images_per_update": (
+                    total_images_seen / self.successful_updates if self.successful_updates > 0 else None
+                ),
+            }
+        else:
+            effective_batch_size = (
+                {tier: size * batch_scale for tier, size in batch_size.items()}
+                if isinstance(batch_size, dict) else batch_size * batch_scale
+            )
+        checkpoint_id = str(uuid.uuid4())
         runtime = optimizer_snapshot(self.optimizer)
+        applied_lrs = getattr(self, "_last_update_lrs", None)
+        if applied_lrs is not None:
+            runtime["last_applied_lrs"] = [float(v) for v in applied_lrs]
+            runtime["next_scheduled_lrs"] = [
+                g["settings"].get("lr") for g in runtime.get("optimizer_groups", [])
+            ]
+            if len(applied_lrs) == len(runtime.get("optimizer_groups", [])):
+                for group_meta, applied_lr in zip(runtime["optimizer_groups"], applied_lrs):
+                    group_meta["settings"]["lr"] = float(applied_lr)
+        runtime["checkpoint_id"] = checkpoint_id
         runtime['block_lr_multipliers'] = cfg.block_lr.expanded()
         timing = self.timing.snapshot()
         runtime.update(timing)
@@ -1924,7 +2215,20 @@ class Trainer:
             source_checkpoint=self.source_checkpoint,
             world_size=acc.num_processes,
             effective_batch_size=effective_batch_size,
+            total_images_seen=total_images_seen,
+            total_supervised_tokens=total_supervised_tokens,
         )
+        if token_packing:
+            runtime["pack_mode"] = "tokens"
+            runtime["pack_token_budget"] = cfg.train.pack_token_budget
+            sampler = getattr(self, "sampler", None)
+            if sampler is not None and hasattr(sampler, "pack_stats"):
+                avg_imgs, avg_toks, oversized = sampler.pack_stats()
+                runtime["token_pack_stats"] = {
+                    "avg_images_per_pack": avg_imgs,
+                    "avg_tokens_per_pack": avg_toks,
+                    "oversized_singletons": oversized,
+                }
         if getattr(self, "adapter_initialization", None) is not None:
             runtime['adapter_initialization'] = self.adapter_initialization
         offloader = getattr(transformer, '_activation_offloader', None)
@@ -1941,15 +2245,28 @@ class Trainer:
         # inference-only export is one file with nothing to keep in sync alongside it.
         if cfg.train.save_optimizer_state:
             (self.out_dir / f"{stem}-state" / "state.json").write_text(
-                json.dumps({"global_step": self.global_step, "tensors": n,
-                            "successful_updates": self.successful_updates, "skipped_updates": self.skipped_updates,
-                            "source_checkpoint": self.source_checkpoint,
-                            "adapter_initialization": getattr(self, "adapter_initialization", None),
-                            "training_timing": timing,
-                            "flow_rng_version": self.flow_rng.version,
-                            "block_lr_multipliers": cfg.block_lr.expanded(),
-                            "resolution_schedule_state": self._resolution_state(),
-                            "sampling_state": self._sampling_state()}, indent=2)
+                json.dumps({
+                    "checkpoint_id": checkpoint_id,
+                    "run_name": cfg.train.run_name,
+                    "global_step": self.global_step,
+                    "tensors": n,
+                    "successful_updates": self.successful_updates,
+                    "skipped_updates": self.skipped_updates,
+                    "consecutive_nonfinite": getattr(self, "consecutive_nonfinite", 0),
+                    "total_images_seen": total_images_seen,
+                    "total_supervised_tokens": total_supervised_tokens,
+                    "last_update_lrs": [float(v) for v in applied_lrs] if applied_lrs is not None else None,
+                    "source_checkpoint": self.source_checkpoint,
+                    "adapter_initialization": getattr(self, "adapter_initialization", None),
+                    "training_timing": timing,
+                    "flow_rng_version": self.flow_rng.version,
+                    "block_lr_multipliers": cfg.block_lr.expanded(),
+                    "quant_state": self._quant_resume_state(),
+                    "adapter_state": self._adapter_resume_state(),
+                    "optimizer_groups_state": self._optimizer_resume_state(),
+                    "resolution_schedule_state": self._resolution_state(),
+                    "sampling_state": self._sampling_state(),
+                }, indent=2)
             )
         _emit(self, f"saved {written} ({n} tensors)")
         if tag == "final":
@@ -1959,14 +2276,280 @@ class Trainer:
             }))
         self._prune_checkpoints()
 
+    @staticmethod
+    def _quantized_layer_names(module) -> list[str]:
+        if module is None:
+            return []
+        try:
+            from sdnq.layers import SDNQLayer, SDNQLinear
+            sdnq_types = (SDNQLinear, SDNQLayer)
+        except Exception:
+            sdnq_types = ()
+        try:
+            from sdnq.training import SDNQTensor
+        except Exception:
+            SDNQTensor = ()
+        names = []
+        for name, m in module.named_modules():
+            w = getattr(m, "weight", None)
+            if (
+                (sdnq_types and isinstance(m, sdnq_types))
+                or getattr(m, "_trainer_convrot", False)
+                or getattr(m, "_trainer_sdnq_matmul", False)
+                or (SDNQTensor and w is not None and isinstance(w, SDNQTensor))
+            ):
+                names.append(name)
+        return names
+
+    def _quant_resume_state(self) -> dict | None:
+        qcfg = getattr(self.cfg, "quant", None)
+        if qcfg is None:
+            return None
+        transformer = (
+            self._unwrap(self.transformer)
+            if getattr(self, "transformer", None) is not None
+            else None
+        )
+        names = self._quantized_layer_names(transformer)
+        return {
+            "mode": qcfg.mode,
+            "backend": getattr(qcfg, "backend", "sdnq"),
+            "weights_dtype": getattr(qcfg, "weights_dtype", None),
+            "group_size": getattr(qcfg, "group_size", None),
+            "use_hadamard": bool(getattr(qcfg, "use_hadamard", False)),
+            "skip_policy": getattr(qcfg, "skip_policy", "default"),
+            "extra_skip": list(getattr(qcfg, "extra_skip", []) or []),
+            "quantized_layer_count": len(names),
+            "quantized_layer_names": names,
+        }
+
+    def _check_quant_resume(self, saved_quant: dict | None) -> None:
+        if saved_quant is None:
+            return
+        current = self._quant_resume_state()
+        if current is None:
+            return
+        always_keys = ("mode", "quantized_layer_count", "quantized_layer_names")
+        quant_keys = (
+            "mode",
+            "backend",
+            "weights_dtype",
+            "group_size",
+            "use_hadamard",
+            "skip_policy",
+            "extra_skip",
+            "quantized_layer_count",
+            "quantized_layer_names",
+        )
+        keys = quant_keys if (saved_quant.get("mode") != "none" or current.get("mode") != "none") else always_keys
+        diffs = []
+        for k in keys:
+            if saved_quant.get(k) != current.get(k):
+                if k == "quantized_layer_names":
+                    diffs.append(
+                        f"{k} ({len(saved_quant.get(k) or [])} saved vs {len(current.get(k) or [])} current)"
+                    )
+                else:
+                    diffs.append(f"{k}: saved={saved_quant.get(k)!r} vs current={current.get(k)!r}")
+        if diffs:
+            raise ValueError(
+                "Full-state resume quantization layout changed ("
+                + "; ".join(diffs)
+                + "). Reloading quantized state across incompatible layouts corrupts weights; "
+                "use weights-only continuation (train.resume_mode='weights' for adapters, or start "
+                "a fresh run with train.transformer_path set to the exported checkpoint for full finetuning)."
+            )
+
+    def _adapter_resume_state(self) -> dict | None:
+        acfg = getattr(self.cfg, "adapter", None)
+        if acfg is None:
+            return None
+        kind = acfg.kind
+        if kind == "none":
+            return {"kind": "none"}
+        is_lyc = kind == "lycoris_lora"
+        is_lokr = kind == "lokr" or (is_lyc and acfg.lycoris_algo == "lokr")
+        return {
+            "kind": kind,
+            "lycoris_algo": acfg.lycoris_algo if is_lyc else None,
+            "rank": int(acfg.rank),
+            "alpha": float(acfg.alpha),
+            "lycoris_wd_on_output": bool(acfg.lycoris_wd_on_output) if is_lyc else None,
+            "loraplus_lr_ratio": float(acfg.loraplus_lr_ratio) if kind == "lora" else 1.0,
+            "lycoris_bypass": bool(acfg.lycoris_bypass) if is_lyc else None,
+            "lokr_factor": int(acfg.lokr_factor) if is_lokr else None,
+            "lokr_decompose_both": bool(acfg.lokr_decompose_both) if is_lokr else None,
+            "moss_train_text_refiner": bool(acfg.moss_train_text_refiner),
+        }
+
+    def _check_adapter_resume(self, saved_adapter: dict | None) -> None:
+        if saved_adapter is None:
+            return
+        current = self._adapter_resume_state()
+        if current is None:
+            return
+        if saved_adapter.get("kind") != current.get("kind"):
+            raise ValueError(
+                f"Full-state resume adapter kind changed (saved={saved_adapter.get('kind')!r} "
+                f"vs current={current.get('kind')!r}); use weights-only continuation "
+                f"(train.resume_mode='weights') to start a new phase."
+            )
+        if current.get("kind") == "none":
+            return
+        diffs = []
+        for k in (
+            "lycoris_algo",
+            "rank",
+            "alpha",
+            "lycoris_wd_on_output",
+            "loraplus_lr_ratio",
+            "lycoris_bypass",
+            "lokr_factor",
+            "lokr_decompose_both",
+            "moss_train_text_refiner",
+        ):
+            sv, cv = saved_adapter.get(k), current.get(k)
+            if isinstance(sv, (int, float)) and isinstance(cv, (int, float)) and not isinstance(sv, bool) and not isinstance(cv, bool):
+                same = math.isclose(float(sv), float(cv), rel_tol=1e-12, abs_tol=0.0)
+            else:
+                same = sv == cv
+            if not same:
+                diffs.append(f"{k}: saved={sv!r} vs current={cv!r}")
+        if diffs:
+            raise ValueError(
+                "Full-state resume adapter settings changed ("
+                + "; ".join(diffs)
+                + "); use weights-only continuation (train.resume_mode='weights') to start a new phase."
+            )
+
+    def _optimizer_resume_state(self) -> dict | None:
+        opt_cfg = getattr(self.cfg, "optimizer", None)
+        opt = getattr(self, "optimizer", None)
+        if opt_cfg is None or opt is None:
+            return None
+        while hasattr(opt, "optimizer"):
+            opt = opt.optimizer
+        transformer = (
+            self._unwrap(self.transformer)
+            if getattr(self, "transformer", None) is not None
+            else None
+        )
+        name_by_id: dict[int, str] = {}
+        if transformer is not None:
+            name_by_id = {id(p): n for n, p in transformer.named_parameters()}
+        if getattr(self, "text_encoder", None) is not None:
+            for n, p in self.text_encoder.named_parameters():
+                name_by_id.setdefault(id(p), f"text_encoder.{n}")
+        groups = []
+        for g_idx, g in enumerate(opt.param_groups):
+            params = [
+                [name_by_id.get(id(p), f"<unnamed:{g_idx}:{p_idx}>"), [int(d) for d in p.shape]]
+                for p_idx, p in enumerate(g["params"])
+            ]
+            peak_lr = g.get("initial_lr", g.get("lr", opt_cfg.lr))
+            wd = g.get("weight_decay", opt_cfg.weight_decay)
+            groups.append({
+                "params": params,
+                "lr": float(peak_lr) if peak_lr is not None else None,
+                "weight_decay": float(wd) if wd is not None else None,
+            })
+        return {
+            "kind": opt_cfg.kind,
+            "fused_optimizer_groups": int(getattr(opt_cfg, "fused_optimizer_groups", 0)),
+            "gradient_release": bool(getattr(opt_cfg, "gradient_release", False)),
+            "groups": groups,
+        }
+
+    def _check_optimizer_resume(self, saved_opt: dict | None) -> None:
+        if saved_opt is None:
+            return
+        current = self._optimizer_resume_state()
+        if current is None:
+            return
+        for key in ("kind", "fused_optimizer_groups", "gradient_release"):
+            if saved_opt.get(key) != current.get(key):
+                raise ValueError(
+                    f"Full-state resume optimizer {key} changed "
+                    f"(saved={saved_opt.get(key)!r} vs current={current.get(key)!r}); "
+                    "use weights-only continuation (train.resume_mode='weights' for adapters, or "
+                    "a fresh run from the exported checkpoint for full finetuning)."
+                )
+        saved_groups = saved_opt.get("groups") or []
+        curr_groups = current.get("groups") or []
+        if len(saved_groups) != len(curr_groups):
+            raise ValueError(
+                f"Full-state resume optimizer group count changed "
+                f"(saved={len(saved_groups)} vs current={len(curr_groups)}); "
+                "use weights-only continuation (train.resume_mode='weights') to change LR/group structure."
+            )
+        for idx, (sg, cg) in enumerate(zip(saved_groups, curr_groups)):
+            if sg.get("params") != cg.get("params"):
+                raise ValueError(
+                    f"Full-state resume optimizer group {idx} parameter order/shapes changed "
+                    f"(saved {len(sg.get('params') or [])} params vs current {len(cg.get('params') or [])}); "
+                    "use weights-only continuation (train.resume_mode='weights') to avoid corrupting optimizer moments."
+                )
+            for field_name in ("lr", "weight_decay"):
+                sv, cv = sg.get(field_name), cg.get(field_name)
+                if sv is None or cv is None:
+                    same = sv == cv
+                else:
+                    same = math.isclose(float(sv), float(cv), rel_tol=1e-12, abs_tol=0.0)
+                if not same:
+                    raise ValueError(
+                        f"Full-state resume optimizer group {idx} peak {field_name} changed "
+                        f"(saved={sv!r} vs current={cv!r}); "
+                        "use weights-only continuation (train.resume_mode='weights') to start a new LR/decay plan."
+                    )
+
+    @staticmethod
+    def _verify_legacy_run_ownership(paths: list[Path], run_name: str) -> bool:
+        """Confirm unprefixed legacy entries belong to `run_name` before pruning."""
+        verified = False
+        for p in paths:
+            if p.is_dir():
+                state_path = p / "state.json"
+                if state_path.is_file():
+                    try:
+                        data = json.loads(state_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, TypeError):
+                        continue
+                    recorded = data.get("run_name") if isinstance(data, dict) else None
+                    if recorded is not None:
+                        if recorded != run_name:
+                            return False
+                        verified = True
+                candidates = [p / "transformer" / "diffusion_pytorch_model.safetensors"]
+            elif p.is_file() and p.suffix == ".safetensors":
+                candidates = [p]
+            else:
+                candidates = []
+            for sf in candidates:
+                if not sf.is_file():
+                    continue
+                try:
+                    from safetensors import safe_open
+                    with safe_open(str(sf), framework="pt") as f:
+                        meta = f.metadata() or {}
+                except Exception:
+                    continue
+                recorded = meta.get("run")
+                if recorded is not None:
+                    if recorded != run_name:
+                        return False
+                    verified = True
+        return verified
+
     def _prune_checkpoints(self) -> None:
         """Keep only the newest `keep_last_n` periodic checkpoints.
 
         Deliberately narrow, because this deletes. A candidate must carry THIS run's name and a
         periodic tag (`-epochNNN` / `-stepNNNNNN`); `final` -- which is the bare run name, with no
-        tag -- and anything else in the directory are never candidates. Ordering is by the recorded
-        step rather than mtime, so a resumed run cannot delete the wrong one, and epoch-tagged and
-        step-tagged checkpoints order correctly against each other.
+        tag -- and anything else in the directory are never candidates. Unprefixed legacy entries
+        are only pruned when sibling `state.json` or safetensors metadata verifies ownership by
+        this run. Ordering is by the recorded step rather than mtime, so a resumed run cannot
+        delete the wrong one, and epoch-tagged and step-tagged checkpoints order correctly against
+        each other.
 
         Everything belonging to one checkpoint is removed together: the file, its `_te` sibling,
         and its `-state` directory. Directory-form checkpoints (a full finetune without
@@ -1977,10 +2560,12 @@ class Trainer:
         if not keep or keep < 1:
             return
 
-        run = re.escape(self.cfg.train.run_name)
-        # `<run>-step000060` / `<run>-epoch005`, and the bare `step000060` of the old layout.
-        tagged = re.compile(rf"(?:{run}-)?(epoch|step)(\d+)$")
-        groups: dict[tuple[str, int], list[Path]] = {}
+        run_name = self.cfg.train.run_name
+        run = re.escape(run_name)
+        prefixed = re.compile(rf"{run}-(epoch|step)(\d+)$")
+        legacy = re.compile(r"(epoch|step)(\d+)$")
+        prefixed_groups: dict[tuple[str, int], list[Path]] = {}
+        legacy_groups: dict[tuple[str, int], list[Path]] = {}
         for entry in self.out_dir.iterdir():
             name = entry.name
             if entry.is_file():
@@ -1989,10 +2574,24 @@ class Trainer:
                 name = entry.stem.removesuffix("_te")
             elif name.endswith("-state"):
                 name = name[: -len("-state")]
-            m = tagged.fullmatch(name)
-            if not m:
+            # Never prune the final checkpoint stem (or its _te/.json/-state siblings),
+            # even when run_name itself looks like `epoch001` or `step001`.
+            if name == run_name:
                 continue
-            groups.setdefault((m.group(1), int(m.group(2))), []).append(entry)
+            m = prefixed.fullmatch(name)
+            if m:
+                prefixed_groups.setdefault((m.group(1), int(m.group(2))), []).append(entry)
+                continue
+            m_leg = legacy.fullmatch(name)
+            if m_leg:
+                legacy_groups.setdefault((m_leg.group(1), int(m_leg.group(2))), []).append(entry)
+
+        groups: dict[tuple[str, str, int], list[Path]] = {
+            ("prefixed", k, n): ps for (k, n), ps in prefixed_groups.items()
+        }
+        for (k, n), ps in legacy_groups.items():
+            if self._verify_legacy_run_ownership(ps, run_name):
+                groups[("legacy", k, n)] = ps
 
         # An epoch tag counts epochs and a step tag counts steps, so the two are not comparable as
         # raw numbers. `state.json` carries the true global_step where it exists; otherwise the
@@ -2006,10 +2605,15 @@ class Trainer:
                         return int(json.loads(state.read_text())["global_step"])
                     except (ValueError, KeyError, TypeError):
                         pass
-                if p.is_file():
+                sf = (
+                    p
+                    if p.is_file() and p.suffix == ".safetensors"
+                    else (p / "transformer" / "diffusion_pytorch_model.safetensors" if p.is_dir() else None)
+                )
+                if sf is not None and sf.is_file():
                     try:
                         from safetensors import safe_open
-                        with safe_open(p, framework="pt") as f:
+                        with safe_open(str(sf), framework="pt") as f:
                             step = (f.metadata() or {}).get("step")
                         if step is not None:
                             return int(step)
@@ -2017,7 +2621,10 @@ class Trainer:
                         pass
             return num if kind == "step" else num * max(1, self.steps_per_epoch)
 
-        ranked = sorted((ordinal(k, n, ps), (k, n), ps) for (k, n), ps in groups.items())
+        ranked = sorted(
+            (ordinal(k, n, ps), (src, k, n), ps)
+            for (src, k, n), ps in groups.items()
+        )
         for _, _, paths in ranked[:-keep]:
             for p in paths:
                 shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
@@ -2043,11 +2650,23 @@ class Trainer:
 
     def _resume(self, path: str) -> None:
         p = Path(path)
+        resolved_from_file = None
+        expected_checkpoint_id = None
         # Accept the checkpoint FILE as well as its state directory. Under the flat layout the
         # thing a user has in hand is `<run>-step000060.safetensors`, and pointing `resume_from` at
         # it is the obvious move -- so it resolves to the sibling `-state` directory rather than
         # erroring about a state.json that was never meant to sit next to it.
         if p.is_file() and p.suffix == ".safetensors":
+            resolved_from_file = p
+            from safetensors import safe_open
+            with safe_open(str(p), framework="pt") as handle:
+                file_meta = handle.metadata() or {}
+            ts_raw = file_meta.get("training_state")
+            if ts_raw:
+                try:
+                    expected_checkpoint_id = json.loads(ts_raw).get("checkpoint_id")
+                except (ValueError, TypeError):
+                    expected_checkpoint_id = None
             sibling = p.with_name(p.stem.removesuffix("_te") + "-state")
             if not sibling.exists():
                 raise FileNotFoundError(
@@ -2068,16 +2687,54 @@ class Trainer:
                 f"save_full_state disabled, so it can be used for inference but not resumed."
             )
         saved_state = json.loads(state_file.read_text())
+        if resolved_from_file is not None:
+            saved_checkpoint_id = saved_state.get("checkpoint_id")
+            if (expected_checkpoint_id is not None or saved_checkpoint_id is not None) and (
+                expected_checkpoint_id != saved_checkpoint_id
+            ):
+                raise ValueError(
+                    f"Checkpoint mismatch: {resolved_from_file} has checkpoint_id={expected_checkpoint_id!r}, "
+                    f"but sibling state directory {p} has checkpoint_id={saved_checkpoint_id!r}. "
+                    f"The -state directory is stale (likely from an earlier run or overwrite with "
+                    f"save_optimizer_state=false). Use weights-only continuation (train.resume_mode='weights') "
+                    f"or point train.resume_from at a matching checkpoint pair."
+                )
         self.cfg.block_lr.check_resume(saved_state.get('block_lr_multipliers'))
+        self._check_quant_resume(saved_state.get("quant_state"))
+        self._check_adapter_resume(saved_state.get("adapter_state"))
+        self._check_optimizer_resume(saved_state.get("optimizer_groups_state"))
         sampling = saved_state.get('sampling_state')
-        if bool(sampling) != bool(getattr(self, 'sampling_identity', None)):
-            raise ValueError('Full-state resume must preserve dataset weighting and token-packing mode; use weights-only for a new plan')
-        if sampling and sampling['identity'] != self.sampling_identity:
-            raise ValueError('Resume dataset weighting/data/batching changed; use weights-only for a new plan')
+        current_sampling_id = getattr(self, 'sampling_identity', None)
+        requires_sampling_state = (
+            getattr(getattr(self, 'dataset', None), 'weighted', False)
+            or (
+                getattr(self.cfg.train, 'pack_resolutions', False)
+                and getattr(self.cfg.train, 'pack_mode', 'samples') == 'tokens'
+            )
+        ) and not self.cfg.resolution_schedule.enabled
+        if sampling is not None:
+            if not current_sampling_id:
+                raise ValueError(
+                    'Full-state resume must preserve sampling/packing mode; use weights-only for a new plan'
+                )
+            if sampling['identity'] != current_sampling_id:
+                raise ValueError(
+                    'Resume dataset weighting/data/batching changed; use weights-only for a new plan'
+                )
+        elif requires_sampling_state:
+            raise ValueError(
+                'Full-state resume must preserve dataset weighting and token-packing mode; use weights-only for a new plan'
+            )
         staged = saved_state.get('resolution_schedule_state')
         if bool(staged) != self.cfg.resolution_schedule.enabled:
             raise ValueError('Full-state resume must preserve staged-resolution mode; use weights-only to start a new plan')
         if staged:
+            saved_tc = staged.get('tier_collapse')
+            if saved_tc is not None and saved_tc != self.cfg.dataset.tier_collapse:
+                raise ValueError(
+                    f"Staged resume dataset.tier_collapse changed ({saved_tc!r} -> "
+                    f"{self.cfg.dataset.tier_collapse!r}); use weights-only for a new plan"
+                )
             if staged['identity'] != self.sampler.identity:
                 raise ValueError('Staged resume plan/data/batch size/GPU count changed; use weights-only for a new plan')
             expected_curve = asdict(self.cfg.schedule) if self.cfg.resolution_schedule.restart_lr_each_stage else None
@@ -2100,6 +2757,10 @@ class Trainer:
         self.global_step = saved_state["global_step"]
         self.skipped_updates = saved_state.get("skipped_updates", 0)
         self.successful_updates = saved_state.get("successful_updates", self.global_step - self.skipped_updates)
+        self.consecutive_nonfinite = int(saved_state.get("consecutive_nonfinite", 0))
+        self.total_images_seen = int(saved_state.get("total_images_seen", 0))
+        self.total_supervised_tokens = float(saved_state.get("total_supervised_tokens", 0.0))
+        self._last_update_lrs = saved_state.get("last_update_lrs")
         if saved_state.get('source_checkpoint') is not None:
             self.source_checkpoint = saved_state['source_checkpoint']
         elif self.source_checkpoint is not None:
@@ -2115,11 +2776,17 @@ class Trainer:
             return
         if sampling:
             self.start_epoch, self.resume_skip_batches = sampling['epoch'], sampling['cursor']
+            self.data_epoch, self.data_cursor = sampling['epoch'], sampling['cursor']
             self._micro = sampling.get('micro', self.global_step * self.cfg.train.gradient_accumulation_steps)
+            self.accelerator.print(
+                f"resumed at step {self.global_step} (epoch {self.start_epoch}, cursor {self.resume_skip_batches})"
+            )
             return
         self.start_epoch = self.global_step // max(1, self.steps_per_epoch)
         self.resume_skip_batches = ((self.global_step % max(1, self.steps_per_epoch))
                                     * self.cfg.train.gradient_accumulation_steps)
+        self.data_epoch = self.start_epoch
+        self.data_cursor = self.resume_skip_batches
         self._micro = self.global_step * self.cfg.train.gradient_accumulation_steps
         self.accelerator.print(f"resumed at step {self.global_step} (epoch {self.start_epoch})")
 

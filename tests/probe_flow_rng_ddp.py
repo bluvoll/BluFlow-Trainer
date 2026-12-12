@@ -25,7 +25,19 @@ def main():
     from trainer.training.timing import TrainingTiming
     trainer.timing = TrainingTiming()
     trainer.accelerator=acc
-    trainer.cfg=NS(train=NS(run_name='rng',gradient_accumulation_steps=1),quant=NS(mode='none'))
+    from trainer.training.block_lr import BlockLRConfig
+    from trainer.training.config import OptimizerConfig
+    from trainer.training.params import AdapterConfig
+    from trainer.training.quant import QuantConfig
+    from trainer.training.resolution_schedule import ResolutionSchedule
+    trainer.cfg=NS(
+        train=NS(run_name='rng',gradient_accumulation_steps=1,pack_resolutions=False,pack_mode='samples'),
+        quant=QuantConfig(mode='none'),
+        adapter=AdapterConfig(kind='none'),
+        optimizer=OptimizerConfig(kind='adamw'),
+        block_lr=BlockLRConfig(),
+        resolution_schedule=ResolutionSchedule(),
+    )
     trainer.out_dir=Path(sys.argv[1])
     trainer.flow_rng=FlowRNG(42,rank,world,'cpu')
     trainer.source_checkpoint=None

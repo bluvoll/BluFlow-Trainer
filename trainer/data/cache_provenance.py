@@ -19,6 +19,18 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+_SAFETENSORS_DTYPES = {
+    'F32': 'float32',
+    'F16': 'float16',
+    'BF16': 'bfloat16',
+    'F64': 'float64',
+    'I8': 'int8',
+    'U8': 'uint8',
+    'I32': 'int32',
+    'I64': 'int64',
+}
+
+
 def vae_identity(model_path, vae_path=None, model_family='auto', flux2_vae=False):
     from ..modeling.loader import resolve_model_family
     family = resolve_model_family(model_path, model_family)
@@ -28,6 +40,8 @@ def vae_identity(model_path, vae_path=None, model_family='auto', flux2_vae=False
     identity = dict(schema=1, layout='128x1xh16xw16', posterior='mean',
                     normalization='flux2-pack2-bn' if flux else 'mage-native',
                     preprocessing='rgb-lanczos-center-v1', storage_dtype='float32')
+    if flux:
+        identity['encode_dtype'] = 'float32'
     files = []
     if source.is_file():
         files = [source]
@@ -47,23 +61,46 @@ def vae_identity(model_path, vae_path=None, model_family='auto', flux2_vae=False
     return identity
 
 
-def validate_cache(path, expected=None, policy='warn', source=None):
+def _read_cache_header(path):
+    from safetensors import safe_open
+    with safe_open(path, framework='pt') as f:
+        meta = f.metadata() or {}
+        stored_dtype = None
+        if 'latents' in f.keys():
+            raw_dtype = f.get_slice('latents').get_dtype()
+            stored_dtype = _SAFETENSORS_DTYPES.get(raw_dtype, raw_dtype)
+    return meta, stored_dtype
+
+
+def validate_cache(path, expected=None, policy='warn', source=None, *, source_sha256=None):
     """Known mismatches always fail unless explicitly disabled; legacy caches can warn."""
     if policy not in ('warn', 'strict', 'off'):
         raise ValueError('cache_validation must be warn, strict or off')
     if policy == 'off':
         return None
-    from .cache import read_cache_metadata
-    meta = read_cache_metadata(path)
+    meta, stored_dtype = _read_cache_header(path)
+    if expected and expected.get('storage_dtype') and stored_dtype is not None:
+        if stored_dtype != expected['storage_dtype']:
+            raise ValueError(
+                f"{path}: latent cache storage_dtype mismatch (stored {stored_dtype}, expected {expected['storage_dtype']}); "
+                'rebuild with --overwrite using the intended VAE'
+            )
     raw = meta.get('cache_provenance')
     actual = json.loads(raw) if raw else None
     if actual is not None and expected:
         for key, value in expected.items():
             if key in actual and actual[key] != value:
                 raise ValueError(f'{path}: latent cache {key} mismatch; rebuild with --overwrite using the intended VAE')
-    if source is not None and meta.get('source_sha256') and file_sha256(source) != meta['source_sha256']:
-        raise ValueError(f'{path}: source image content changed; rebuild with --overwrite')
+    missing_source_hash = False
+    if source is not None or source_sha256 is not None:
+        if meta.get('source_sha256'):
+            actual_source_sha = source_sha256 if source_sha256 is not None else file_sha256(source)
+            if actual_source_sha != meta['source_sha256']:
+                raise ValueError(f'{path}: source image content changed; rebuild with --overwrite')
+        else:
+            missing_source_hash = True
     unknown = (actual is None or not actual.get('vae_sha256') or
+               missing_source_hash or
                (expected is not None and not expected.get('vae_sha256')) or
                (expected is not None and any(k not in actual for k in expected)))
     if unknown:
@@ -79,8 +116,37 @@ def validate_dataset_caches(dataset, train, policy='warn'):
         return
     expected = vae_identity(train.model_path, train.vae_path, train.model_family, train.flux2_vae)
     identities = set()
-    for path in sorted({e.latent_path for e in dataset.entries}):
-        actual = validate_cache(path, expected, policy)
+    latent_sources: dict[Path, Path | None] = {}
+    for e in dataset.entries:
+        lp = Path(e.latent_path)
+        raw_src = getattr(e, 'path', None)
+        src = None
+        if raw_src is not None:
+            sp = Path(raw_src)
+            if sp != lp and sp.is_file():
+                src = sp
+        if lp in latent_sources:
+            prev = latent_sources[lp]
+            if prev is not None and src is not None and prev.resolve() != src.resolve():
+                raise ValueError(
+                    f'{lp}: multiple source images map to the same latent cache ({prev.name}, {src.name})'
+                )
+            if prev is None and src is not None:
+                latent_sources[lp] = src
+        else:
+            latent_sources[lp] = src
+
+    source_hashes: dict[Path, str] = {}
+    for path in sorted(latent_sources):
+        src = latent_sources[path]
+        sha = None
+        if src is not None:
+            resolved_src = src.resolve()
+            sha = source_hashes.get(resolved_src)
+            if sha is None:
+                sha = file_sha256(resolved_src)
+                source_hashes[resolved_src] = sha
+        actual = validate_cache(path, expected, policy, source=src, source_sha256=sha)
         if actual and actual.get('vae_sha256'):
             identities.add(actual['vae_sha256'])
     if len(identities) > 1:

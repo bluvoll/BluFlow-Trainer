@@ -6,6 +6,7 @@ a full training run to notice, and this trainer exists specifically for runs tha
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -27,6 +28,16 @@ from .quant import QuantConfig
 from ..modeling.region_tokens import BudgetSchedule
 from .optimizer_specs import OPTIMIZERS
 from .resolution_schedule import ResolutionSchedule
+
+
+def _validate_finite_nonnegative(value, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a finite nonnegative number, got {value!r}")
 
 
 @dataclass
@@ -63,6 +74,8 @@ class OptimizerConfig:
 
     def __post_init__(self):
         self.kind = self.kind.lower()
+        _validate_finite_nonnegative(self.lr, "optimizer.lr")
+        _validate_finite_nonnegative(self.max_grad_norm, "optimizer.max_grad_norm")
         if type(self.fused_optimizer_groups) is not int or self.fused_optimizer_groups < 0:
             raise ValueError("optimizer.fused_optimizer_groups must be a nonnegative integer")
         if self.gradient_release and self.fused_optimizer_groups > 0:
@@ -92,6 +105,7 @@ class OptimizerConfig:
         self.betas = spec.betas if self.betas is None else tuple(self.betas)
         self.eps = spec.eps if self.eps is None else self.eps
         self.weight_decay = spec.weight_decay if self.weight_decay is None else self.weight_decay
+        _validate_finite_nonnegative(self.weight_decay, "optimizer.weight_decay")
         if spec.family == "Optimi" and self.kahan_sum is None:
             self.kahan_sum = False if self.kind == "optimi_adan" else "auto"
         if self.kahan_sum is not None and type(self.kahan_sum) is not bool and self.kahan_sum != "auto":
@@ -100,18 +114,33 @@ class OptimizerConfig:
             raise ValueError(f"optimizer.kind = {self.kind!r} takes {len(spec.betas)} betas; "
                              f"defaults are {spec.betas}, got {self.betas}")
         for i, beta in enumerate(self.betas):
-            valid = beta < 0 if self.kind == "adafactor" and i == 0 else 0 <= beta < 1
+            valid = (
+                not isinstance(beta, bool)
+                and isinstance(beta, (int, float))
+                and math.isfinite(beta)
+                and (beta < 0 if self.kind == "adafactor" and i == 0 else 0 <= beta < 1)
+            )
             if not valid:
                 raise ValueError(f"optimizer.betas[{i}] is invalid for {self.kind}: {beta}")
-        if self.eps is not None and not self.eps > 0:
-            raise ValueError("optimizer.eps must be positive")
+        if self.eps is not None and (
+            isinstance(self.eps, bool)
+            or not isinstance(self.eps, (int, float))
+            or not math.isfinite(self.eps)
+            or not self.eps > 0
+        ):
+            raise ValueError("optimizer.eps must be finite and positive")
         if spec.family != "SDNQ" and (self.quantize_state or self.offload_state or self.use_kahan):
             raise ValueError("optimizer.use_kahan/quantize_state/offload_state need an sdnq optimizer")
         if spec.family != "Optimi" and self.kahan_sum is not None:
             raise ValueError("optimizer.kahan_sum is only supported by Optimi")
         if self.kind != "optimi_sgd" and self.momentum != 0:
             raise ValueError("optimizer.momentum is only supported by optimi_sgd")
-        if not 0 <= self.momentum < 1:
+        if (
+            isinstance(self.momentum, bool)
+            or not isinstance(self.momentum, (int, float))
+            or not math.isfinite(self.momentum)
+            or not 0 <= self.momentum < 1
+        ):
             raise ValueError("optimizer.momentum must be in [0, 1)")
 
 
@@ -283,18 +312,41 @@ class TrainConfig:
         validate_windows_attention(self.attention_backend, self.pack_resolutions)
         from ..modeling.loader import resolve_model_family
         allows_sdpa_packing = resolve_model_family(self.model_path, self.model_family) in ('flux3', 'moss_image')
+        if type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1:
+            raise ValueError(
+                f"train.gradient_accumulation_steps must be a positive integer, got {self.gradient_accumulation_steps!r}"
+            )
+        if isinstance(self.batch_size, dict):
+            if not self.batch_size:
+                raise ValueError("train.batch_size map must not be empty")
+            normalized_batch_size: dict[int, int] = {}
+            for k, v in self.batch_size.items():
+                if isinstance(k, bool) or not isinstance(k, (int, str)):
+                    raise ValueError(f"train.batch_size tier key must be a positive integer, got {k!r}")
+                try:
+                    tier = int(k)
+                except ValueError as exc:
+                    raise ValueError(f"train.batch_size tier key must be a positive integer, got {k!r}") from exc
+                if tier < 1:
+                    raise ValueError(f"train.batch_size tier key must be a positive integer, got {k!r}")
+                if type(v) is not int or v < 1:
+                    raise ValueError(
+                        f"train.batch_size[{tier}] must be a positive integer, got {v!r}"
+                    )
+                normalized_batch_size[tier] = v
+            self.batch_size = normalized_batch_size
+        elif type(self.batch_size) is not int or self.batch_size < 1:
+            raise ValueError(f"train.batch_size must be a positive integer, got {self.batch_size!r}")
         if self.pack_mode not in ("samples", "tokens"):
             raise ValueError("train.pack_mode must be 'samples' or 'tokens'")
+        if self.pack_mode == "tokens" and not self.pack_resolutions:
+            raise ValueError(
+                "train.pack_mode='tokens' requires train.pack_resolutions=true "
+                "(set train.pack_mode='samples' or enable train.pack_resolutions)"
+            )
         if type(self.pack_token_budget) is not int or self.pack_token_budget < 512:
             raise ValueError("train.pack_token_budget must be an integer >= 512")
-        if self.pack_resolutions and (
-            (self.attention_backend == "sdpa" and not allows_sdpa_packing)
-            or (
-                self.pack_mode == "samples"
-                and not isinstance(self.batch_size, dict)
-                and (type(self.batch_size) is not int or self.batch_size < 1)
-            )
-        ):
+        if self.pack_resolutions and self.attention_backend == "sdpa" and not allows_sdpa_packing:
             raise ValueError("pack_resolutions requires packed attention and a positive batch_size")
         if type(self.text_cache_batch_size) is not int or self.text_cache_batch_size < 1:
             raise ValueError("train.text_cache_batch_size must be a positive integer")
@@ -323,8 +375,6 @@ class TrainConfig:
             compile_backends += ("flash_attn_2",)
         if self.compile and (not self.compile_regional or self.attention_backend not in compile_backends or self.compile not in ("default", "max-autotune-no-cudagraphs")):
             raise ValueError("Compile requires regional SDPA/torch_varlen (or flash_attn_2 for MOSS) and default/max-autotune-no-cudagraphs mode")
-        if isinstance(self.batch_size, dict):
-            self.batch_size = {int(k): int(v) for k, v in self.batch_size.items()}
         if self.compressed_adaln_dtype not in ("float32", "bfloat16"):
             raise ValueError("train.compressed_adaln_dtype must be float32 or bfloat16")
         if self.dtype not in ("bfloat16", "float16", "float32"):
@@ -511,6 +561,17 @@ def validate_model_options(cfg):
                 or cfg.train.dtype != "bfloat16" or cfg.adapter.dtype != "bfloat16"):
             raise ValueError("Experimental ConvRot requires MOSS, quant.mode='frozen', BF16 training "
                              "and BF16 LyCORIS LoCon with bypass enabled and random initialization")
+        if cfg.train.save_optimizer_state:
+            raise ValueError(
+                "quant.backend='convrot' does not support train.save_optimizer_state=true "
+                "(ConvRot QuantizedTensor cannot be serialized by full-state safetensors checkpoints). "
+                "Set train.save_optimizer_state=false or use SDNQ quantization."
+            )
+    if cfg.train.pack_mode == "tokens" and not cfg.train.pack_resolutions:
+        raise ValueError(
+            "train.pack_mode='tokens' requires train.pack_resolutions=true "
+            "(set train.pack_mode='samples' or enable train.pack_resolutions)"
+        )
     if cfg.train.model_family in ('flux3', 'moss_image'):
         cfg.train.flux2_vae = True
         if (cfg.flow.dual_timestep or cfg.self_flow.enabled or cfg.rti.enabled or
@@ -532,6 +593,50 @@ def validate_model_options(cfg):
             raise ValueError('MOSS selective checkpoint_blocks requires moss_checkpoint_inside_compile = false')
         if cfg.train.compile_text_encoder or cfg.train.text_encoder_embedding_only:
             raise ValueError('Flux3/MOSS text extraction requires compile_text_encoder=false and text_encoder_embedding_only=false')
+    reso_step = cfg.dataset.bucket_reso_steps
+    if type(reso_step) is not int or reso_step < 1:
+        raise ValueError(f"dataset.bucket_reso_steps must be a positive integer, got {reso_step!r}")
+    if (cfg.train.model_family == "moss_image" or cfg.train.flux2_vae) and reso_step % 16 != 0:
+        raise ValueError(
+            f"dataset.bucket_reso_steps must be a positive multiple of 16 for MOSS-Image / FLUX.2 VAE "
+            f"(pixel_unshuffle requires even 8x latent dimensions), got {reso_step}"
+        )
+    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ":
+        if cfg.optimizer.kind.startswith("optimi_"):
+            raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
+                             "for full finetuning, or 'frozen' for adapters.")
+        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ")
+        raise ValueError(
+            f"quant.mode='training' requires an SDNQ-family optimizer ({sdnq_opts}), "
+            f"got optimizer.kind={cfg.optimizer.kind!r}. Use quant.mode='none' for full finetuning "
+            f"with {cfg.optimizer.kind!r}, or switch to an SDNQ optimizer such as 'adamw8bit'."
+        )
+    if cfg.is_lora:
+        effective_components = set(cfg.adapter.components)
+        if cfg.train.model_family == "moss_image" and not cfg.adapter.moss_train_text_refiner:
+            effective_components.discard("text_attn")
+        effective_components -= {"adaln", "rti", "base"}
+        if cfg.component_lr.base is not None:
+            raise ValueError(
+                f"[component_lr] sets base={cfg.component_lr.base!r}, which is not supported for "
+                f"adapters (adapter.kind={cfg.adapter.kind!r}); remove component_lr.base."
+            )
+        noop = {
+            c: lr for c, lr in cfg.component_lr.explicit().items()
+            if lr not in (None, 0.0) and c not in effective_components
+        }
+        if noop:
+            hint = ""
+            if (
+                "text_attn" in noop
+                and cfg.train.model_family == "moss_image"
+                and not cfg.adapter.moss_train_text_refiner
+            ):
+                hint = " (adapter.moss_train_text_refiner is false, so no MOSS text_attn targets exist)"
+            raise ValueError(
+                f"[component_lr] sets {noop} but no active adapter target exists there{hint}. "
+                f"Active adapter components: {sorted(effective_components)}."
+            )
     if cfg.perceptual.enabled:
         if cfg.perceptual.dedicated_low_noise and (cfg.train.gradient_accumulation_steps != 1
                                                   or type(cfg.train.batch_size) is not int
@@ -614,11 +719,16 @@ def load_config(path: str | Path) -> Config:
                 data["subsets"] = [_build(SubsetConfig, dict(s), "dataset.subsets")
                                    for s in data["subsets"]]
             protected_file = caption.pop("protected_tags_file", None)
+            if "protected_tags" in caption and isinstance(caption["protected_tags"], str):
+                raise ValueError("[dataset.caption] protected_tags must be a list of tag strings, not a single string")
             cfg = _build(DatasetConfig, data, "dataset")
             cfg.caption = _build(CaptionConfig, caption, "dataset.caption")
             cfg.texture = _build(TextureConfig, texture, "dataset.texture")
+            inline_tags = {str(t).strip().lower() for t in cfg.caption.protected_tags if str(t).strip()}
             if protected_file:
-                cfg.caption.protected_tags = load_protected_tags(protected_file)
+                cfg.caption.protected_tags = inline_tags | load_protected_tags(protected_file)
+            else:
+                cfg.caption.protected_tags = inline_tags
             sections[f.name] = cfg
         else:
             if f.name == "flow" and data.get("timestep_sample_method") == "moss":
@@ -690,29 +800,20 @@ def load_config(path: str | Path) -> Config:
             raise ValueError("RTI compilation requires train.compile_dynamic=true")
     if cfg.adapter.kind == "lycoris_lora" and cfg.preserve.enabled:
         raise ValueError("Concept preservation is not supported with lycoris_lora")
-    if cfg.is_lora:
-        # component_lr now applies to adapters too, so the check is no longer "is it allowed" but
-        # "would it do anything". The previous guard only looked at adaln/base, which meant a
-        # `component_lr.mlp` under LoRA was accepted and then silently ignored.
-        adapter_components = set(cfg.adapter.components)
-
-        noop = {
-            c: lr for c, lr in cfg.component_lr.explicit().items()
-            if lr not in (None, 0.0) and c not in adapter_components
-        }
-        if noop:
-            raise ValueError(
-                f"[component_lr] sets {noop} but no adapter is injected there, so it would have "
-                f"no effect. Add the component to adapter.components "
-                f"(currently {sorted(adapter_components)}), or remove the LR."
-            )
     if cfg.optimizer.gradient_release and cfg.train.gradient_accumulation_steps != 1:
         raise ValueError("optimizer.gradient_release requires train.gradient_accumulation_steps=1")
     if cfg.optimizer.fused_optimizer_groups > 0 and cfg.train.gradient_accumulation_steps != 1:
         raise ValueError("optimizer.fused_optimizer_groups requires train.gradient_accumulation_steps=1")
-    if cfg.optimizer.kind.startswith("optimi_") and cfg.quant.mode == "training":
-        raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
-                         "for full finetuning, or 'frozen' for adapters.")
+    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ":
+        if cfg.optimizer.kind.startswith("optimi_"):
+            raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
+                             "for full finetuning, or 'frozen' for adapters.")
+        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ")
+        raise ValueError(
+            f"quant.mode='training' requires an SDNQ-family optimizer ({sdnq_opts}), "
+            f"got optimizer.kind={cfg.optimizer.kind!r}. Use quant.mode='none' for full finetuning "
+            f"with {cfg.optimizer.kind!r}, or switch to an SDNQ optimizer such as 'adamw8bit'."
+        )
     if cfg.quant.mode == "frozen" and not cfg.is_lora:
         # A frozen-quantized base has no trainable weights at all, so this would run and produce
         # nothing. Caught here rather than after the model loads.

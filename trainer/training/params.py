@@ -142,6 +142,28 @@ class ParamGroupReport:
         return "\n".join(lines)
 
 
+def _validate_nonnegative_finite(value: float, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a finite nonnegative number, got {value!r}")
+    return float(value)
+
+
+def _validate_positive_finite(value: float, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be finite and positive, got {value!r}")
+    return float(value)
+
+
 def build_param_groups(
     transformer: nn.Module,
     lrs: ComponentLRs,
@@ -154,6 +176,8 @@ def build_param_groups(
     Freezing happens here rather than in the caller so that `requires_grad` and the optimizer
     groups can never disagree -- a parameter is in a group if and only if it is trainable.
     """
+    default_lr = _validate_nonnegative_finite(default_lr, "default_lr")
+    weight_decay = _validate_nonnegative_finite(weight_decay, "weight_decay")
     multipliers = (block_lr or BlockLRConfig()).expanded()
     buckets: dict[tuple[str, float], list[torch.nn.Parameter]] = {}
     counts: dict[str, int] = {}
@@ -170,10 +194,16 @@ def build_param_groups(
         # and input/output/time projections retain their component learning rate.
         match = re.match(r'^layers\.(\d+)\.', name)
         multiplier = multipliers[int(match[1])] if match and block_lr and block_lr.enabled else 1.0
-        if lrs.resolve(component, default_lr) * multiplier == 0.0:
+        base_lr = _validate_nonnegative_finite(
+            lrs.resolve(component, default_lr), f"component_lr.{component}"
+        )
+        if base_lr == 0.0 or multiplier == 0.0:
             param.requires_grad_(False)
             frozen[component] = frozen.get(component, 0) + param.numel()
             continue
+        effective_lr = base_lr * multiplier
+        if not math.isfinite(effective_lr):
+            raise ValueError(f"effective lr for {component} is nonfinite: {effective_lr!r}")
         param.requires_grad_(True)
         buckets.setdefault((component, multiplier), []).append(param)
         counts[component] = counts.get(component, 0) + param.numel()
@@ -212,6 +242,9 @@ def build_adapter_param_groups(
     though dropping it from `adapter.components` is better: that skips injecting the adapter at all
     rather than carrying dead zero tensors into the export.
     """
+    default_lr = _validate_nonnegative_finite(default_lr, "default_lr")
+    weight_decay = _validate_nonnegative_finite(weight_decay, "weight_decay")
+    loraplus_lr_ratio = _validate_positive_finite(loraplus_lr_ratio, "adapter.loraplus_lr_ratio")
     multipliers = (block_lr or BlockLRConfig()).expanded()
     buckets: dict[tuple[str, float, float], list[torch.nn.Parameter]] = {}
     counts: dict[str, int] = {}
@@ -226,10 +259,16 @@ def build_adapter_param_groups(
         # Text-refiner blocks live under text_embedder.blocks and are unaffected.
         multiplier = multipliers[int(match[1])] if match and block_lr and block_lr.enabled else 1.0
         b_mul = float(loraplus_lr_ratio) if (loraplus_lr_ratio != 1.0 and ".lora_B." in name) else 1.0
-        if lrs.resolve(component, default_lr) * multiplier * b_mul == 0.0:
+        base_lr = _validate_nonnegative_finite(
+            lrs.resolve(component, default_lr), f"component_lr.{component}"
+        )
+        if base_lr == 0.0 or multiplier == 0.0:
             param.requires_grad_(False)
             frozen[component] = frozen.get(component, 0) + param.numel()
             continue
+        effective_lr = base_lr * multiplier * b_mul
+        if not math.isfinite(effective_lr):
+            raise ValueError(f"effective adapter lr for {component} is nonfinite: {effective_lr!r}")
         buckets.setdefault((component, multiplier, b_mul), []).append(param)
         counts[component] = counts.get(component, 0) + param.numel()
 
@@ -269,6 +308,8 @@ def lora_target_modules(components: list[str]) -> list[str]:
 
 def adapter_target_names(transformer, components, *, moss_train_text_refiner=True):
     """Exact targets, excluding the final block's discarded text output branch."""
+    if type(moss_train_text_refiner) is not bool:
+        raise ValueError("adapter.moss_train_text_refiner must be a boolean")
     if getattr(transformer, 'model_family', None) == 'moss_image':
         prefixes = ('layers.', 'text_embedder.blocks.') if moss_train_text_refiner else ('layers.',)
         return [name for name,module in transformer.named_modules()
@@ -329,13 +370,34 @@ class AdapterConfig:
             raise ValueError(f"unknown adapter kind: {self.kind}")
         if self.dtype not in ("float32", "bfloat16"):
             raise ValueError("adapter.dtype must be float32 or bfloat16")
+        for flag_name in (
+            "moss_train_text_refiner",
+            "lycoris_bypass",
+            "lycoris_wd_on_output",
+            "lokr_decompose_both",
+        ):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise ValueError(f"adapter.{flag_name} must be a boolean")
+        if type(self.rank) is not int or self.rank < 1:
+            raise ValueError("adapter.rank must be a positive integer")
+        if (
+            isinstance(self.alpha, bool)
+            or not isinstance(self.alpha, (float, int))
+            or not math.isfinite(self.alpha)
+            or self.alpha <= 0
+        ):
+            raise ValueError("adapter.alpha must be finite and positive")
+        if (
+            isinstance(self.dropout, bool)
+            or not isinstance(self.dropout, (float, int))
+            or not math.isfinite(self.dropout)
+            or not 0.0 <= self.dropout < 1.0
+        ):
+            raise ValueError("adapter.dropout must be finite and in [0, 1)")
         if type(self.lokr_factor) is not int or self.lokr_factor < -1:
             raise ValueError("adapter.lokr_factor must be an integer >= -1")
         if self.lokr_init not in ('peft', 'lycoris'):
             raise ValueError("adapter.lokr_init must be peft or lycoris")
-        if self.kind == 'lokr' and (isinstance(self.alpha, bool) or not isinstance(self.alpha, (float, int))
-                                    or not math.isfinite(self.alpha) or self.alpha <= 0):
-            raise ValueError('PEFT LoKr alpha must be finite and positive')
         self._validate_lora_targets()
         if self.lycoris_algo == "lora":
             self.lycoris_algo = "locon"
@@ -344,6 +406,8 @@ class AdapterConfig:
             raise ValueError(f"Unknown LyCORIS algorithm: {self.lycoris_algo}")
         if self.kind == "lycoris_lora" and self.lycoris_algo != "locon" and self.dropout:
             raise ValueError("Adapter dropout is only supported for plain LyCORIS LoRA; caption dropout is independent")
+        if self.kind == "lycoris_lora" and self.lycoris_algo == "locon" and not self.lycoris_bypass and self.dropout:
+            raise ValueError("Adapter dropout for LyCORIS LoCon requires adapter.lycoris_bypass=true (non-bypass LoCon ignores dropout)")
         from .spectrum_init import MODES
 
         if self.init not in MODES:
@@ -390,6 +454,97 @@ class AdapterConfig:
         )
 
 
+_PATCHED_LOKR_CLASSES: dict[type, type] = {}
+
+
+def _patch_peft_lokr_layer(layer: nn.Module) -> None:
+    """Fix two upstream PEFT LoKr bugs on attached layers:
+
+    1. ``get_delta_weight`` reshapes the Kronecker product to ``base_layer.weight.shape``,
+       which is 3D (e.g. ``[3072, 3, 1024]``) under Standard SDNQ ``group_size=0`` and
+       crashes ``F.linear``. Reshape to logical ``(out_features, in_features)`` instead.
+    2. ``forward`` evaluates ``torch.rand(1) > module_dropout`` even when ``module_dropout == 0.0``,
+       causing rare random skips (when ``rand == 0.0``) and ``torch.compile`` graph breaks.
+    """
+    cls = type(layer)
+    if getattr(cls, "_bluflow_lokr_patched", False):
+        return
+    patched = _PATCHED_LOKR_CLASSES.get(cls)
+    if patched is None:
+        from peft.tuners.lokr.layer import make_kron, make_weight_cp
+
+        class _BluflowLoKrLayer(cls):
+            _bluflow_lokr_patched = True
+
+            def _logical_weight_shape(self) -> tuple[int, ...]:
+                base_layer = self.get_base_layer()
+                if hasattr(base_layer, "out_features") and hasattr(base_layer, "in_features"):
+                    return (int(base_layer.out_features), int(base_layer.in_features))
+                deq = getattr(base_layer, "sdnq_dequantizer", None)
+                if deq is not None and hasattr(deq, "original_shape"):
+                    return tuple(deq.original_shape)
+                return tuple(base_layer.weight.shape)
+
+            def get_delta_weight(self, adapter_name: str) -> torch.Tensor:
+                if adapter_name in self.lokr_w1:
+                    w1 = self.lokr_w1[adapter_name]
+                else:
+                    w1 = self.lokr_w1_a[adapter_name] @ self.lokr_w1_b[adapter_name]
+
+                if adapter_name in self.lokr_w2:
+                    w2 = self.lokr_w2[adapter_name]
+                elif adapter_name in self.lokr_t2:
+                    w2 = make_weight_cp(
+                        self.lokr_t2[adapter_name],
+                        self.lokr_w2_a[adapter_name],
+                        self.lokr_w2_b[adapter_name],
+                    )
+                else:
+                    w2 = self.lokr_w2_a[adapter_name] @ self.lokr_w2_b[adapter_name]
+
+                weight = make_kron(w1, w2, self.scaling[adapter_name])
+                weight = weight.reshape(self._logical_weight_shape())
+
+                rank_dropout = self.rank_dropout[adapter_name]
+                if self.training and rank_dropout:
+                    drop = (torch.rand(weight.size(0), device=weight.device) > rank_dropout).to(weight.dtype)
+                    drop = drop.view(-1, *[1] * len(weight.shape[1:]))
+                    if self.rank_dropout_scale[adapter_name]:
+                        drop /= drop.mean()
+                    weight = weight * drop
+
+                return weight
+
+            def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+                previous_dtype = x.dtype
+
+                if self.disable_adapters:
+                    if self.merged:
+                        self.unmerge()
+                    result = self.base_layer(x, *args, **kwargs)
+                elif self.merged:
+                    result = self.base_layer(x, *args, **kwargs)
+                else:
+                    result = self.base_layer(x, *args, **kwargs)
+                    for active_adapter in self.active_adapters:
+                        if active_adapter not in self._available_adapters:
+                            continue
+                        module_dropout = self.module_dropout[active_adapter]
+                        if (
+                            (not self.training)
+                            or module_dropout == 0.0
+                            or (torch.rand(1) > module_dropout)
+                        ):
+                            result = result + self._get_delta_activations(active_adapter, x, *args, **kwargs)
+
+                return result.to(previous_dtype)
+
+        _BluflowLoKrLayer.__name__ = cls.__name__
+        _BluflowLoKrLayer.__qualname__ = cls.__qualname__
+        _PATCHED_LOKR_CLASSES[cls] = patched = _BluflowLoKrLayer
+    layer.__class__ = patched
+
+
 def apply_adapter(
     transformer: nn.Module,
     cfg: AdapterConfig,
@@ -413,6 +568,13 @@ def apply_adapter(
     ))
     transformer.requires_grad_(False)
     transformer.add_adapter(peft_config)
+
+    if cfg.kind == "lokr":
+        from peft.tuners.lokr.layer import LoKrLayer
+
+        for module in transformer.modules():
+            if isinstance(module, LoKrLayer):
+                _patch_peft_lokr_layer(module)
 
     if cfg.init != "random":
         from .spectrum_init import spectrum_init

@@ -17,6 +17,7 @@ calls. The GUI does not reimplement a single rule; it shows you the error the tr
 
 from __future__ import annotations
 
+import copy
 import dataclasses as dc
 import tempfile
 import tomllib
@@ -119,8 +120,22 @@ def schema() -> dict[str, dc.Field]:
     return out
 
 
+# Form state only. Standalone modes in older TOMLs have their own missing-sidecar
+# fallbacks and cache identities, so preserve them when unrelated settings are edited.
+IMPORTED_CAPTION = "_imported_caption"
+UNKNOWN_TOML = "_unknown_toml"
+_MODE = "dataset.caption.caption_mode"
+_WEIGHTS = "dataset.caption.mixed_weights"
+_TOP_LEVEL_SECTIONS = {s.split(".")[0] for s in SECTIONS} | set(ARRAY_KEYS)
+
 # Advanced TOML settings intentionally omitted from the Mage-Flow GUI.
-CLI_ONLY_KEYS = {"adapter.components", "adapter.init", "adapter.init_cache", "dataset.caption.protected_tags_file"} | {
+CLI_ONLY_KEYS = {
+    "adapter.components",
+    "adapter.init",
+    "adapter.init_cache",
+    "dataset.caption.protected_tags_file",
+    UNKNOWN_TOML,
+} | {
     key for key in schema()
     if key.startswith(("preserve.", "component_lr.")) and key != "component_lr.adaln"
 }
@@ -145,47 +160,101 @@ def defaults(optimizer_kind="adamw") -> dict:
 
 # ---------------------------------------------------------------- nested <-> flat
 
-# Form state only. Standalone modes in older TOMLs have their own missing-sidecar
-# fallbacks and cache identities, so preserve them when unrelated settings are edited.
-IMPORTED_CAPTION = "_imported_caption"
-_MODE = "dataset.caption.caption_mode"
-_WEIGHTS = "dataset.caption.mixed_weights"
+
+def _known_section_fields(section: str, klass: type) -> set[str]:
+    names = {f.name for f in dc.fields(klass)}
+    if section == "dataset.caption":
+        names.add("protected_tags_file")
+    return names
+
+
+def _set_nested(target: dict, parts: list[str], value) -> None:
+    node = target
+    for part in parts[:-1]:
+        existing = node.get(part)
+        if not isinstance(existing, dict):
+            existing = {}
+            node[part] = existing
+        node = existing
+    node[parts[-1]] = value
+
+
+def _merge_unknown(target: dict, extra: dict) -> None:
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _merge_unknown(target[key], value)
+        else:
+            target[key] = copy.deepcopy(value)
 
 
 def flatten(nested: dict) -> dict:
-    """Nested TOML dict -> {dotted key: value}, for the sections we know about."""
+    """Nested TOML dict -> {dotted key: value}, preserving unknown sections/keys for validation."""
     flat = {}
-    for section in SECTIONS:
+    unknown: dict = {}
+    for top_key, top_val in nested.items():
+        if top_key not in _TOP_LEVEL_SECTIONS:
+            unknown[top_key] = copy.deepcopy(top_val)
+    for section, klass in SECTIONS.items():
+        parts = section.split(".")
         node = nested
-        for part in section.split("."):
-            node = node.get(part, {}) if isinstance(node, dict) else {}
-        if not isinstance(node, dict):
+        present = True
+        for part in parts:
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            else:
+                present = False
+                node = None
+                break
+        if not present:
             continue
+        if not isinstance(node, dict):
+            _set_nested(unknown, parts, copy.deepcopy(node))
+            continue
+        known_fields = _known_section_fields(section, klass)
         for key, value in node.items():
             if (section, key) in _SKIP:
+                continue
+            if key not in known_fields:
+                _set_nested(unknown, [*parts, key], copy.deepcopy(value))
                 continue
             dotted = f"{section}.{key}"
             # TOML bare keys are strings, so `batch_size = { 512 = 4 }` reads back with string
             # keys while the widget and `TrainConfig.__post_init__` both use ints. Canonicalise
-            # here so the flat dict has one key type and comparisons mean something.
+            # exact integer keys without truncating non-integer batch values so loader validation
+            # still catches floats/booleans/invalid entries.
             if dotted == "train.batch_size" and isinstance(value, dict):
-                value = {int(k): int(v) for k, v in value.items()}
+                parsed_bs = {}
+                for k, v in value.items():
+                    if isinstance(k, str):
+                        s = k.strip()
+                        if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+                            parsed_bs[int(s)] = v
+                            continue
+                    parsed_bs[k] = v
+                value = parsed_bs
             if dotted == "adapter.lycoris_algo" and value == "lora":
                 value = "locon"
             if dotted == "train.compile" and value is False:
                 value = None
             if dotted == "train.save_every_epochs" and value == 0:
                 value = None
-            flat[dotted] = value
-    caption_raw = nested.get("dataset", {}).get("caption", {})
+            flat[dotted] = copy.deepcopy(value) if isinstance(value, (dict, list, set)) else value
+    ds_raw = nested.get("dataset")
+    caption_raw = ds_raw.get("caption", {}) if isinstance(ds_raw, dict) else {}
     if isinstance(caption_raw, dict) and caption_raw.get("protected_tags_file") is not None:
         flat["dataset.caption.protected_tags_file"] = caption_raw["protected_tags_file"]
     for key in ARRAY_KEYS:
-        value = nested.get(key)
+        if key not in nested:
+            continue
+        value = nested[key]
         if isinstance(value, dict) and isinstance(value.get("phases"), list):
             value = value["phases"]
         if isinstance(value, list):
-            flat[key] = [dict(entry) for entry in value if isinstance(entry, dict)]
+            flat[key] = [copy.deepcopy(entry) if isinstance(entry, dict) else entry for entry in value]
+        else:
+            unknown[key] = copy.deepcopy(value)
+    if unknown:
+        flat[UNKNOWN_TOML] = unknown
     mode, weights = flat.get(_MODE), flat.get(_WEIGHTS)
     if mode in CAPTION_VARIANTS and mode not in ("tags", "nl"):
         flat[IMPORTED_CAPTION] = {"mode": mode, "weights": weights}
@@ -222,15 +291,19 @@ def _restore_imported_caption(flat: dict) -> dict:
 def nest(flat: dict) -> dict:
     """{dotted key: value} -> nested TOML dict. Keys mapped to None are dropped, which is how the
     GUI spells "leave this unset" for the `int | None` and `float | None` fields."""
+    work = _restore_imported_caption(flat)
+    unknown = work.get(UNKNOWN_TOML)
     out: dict = {}
-    for key, value in _restore_imported_caption(flat).items():
-        if value is None:
+    for key, value in work.items():
+        if value is None or key == UNKNOWN_TOML:
             continue
         node = out
         parts = key.split(".")
         for part in parts[:-1]:
             node = node.setdefault(part, {})
         node[parts[-1]] = value
+    if isinstance(unknown, dict):
+        _merge_unknown(out, unknown)
     return out
 
 
@@ -311,10 +384,7 @@ def prune_defaults(flat: dict) -> dict:
             'resolution_schedule.restart_lr_each_stage',
         ):
             out.pop(key, None)
-    if not flat.get("train.pack_resolutions") or flat.get("resolution_schedule.enabled"):
-        out.pop("train.pack_mode", None)
-        out.pop("train.pack_token_budget", None)
-    elif flat.get("train.pack_mode", "samples") != "tokens":
+    if flat.get("train.pack_mode", "samples") != "tokens":
         out.pop("train.pack_token_budget", None)
     if not flat.get("train.resume_from"):
         out.pop("train.resume_mode", None)
@@ -337,20 +407,20 @@ def prune_defaults(flat: dict) -> dict:
     ):
         out.pop("quant.use_hadamard", None)
     if not (
-        flat.get("train.model_family") in ("auto", "moss_image")
+        flat.get("train.model_family", "auto") in ("auto", "moss_image")
         and (
-            flat.get("adapter.kind") in ("none", "lora")
+            flat.get("adapter.kind", "lora") in ("none", "lora")
             or (
-                flat.get("adapter.kind") == "lycoris_lora"
-                and flat.get("adapter.lycoris_algo") == "locon"
+                flat.get("adapter.kind", "lora") == "lycoris_lora"
+                and flat.get("adapter.lycoris_algo", "locon") == "locon"
             )
         )
     ):
         out.pop("train.moss_qkv_format", None)
     if not (
-        flat.get("train.model_family") in ("auto", "moss_image")
+        flat.get("train.model_family", "auto") in ("auto", "moss_image")
         and bool(flat.get("train.compile"))
-        and bool(flat.get("train.gradient_checkpointing"))
+        and bool(flat.get("train.gradient_checkpointing", True))
     ):
         out.pop("train.moss_checkpoint_inside_compile", None)
     if flat.get('dataset.target_images') is not None:
@@ -375,16 +445,21 @@ class _Inline(dict, toml.decoder.InlineTableDict):
 
 
 
-def _mark_inline(nested: dict) -> dict:
+def _mark_inline(nested: dict, *, _top: bool = True) -> dict:
     """Leaf dicts (batch_size, mixed_weights) become inline tables; section dicts do not."""
     out = {}
     for key, value in nested.items():
-        if isinstance(value, dict) and value and not any(
-            isinstance(v, dict) for v in value.values()
-        ) and key not in SECTIONS and key not in ("caption", "texture"):
+        if (
+            not _top
+            and isinstance(value, dict)
+            and value
+            and not any(isinstance(v, dict) for v in value.values())
+            and key not in SECTIONS
+            and key not in ("caption", "texture")
+        ):
             out[key] = _Inline({str(k): v for k, v in value.items()})
         elif isinstance(value, dict):
-            out[key] = _mark_inline(value)
+            out[key] = _mark_inline(value, _top=False)
         else:
             out[key] = value
     return out
@@ -519,6 +594,46 @@ def advisories(flat: dict, num_processes: int = 1) -> list[tuple[str, str]]:
                     "LoRA projections at small learning rates. Select rms_clip and tune the learning rate; "
                     "gradient clipping is a separate setting."))
 
+    if (
+        flat.get("quant.backend", "sdnq") == "sdnq"
+        and flat.get("quant.mode") == "training"
+        and not flat.get("quant.use_stochastic_rounding", True)
+    ):
+        out.append((
+            "warn",
+            "quant.use_stochastic_rounding is off in SDNQ training mode: SDNQTensor.copy_() "
+            "uses deterministic rounding (ignoring the optimizer's stochastic rounding), which "
+            "can erase small updates and stall INT8 full finetuning (especially at low LRs or "
+            "reduced block_lr multipliers). Enable quant.use_stochastic_rounding.",
+        ))
+
+    if flat.get("train.pack_mode") == "tokens" and not flat.get("train.pack_resolutions"):
+        out.append((
+            "error",
+            "train.pack_mode='tokens' requires train.pack_resolutions=true; enable native-resolution "
+            "packing or switch train.pack_mode to 'samples'.",
+        ))
+    elif flat.get("train.pack_mode") == "tokens" and flat.get("resolution_schedule.enabled"):
+        out.append((
+            "error",
+            "Staged resolution training cannot use train.pack_mode='tokens'; switch train.pack_mode "
+            "to 'samples' or disable staged resolutions.",
+        ))
+
+    from ..ui_core.rules import _is_moss_family
+    if (
+        _is_moss_family(flat)
+        and flat.get("adapter.kind", "lora") != "none"
+        and not flat.get("adapter.moss_train_text_refiner", True)
+        and flat.get("component_lr.text_attn") not in (None, 0, 0.0)
+    ):
+        out.append((
+            "error",
+            "component_lr.text_attn has no effect on MOSS-Image adapters while "
+            "adapter.moss_train_text_refiner is false; enable text-refiner adapters or remove "
+            "component_lr.text_attn.",
+        ))
+
     if n > 1 and flat.get("optimizer.gradient_release"):
         out.append(("error", "Optimi gradient release requires one GPU; DDP updates can precede gradient synchronization."))
     if n > 1:
@@ -546,10 +661,14 @@ def advisories(flat: dict, num_processes: int = 1) -> list[tuple[str, str]]:
                         (f"{n} GPUs means {n}x FEWER optimizer steps than the same config on one, at "
                         f"{n}x the effective batch. Multiply epochs by {n} to match a single-GPU run.")))
 
+    def _max_batch(raw_bs):
+        if isinstance(raw_bs, dict):
+            nums = [v for v in raw_bs.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            return max(nums) if nums else None
+        return raw_bs if isinstance(raw_bs, (int, float)) and not isinstance(raw_bs, bool) else None
+
     if tex:
-        bs = flat.get("train.batch_size", 1)
-        if isinstance(bs, dict):
-            bs = max(bs.values()) if bs else 1
+        bs = _max_batch(flat.get("train.batch_size", 1))
         if bs and bs > 1:
             out.append(("note",
                         (f"batch_size {bs} in texture mode buys no throughput: measured 0.89-0.93 "
@@ -574,11 +693,17 @@ def advisories(flat: dict, num_processes: int = 1) -> list[tuple[str, str]]:
     if hf > 0.0:
         share, factor = _restricted_share(flat)
         if flat.get("flow.phase_mapping", "rescale") == "rescale" and factor < 0.9:
+            gate_min = flat.get("flow.hf_high_noise_min_weight", 0.1)
+            gate_note = (
+                " (before the active HF high-noise SNR gate)"
+                if isinstance(gate_min, (int, float)) and not isinstance(gate_min, bool) and gate_min < 1.0
+                else ""
+            )
             out.append(("note",
                         (f"hf loss carries a t^2 factor and {share:.0%} of this run sits in a "
                         f"restricted t_range, so the term lands at {factor:.2f}x the strength the "
-                        f"same hf_scale gives on a full-range run. hf_scale "
-                        f"{hf / max(factor, 0.01):.2f} would match.")))
+                        f"same hf_scale gives on a full-range run{gate_note}. hf_scale "
+                        f"{hf / max(factor, 0.01):.2f} would match the ungated average.")))
         if tex and flat.get("dataset.texture.pad_mode") == "black" \
                 and not flat.get("dataset.texture.fit_aware", True):
             out.append(("warn",
@@ -609,8 +734,7 @@ def advisories(flat: dict, num_processes: int = 1) -> list[tuple[str, str]]:
                             f"as un-packed singletons."))
 
     if flat.get("flow.use_ot"):
-        bs = flat.get("train.batch_size", 1)
-        if (max(bs.values()) if isinstance(bs, dict) and bs else bs) == 1:
+        if _max_batch(flat.get("train.batch_size", 1)) == 1:
             out.append(("note",
                         "use_ot is a no-op at batch size 1 -- there is nothing to permute."))
 

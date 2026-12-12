@@ -85,6 +85,38 @@ def test_16bit_and_rgba_transparent_masks_preserve_weights(tmp_path):
     torch.testing.assert_close(cov_rgba[0, 2:, :], torch.zeros((2, 4)), rtol=0, atol=1e-6)
 
 
+def test_palette_indexed_transparent_png_masks_zero_transparent_regions(tmp_path):
+    # Palette PNG (mode="P") with single color-key transparency index: even when the
+    # transparent palette entry holds white RGB (255, 255, 255), transparent pixels must
+    # composite to 0.0 (not 1.0).
+    p_key = tmp_path / "m_palette_key.png"
+    im_key = Image.new("P", (64, 64))
+    im_key.putpalette([255, 255, 255, 255, 255, 255] + [0] * (256 * 3 - 6))
+    im_key.putdata(([1] * (32 * 64)) + ([0] * (32 * 64)))
+    im_key.save(p_key, transparency=0)
+    with Image.open(p_key) as loaded:
+        assert loaded.mode == "P" and loaded.info.get("transparency") == 0
+    cov_key = load_mask(p_key, (64, 64), (64, 64), (64, 64))
+    assert cov_key.shape == (1, 4, 4)
+    torch.testing.assert_close(cov_key[0, :2, :], torch.ones((2, 4)), rtol=0, atol=1e-6)
+    torch.testing.assert_close(cov_key[0, 2:, :], torch.zeros((2, 4)), rtol=0, atol=1e-6)
+
+    # Palette PNG (mode="P") with a per-index alpha tRNS table: opaque white -> 1.0,
+    # half-transparent white (alpha=128) -> ~0.5, transparent white (alpha=0) -> 0.0.
+    p_tbl = tmp_path / "m_palette_table.png"
+    im_tbl = Image.new("P", (64, 64))
+    im_tbl.putpalette([255, 255, 255] * 3 + [0] * (256 * 3 - 9))
+    im_tbl.putdata(([1] * (16 * 64)) + ([2] * (16 * 64)) + ([0] * (32 * 64)))
+    im_tbl.save(p_tbl, transparency=bytes([0, 255, 128]))
+    with Image.open(p_tbl) as loaded:
+        assert loaded.mode == "P" and "transparency" in loaded.info
+    cov_tbl = load_mask(p_tbl, (64, 64), (64, 64), (64, 64))
+    assert cov_tbl.shape == (1, 4, 4)
+    torch.testing.assert_close(cov_tbl[0, 0:1, :], torch.ones((1, 4)), rtol=0, atol=1e-6)
+    torch.testing.assert_close(cov_tbl[0, 1:2, :], torch.full((1, 4), 128.0 / 255.0), rtol=0, atol=0.02)
+    torch.testing.assert_close(cov_tbl[0, 2:, :], torch.zeros((2, 4)), rtol=0, atol=1e-6)
+
+
 def test_resampled_crop_and_lower_resolution_mask_line_up(tmp_path):
     image, mask = _subject((900, 500), (300, 120, 620, 420))
     path = tmp_path / "a.png"

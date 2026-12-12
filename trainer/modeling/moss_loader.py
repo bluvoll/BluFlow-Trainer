@@ -44,6 +44,29 @@ def weight_files(source):
     return paths
 
 
+def _expected_shard_keys(source):
+    source = Path(source)
+    if source.is_file() or (source / "diffusion_pytorch_model.safetensors").is_file():
+        return None
+    index = source / "diffusion_pytorch_model.safetensors.index.json"
+    raw = json.loads(index.read_text(encoding="utf-8"))
+    weight_map = raw.get("weight_map") if isinstance(raw, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Invalid MOSS shard index weight_map: {index}")
+    root = source.resolve()
+    expected = {}
+    for key, name in weight_map.items():
+        if not isinstance(key, str) or not isinstance(name, str):
+            raise ValueError(f"Invalid MOSS shard index entry in {index}")
+        path = (source / name).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(
+                "Checkpoint shard paths must stay inside their model directory"
+            )
+        expected.setdefault(path, set()).add(key)
+    return expected
+
+
 def load_transformer(root, source, dtype):
     root = Path(root)
     config = json.loads(
@@ -54,9 +77,21 @@ def load_transformer(root, source, dtype):
     )
     with torch.device("meta"):
         model = MOSSImage(params)
+    weight_source = source or root / "transformer"
+    expected_by_shard = _expected_shard_keys(weight_source)
     state = {}
-    for path in weight_files(source or root / "transformer"):
+    for path in weight_files(weight_source):
         shard = load_file(str(path))
+        if expected_by_shard is not None:
+            expected_keys = expected_by_shard.get(path.resolve(), set())
+            actual_keys = set(shard.keys())
+            if actual_keys != expected_keys:
+                missing = sorted(expected_keys - actual_keys)
+                unexpected = sorted(actual_keys - expected_keys)
+                raise ValueError(
+                    f"MOSS shard {path.name} keys do not match index weight_map "
+                    f"(missing={missing[:4]}, unexpected={unexpected[:4]})"
+                )
         if state.keys() & shard.keys():
             raise ValueError("Duplicate tensor keys in MOSS shards")
         state.update(shard)
