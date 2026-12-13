@@ -33,6 +33,35 @@ export type TimestepDistribution = {
 };
 export type ResolutionDistribution = TimestepDistribution & { resolution: number };
 export type BlockLRPreviewData = { multipliers: number[] | null; error: string };
+export type LRSchedulePoint = {
+  x: number;
+  step: number | null;
+  lr: number;
+  mul: number;
+  segment: number;
+};
+export type LRScheduleSegment = {
+  label: string;
+  start: number;
+  end: number;
+  lr_mul: number;
+  warmup: number;
+};
+export type LRSchedulePreviewData = {
+  kind?: string;
+  baseLr?: number;
+  peakLr?: number;
+  endLr?: number;
+  warmup?: number;
+  restartEachStage?: boolean;
+  axis?: 'steps' | 'epochs';
+  exact?: boolean;
+  total?: number;
+  segments?: LRScheduleSegment[];
+  points: LRSchedulePoint[] | null;
+  note?: string;
+  error: string;
+};
 export type State = {
   previewGrid: [number, number];
   flat: Flat;
@@ -61,6 +90,7 @@ export type State = {
     timestepError: string;
     stages: Flat[] | null;
     blockLRPreview: BlockLRPreviewData | null;
+    lrSchedulePreview?: LRSchedulePreviewData | null;
     windowsRepair: boolean;
   };
 };

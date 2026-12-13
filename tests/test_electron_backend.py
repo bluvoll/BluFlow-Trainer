@@ -183,10 +183,13 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
     assert group.index("train.gradient_accumulation_steps") == group.index(
         "resolution_schedule.stages"
     ) + 1
+    assert "resolution_schedule.restart_lr_each_stage" not in group
+    assert "resolution_schedule.restart_lr_each_stage" in pages["Optimizer"]["Learning Rate Schedule"]
     assert "dataset.tier_collapse" in group
     assert "dataset.min_source_area" in group
     assert "train.num_workers" in group
     assert "train.vae_encode_chunk" in group
+    assert session.state()["validation"]["lrSchedulePreview"]["points"]
 
     # Every Python field is either laid out directly or covered by the unified table, once.
     rendered = [

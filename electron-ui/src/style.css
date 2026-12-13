@@ -731,37 +731,51 @@ tr:last-child > td {
 .block-lr-ranges td:nth-child(4) {
   text-align: center;
 }
-.block-lr-preview {
+.block-lr-preview,
+.lr-schedule-preview {
   margin-top: 10px;
-  padding: 8px 8px 4px;
+  padding: 8px 8px 6px;
   min-height: 184px;
   background: var(--ui-input);
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius);
 }
-.block-lr-preview header {
+.block-lr-preview header,
+.lr-schedule-preview header {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 4px 8px;
   margin: 0 3px 4px;
+  font-size: 11px;
 }
 .block-lr-preview output,
-.block-lr-preview p {
+.block-lr-preview p,
+.lr-schedule-preview output,
+.lr-schedule-preview p {
   color: var(--ui-muted);
 }
-.block-lr-preview output {
+.block-lr-preview output,
+.lr-schedule-preview output {
   font-variant-numeric: tabular-nums;
+  font-size: 10px;
 }
-.block-lr-preview canvas {
+.block-lr-preview canvas,
+.lr-schedule-preview canvas {
   display: block;
   width: 100%;
-  height: 153px;
+  height: 158px;
   cursor: crosshair;
 }
-.block-lr-preview canvas:focus-visible {
+.block-lr-preview canvas:focus-visible,
+.lr-schedule-preview canvas:focus-visible {
   outline: 1px solid var(--ui-focus);
   outline-offset: -1px;
+}
+.lr-schedule-summary {
+  margin: 4px 3px 0;
+  font-size: 10px;
+  line-height: 1.4;
 }
 .empty-table {
   padding: 12px;

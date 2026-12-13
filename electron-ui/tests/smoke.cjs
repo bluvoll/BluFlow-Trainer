@@ -433,6 +433,51 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   assert.equal(await page.locator('[data-field="train.epochs"]').count(), 0);
   assert.equal(await page.locator('[data-field="train.max_steps"]').count(), 0);
   await page.getByRole('button', { name: 'Calculate dataset exposure', exact: true }).waitFor();
+  // Verify Restart LR moved to Optimizer -> Learning Rate Schedule alongside the LR schedule graph.
+  await page.getByRole('button', { name: /^Optimizer.*sections/ }).click();
+  const lrScheduleCard = page.locator('.settings-group').filter({
+    has: page.locator('.group-heading', { hasText: 'Learning Rate Schedule' }),
+  });
+  await lrScheduleCard.waitFor();
+  await lrScheduleCard.locator('[data-field="schedule.kind"] select').selectOption({ label: 'rex' });
+  await lrScheduleCard.locator('[data-field="schedule.warmup_steps"] input').fill('20');
+  const restartLR = lrScheduleCard.getByRole('checkbox', {
+    name: 'Restart LR schedule at each resolution',
+    exact: true,
+  });
+  await restartLR.check();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-field="schedule.min_lr_ratio"]')?.disabled === false &&
+      document.querySelector('.lr-schedule-summary')?.textContent?.includes('warmup') &&
+      document.querySelector('[data-testid="lr-schedule-preview"] canvas')?.dataset.rendered ===
+        'true',
+  );
+  const lrPlot = lrScheduleCard.getByRole('slider', {
+    name: 'Inspect learning rate schedule',
+    exact: true,
+  });
+  await lrPlot.waitFor();
+  const initialReadout = await lrPlot.getAttribute('aria-valuetext');
+  assert.match(initialReadout, /Epoch 0\/2\.5 · 512px/);
+  await lrPlot.focus();
+  await lrPlot.press('End');
+  await page.waitForFunction(() =>
+    document
+      .querySelector('[data-testid="lr-schedule-preview"] canvas')
+      ?.getAttribute('aria-valuetext')
+      ?.includes('Epoch 2.5/2.5 · 1024px'),
+  );
+  const endReadout = await lrPlot.getAttribute('aria-valuetext');
+  assert.notEqual(endReadout, initialReadout);
+  await lrScheduleCard.screenshot({ path: path.join(artifacts, 'lr-schedule-card.png') });
+  await page.screenshot({ path: path.join(artifacts, 'optimizer-lr-schedule.png') });
+  await restartLR.uncheck();
+  await lrScheduleCard
+    .locator('[data-field="schedule.kind"] select')
+    .selectOption({ label: 'constant' });
+  await lrScheduleCard.locator('[data-field="schedule.warmup_steps"] input').fill('0');
+  await page.getByRole('button', { name: /^Training.*sections/ }).click();
   await page.getByRole('checkbox', { name: 'Staged resolutions', exact: true }).uncheck();
   await page.waitForFunction(
     async () => !(await window.bluflow.request('state')).flat['resolution_schedule.enabled'],

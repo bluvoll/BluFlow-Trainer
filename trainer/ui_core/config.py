@@ -12,6 +12,7 @@ from ..training.flow import FlowConfig
 from ..training.resolution_schedule import ResolutionSchedule
 from .schema import SPEC, LAYOUT
 from .rules import _RULES
+from .lr_preview import lr_schedule_preview
 from .timestep import distribution, resolution_distributions, SAMPLER_KEYS
 from .presets import TRAINTRAIN_CURRICULUM
 
@@ -264,13 +265,20 @@ def descriptors():
                             "resolution_schedule.unit",
                             "resolution_schedule.stages",
                             "train.gradient_accumulation_steps",
-                            "resolution_schedule.restart_lr_each_stage",
                             "resolution_schedule.save_stage_end",
                             "dataset.tier_collapse",
                             "dataset.min_source_area",
                             "train.num_workers",
                             "train.vae_encode_chunk",
                         ],
+                    ]
+                )
+                continue
+            if title == "Optimizer" and group == "Learning Rate Schedule":
+                regular.append(
+                    [
+                        group,
+                        [*keys, "resolution_schedule.restart_lr_each_stage"],
                     ]
                 )
                 continue
@@ -352,6 +360,10 @@ def evaluate(flat, processes=1, show_experimental=False, latent_h=64, latent_w=6
         block_lr_preview = dict(multipliers=BlockLRConfig(**block_lr_settings).expanded(), error="")
     except (ValueError, TypeError) as exc:
         block_lr_preview = dict(multipliers=None, error=str(exc))
+    try:
+        lr_schedule = lr_schedule_preview(flat)
+    except (ValueError, TypeError, KeyError, ZeroDivisionError, OverflowError) as exc:
+        lr_schedule = dict(points=None, error=str(exc))
     experiments = show_experimental or any(
         flat.get(k)
         for k in (
@@ -383,5 +395,6 @@ def evaluate(flat, processes=1, show_experimental=False, latent_h=64, latent_w=6
         timestepError=preview_error,
         stages=stages,
         blockLRPreview=block_lr_preview,
+        lrSchedulePreview=lr_schedule,
         windowsRepair=bool(windows_repair),
     )

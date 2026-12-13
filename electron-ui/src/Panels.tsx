@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useActions } from './actions';
 import { chooseCategory, command, edit, error, subscribeEvents, useStore } from './store';
 import FieldRow from './Fields';
+import LRSchedulePreview from './LRSchedulePreview';
 import MetricsPanel from './Metrics';
 import SettingsGrid from './SettingsGrid';
 import { StageExposure } from './StageExposure';
@@ -174,6 +175,8 @@ export function Settings() {
                       state.flat['resolution_schedule.enabled'] && (
                         <StageExposure flat={state.flat} world={state.selectedGpus.length} />
                       )}
+                    {group.title === 'Learning Rate Schedule' &&
+                      key === 'resolution_schedule.restart_lr_each_stage' && <LRSchedulePreview />}
                   </div>
                 ))}
                 {group.keys.includes('quant.matmul_tuning') && (
