@@ -19,6 +19,7 @@ function loadTs(relPath) {
 
 const datasetHelper = loadTs('../src/datasetCards.ts');
 const flowHelper = loadTs('../src/flowShift.ts');
+const textEncoderHelper = loadTs('../src/textEncoderMode.ts');
 
 const seq = () => {
   let id = 1;
@@ -182,5 +183,60 @@ test('flow resolution shift helpers map all shift flags cleanly and detect inval
     'flow.flux_shift': false,
     'flow.cabal_shift': false,
     'flow.res_shift': true,
+  });
+});
+
+test('text encoder mode helpers map live, offload, cached, and invalid states cleanly', () => {
+  assert.equal(
+    textEncoderHelper.textEncoderModeFromFlat({
+      'train.cache_text_embeddings': false,
+      'train.offload_text_encoder': false,
+    }),
+    'live_gpu',
+  );
+  assert.equal(
+    textEncoderHelper.textEncoderModeFromFlat({
+      'train.cache_text_embeddings': false,
+      'train.offload_text_encoder': true,
+    }),
+    'live_offload',
+  );
+  assert.equal(
+    textEncoderHelper.textEncoderModeFromFlat({
+      'train.cache_text_embeddings': true,
+      'train.offload_text_encoder': false,
+    }),
+    'cached',
+  );
+  assert.equal(
+    textEncoderHelper.textEncoderModeFromFlat({
+      'train.cache_text_embeddings': true,
+      'train.offload_text_encoder': true,
+    }),
+    'invalid',
+  );
+
+  assert.deepEqual(textEncoderHelper.patchTextEncoderMode('live_gpu'), {
+    'train.cache_text_embeddings': false,
+    'train.offload_text_encoder': false,
+  });
+  assert.deepEqual(textEncoderHelper.patchTextEncoderMode('live_offload'), {
+    'train.cache_text_embeddings': false,
+    'train.offload_text_encoder': true,
+  });
+  assert.deepEqual(textEncoderHelper.patchTextEncoderMode('cached'), {
+    'train.cache_text_embeddings': true,
+    'train.offload_text_encoder': false,
+  });
+
+  const savedDraft = textEncoderHelper.captureCachedTextDraft({
+    'train.caption_variations': 6,
+    'train.caption_cache_path': 'custom/cache.sqlite',
+  });
+  assert.deepEqual(textEncoderHelper.patchTextEncoderMode('cached', savedDraft), {
+    'train.cache_text_embeddings': true,
+    'train.offload_text_encoder': false,
+    'train.caption_variations': 6,
+    'train.caption_cache_path': 'custom/cache.sqlite',
   });
 });

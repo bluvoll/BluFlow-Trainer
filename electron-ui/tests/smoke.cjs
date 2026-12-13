@@ -546,6 +546,8 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await page.locator('[data-field="flow.res_shift"]').waitFor();
   await page.getByLabel('Search settings', { exact: true }).fill('REX d');
   await page.locator('[data-field="schedule.d"]').waitFor();
+  await page.getByLabel('Search settings', { exact: true }).fill('offload text encoder');
+  await page.locator('[data-field="train.cache_text_embeddings"]').waitFor();
   await page.getByLabel('Search settings', { exact: true }).fill('text cache batch');
   await page.locator('[data-field="train.text_cache_batch_size"]').waitFor();
   await page.getByRole('button', { name: 'Clear search', exact: true }).click();
@@ -575,6 +577,122 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
       category,
     );
     await recordRendered();
+    if (category === 'Training') {
+      const textCard = page.locator('.settings-group').filter({
+        has: page.locator('.group-heading', { hasText: 'Text Encoder' }),
+      });
+      await textCard.waitFor();
+      assert.equal(await textCard.locator('[data-field="train.text_cache_batch_size"]').count(), 0);
+      assert.equal(await textCard.locator('[data-field="train.caption_variations"]').count(), 0);
+      assert.equal(await textCard.locator('[data-field="train.caption_cache_path"]').count(), 0);
+      assert.equal(await textCard.locator('[data-field="train.compile_text_encoder"]').count(), 0);
+      await textCard.screenshot({ path: path.join(artifacts, 'text-encoder-live.png') });
+      const teMode = textCard.locator('[data-field="train.cache_text_embeddings"] select');
+      await teMode.selectOption('cached');
+      await textCard.locator('[data-field="train.text_cache_batch_size"]').waitFor();
+      await textCard.locator('[data-field="train.caption_variations"] input').fill('4');
+      await textCard.locator('[data-field="train.caption_cache_path"]').waitFor();
+      await textCard.locator('[data-field="train.caption_cache_path"] input').fill('custom/vars.sqlite');
+      await page.waitForFunction(async () => {
+        const { flat } = await window.bluflow.request('state');
+        return (
+          flat['train.caption_variations'] === 4 &&
+          flat['train.caption_cache_path'] === 'custom/vars.sqlite'
+        );
+      });
+      await textCard.screenshot({ path: path.join(artifacts, 'text-encoder-cached.png') });
+      await recordRendered();
+      await teMode.selectOption('live_gpu');
+      await page.waitForFunction(
+        () => !document.querySelector('[data-field="train.text_cache_batch_size"]'),
+      );
+      await teMode.selectOption('live_offload');
+      await teMode.selectOption('cached');
+      await textCard.locator('[data-field="train.caption_cache_path"]').waitFor();
+      assert.equal(
+        await textCard.locator('[data-field="train.caption_variations"] input').inputValue(),
+        '4',
+        'Switching Live -> Cached preserves caption variations per image',
+      );
+      assert.equal(
+        await textCard.locator('[data-field="train.caption_cache_path"] input').inputValue(),
+        'custom/vars.sqlite',
+        'Switching Live -> Cached preserves caption cache database path',
+      );
+      await teMode.selectOption('live_gpu');
+      await page.waitForFunction(
+        () => !document.querySelector('[data-field="train.text_cache_batch_size"]'),
+      );
+
+      const memCard = page.locator('.settings-group').filter({
+        has: page.locator('.group-heading', { hasText: 'Memory / Precision' }),
+      });
+      await memCard.waitFor();
+      assert.equal(
+        await memCard.locator('[data-field="train.activation_offload_budget_mb"]').count(),
+        0,
+      );
+      assert.equal(await memCard.locator('[data-field="train.pack_token_budget"]').count(), 0);
+      assert.equal(await memCard.locator('[data-field="train.compressed_adaln_dtype"]').count(), 0);
+      await memCard.screenshot({ path: path.join(artifacts, 'memory-precision-default.png') });
+      await memCard.locator('[data-field="train.activation_offload"] input').check();
+      await memCard.locator('[data-field="train.activation_offload_budget_mb"]').waitFor();
+      assert.equal(
+        await memCard.locator('[data-field="train.activation_offload_prefetch"]').count(),
+        0,
+      );
+      await memCard.locator('[data-field="train.activation_offload_pin_memory"] input').check();
+      await memCard.locator('[data-field="train.activation_offload_prefetch"]').waitFor();
+      await recordRendered();
+      await memCard.locator('[data-field="train.activation_offload"] input').uncheck();
+      await page.waitForFunction(
+        () => !document.querySelector('[data-field="train.activation_offload_budget_mb"]'),
+      );
+      const attnSel = memCard.locator('[data-field="train.attention_backend"] select');
+      const prevAttn = await attnSel.inputValue();
+      await attnSel.selectOption({ label: 'flash_attn_2' });
+      const packCheck = memCard.locator('[data-field="train.pack_resolutions"] input');
+      const wasPacked = await packCheck.isChecked();
+      if (!wasPacked) await packCheck.check();
+      await memCard.locator('[data-field="train.pack_mode"] select').waitFor();
+      await memCard
+        .locator('[data-field="train.pack_mode"] select')
+        .selectOption({ label: 'MOSS token budget (paper)' });
+      await memCard.locator('[data-field="train.pack_token_budget"]').waitFor();
+      await recordRendered();
+      await memCard
+        .locator('[data-field="train.pack_mode"] select')
+        .selectOption({ label: 'Fixed samples (legacy)' });
+      if (!wasPacked) await packCheck.uncheck();
+      await attnSel.selectOption(prevAttn);
+
+      const compileCard = page.locator('.settings-group').filter({
+        has: page.locator('.group-heading', { hasText: 'torch.compile' }),
+      });
+      await compileCard.waitFor();
+      assert.equal(await compileCard.locator('[data-field="train.compile_dynamic"]').count(), 0);
+      assert.equal(await compileCard.locator('[data-field="train.compile_regional"]').count(), 0);
+      await compileCard
+        .locator('[data-field="train.compile"] select')
+        .selectOption({ label: 'default' });
+      await compileCard.locator('[data-field="train.compile_dynamic"]').waitFor();
+      await compileCard.locator('[data-field="train.compile_regional"]').waitFor();
+      await recordRendered();
+      await compileCard
+        .locator('[data-field="train.compile"] select')
+        .selectOption({ label: 'off' });
+
+      const familySel = page.locator('[data-field="train.model_family"] select');
+      await familySel.selectOption({ label: 'Mage-Flow (Tier 3)' });
+      await memCard.locator('[data-field="train.compressed_adaln_dtype"]').waitFor();
+      await textCard.locator('[data-field="train.compile_text_encoder"]').waitFor();
+      await textCard.locator('[data-field="train.text_encoder_embedding_only"]').waitFor();
+      await recordRendered();
+      await familySel.selectOption({ label: 'MOSS-Image (Tier 1)' });
+      await page.waitForFunction(
+        () => !document.querySelector('[data-field="train.compressed_adaln_dtype"]'),
+      );
+    }
     if (category === 'Optimizer') {
       const schedSel = page.locator('[data-field="schedule.kind"] select');
       await schedSel.selectOption({ label: 'rex' });
@@ -629,6 +747,50 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
       await recordRendered();
       await samplerSel.selectOption({ label: 'logit_normal' });
       await page.locator('[data-field="flow.logit_mean"]').waitFor();
+
+      const quantCard = page.locator('.settings-group').filter({
+        has: page.locator('.group-heading', { hasText: 'Quantization' }),
+      });
+      await quantCard.waitFor();
+      assert.equal(await quantCard.locator('[data-field="quant.weights_dtype"]').count(), 0);
+      assert.equal(await quantCard.locator('[data-field="quant.skip_policy"]').count(), 0);
+      assert.equal(
+        await quantCard.locator('[data-field="quant.text_encoder_weights_dtype"]').count(),
+        0,
+      );
+      assert.equal(
+        await quantCard.getByRole('button', { name: 'Calibrate INT8 kernels', exact: true }).count(),
+        0,
+      );
+      await quantCard.screenshot({ path: path.join(artifacts, 'quant-default.png') });
+      const presetSel = quantCard.locator('[data-field="quant.preset"] select');
+      await presetSel.selectOption({ label: 'Balanced — Hadamard / INT8' });
+      await quantCard.locator('[data-field="quant.matmul_tuning"]').waitFor();
+      await quantCard.getByRole('button', { name: 'Calibrate INT8 kernels', exact: true }).waitFor();
+      assert.equal(await quantCard.locator('[data-field="quant.backend"]').count(), 0);
+      assert.equal(await quantCard.locator('[data-field="quant.mode"]').count(), 0);
+      assert.equal(await quantCard.locator('[data-field="quant.weights_dtype"]').count(), 0);
+      await quantCard.screenshot({ path: path.join(artifacts, 'quant-balanced.png') });
+      await presetSel.selectOption({ label: 'Custom' });
+      await quantCard.locator('[data-field="quant.mode"] select').waitFor();
+      await quantCard.locator('[data-field="quant.mode"] select').selectOption({ label: 'frozen' });
+      await quantCard.locator('[data-field="quant.use_quantized_matmul"] select').waitFor();
+      await quantCard
+        .locator('[data-field="quant.use_quantized_matmul"] select')
+        .selectOption({ label: 'on' });
+      await quantCard.locator('[data-field="quant.use_hadamard"]').waitFor();
+      await quantCard.locator('[data-field="quant.quantize_text_encoder"] input').check();
+      await quantCard.locator('[data-field="quant.text_encoder_weights_dtype"]').waitFor();
+      await recordRendered();
+      await quantCard.locator('[data-field="quant.mode"] select').selectOption({ label: 'training' });
+      await quantCard.locator('[data-field="quant.use_stochastic_rounding"]').waitFor();
+      await recordRendered();
+      await quantCard.locator('[data-field="quant.mode"] select').selectOption({ label: 'none' });
+      await quantCard.locator('[data-field="quant.quantize_text_encoder"] input').uncheck();
+      await page.waitForFunction(
+        () => !document.querySelector('[data-field="quant.text_encoder_weights_dtype"]'),
+      );
+
       await openFixture('curriculum-phases.toml');
       await page.locator('[data-field="flow.phase_mapping"]').waitFor();
       await recordRendered();

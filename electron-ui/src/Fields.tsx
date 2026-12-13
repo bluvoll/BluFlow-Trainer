@@ -5,6 +5,12 @@ import { BlockLRPreview } from './BlockLRPreview';
 import { DatasetCardsEditor } from './DatasetCardsEditor';
 import { ResolutionBatchEditor } from './ResolutionBatchEditor';
 import { patchResolutionShift, resolutionShiftModeFromFlat } from './flowShift';
+import {
+  captureCachedTextDraft,
+  patchTextEncoderMode,
+  textEncoderModeFromFlat,
+  type TextEncoderCacheDraft,
+} from './textEncoderMode';
 
 export const editorKinds = [
   'TextEditor',
@@ -32,6 +38,7 @@ export const editorKinds = [
   'BlockLRRangesEditor',
   'ResolutionStagesEditor',
   'ResolutionShiftEditor',
+  'TextEncoderModeEditor',
 ];
 export const cleanPct = (v: number) => Number((v * 100).toPrecision(12));
 export const numeric = (text: string, integer = false) =>
@@ -173,6 +180,7 @@ function DiceIcon() {
 }
 
 const tableDrafts = new Map<string, { revision: number; rows: Flat[] }>();
+let cachedTextDraft: { revision: number; draft: TextEncoderCacheDraft } | null = null;
 function TargetInput({
   value,
   onChange,
@@ -425,7 +433,10 @@ function TableEditor({
 }
 
 function Editor({ field, value }: { field: Field; value: any }) {
-  const { state } = useStore((value) => ({ state: value.state }));
+  const { state, configRevision } = useStore((value) => ({
+    state: value.state,
+    configRevision: value.configRevision,
+  }));
   const set = (v: any) => edit(field.key, v),
     a = field.args,
     k = field.kwargs;
@@ -451,6 +462,32 @@ function Editor({ field, value }: { field: Field; value: any }) {
         {(!isMoss || mode === 'flux') && <option value="flux">Flux shift</option>}
         {(!isMoss || mode === 'cabal') && <option value="cabal">Cabal shift</option>}
         <option value="res">SNR shift (√(N/4096))</option>
+      </select>
+    );
+  }
+  if (field.kind === 'TextEncoderModeEditor') {
+    const flat = state?.flat ?? {};
+    const mode = textEncoderModeFromFlat(flat);
+    return (
+      <select
+        aria-label={label}
+        value={mode}
+        onChange={(e) => {
+          const next = e.target.value as 'live_gpu' | 'live_offload' | 'cached';
+          if (mode === 'cached' && next !== 'cached') {
+            cachedTextDraft = { revision: configRevision, draft: captureCachedTextDraft(flat) };
+          }
+          const restore =
+            next === 'cached' && cachedTextDraft?.revision === configRevision
+              ? cachedTextDraft.draft
+              : null;
+          editMany(patchTextEncoderMode(next, restore));
+        }}
+      >
+        {mode === 'invalid' && <option value="invalid">Cached + offload (invalid)</option>}
+        <option value="live_gpu">Live (GPU)</option>
+        <option value="live_offload">Live (CPU offload)</option>
+        <option value="cached">Cached (unloaded)</option>
       </select>
     );
   }
@@ -753,6 +790,30 @@ const AUTO_HIDE_WHEN_DISABLED = new Set([
   'adapter.dropout',
   'adapter.loraplus_lr_ratio',
   'adapter.moss_train_text_refiner',
+  'quant.backend',
+  'quant.mode',
+  'quant.weights_dtype',
+  'quant.use_quantized_matmul',
+  'quant.use_hadamard',
+  'quant.matmul_tuning',
+  'quant.skip_policy',
+  'quant.extra_skip',
+  'quant.text_encoder_weights_dtype',
+  'quant.use_stochastic_rounding',
+  'quant.group_size',
+  'quant.dynamic_loss_threshold',
+  'train.text_cache_batch_size',
+  'train.caption_variations',
+  'train.caption_cache_path',
+  'train.compile_text_encoder',
+  'train.text_encoder_embedding_only',
+  'train.activation_offload_budget_mb',
+  'train.activation_offload_pin_memory',
+  'train.activation_offload_prefetch',
+  'train.pack_mode',
+  'train.pack_token_budget',
+  'train.compile_dynamic',
+  'train.compile_regional',
 ]);
 
 export default function FieldRow({
@@ -773,12 +834,36 @@ export default function FieldRow({
     field.key === 'flow.shift' &&
     (state.flat['flow.timestep_sample_method'] === 'moss' ||
       Boolean(state.flat['flow.flux_shift']));
+  const explicitNonMage =
+    state.flat['train.model_family'] === 'moss_image' ||
+    state.flat['train.model_family'] === 'flux3';
+  const liveTextNonMageHidden =
+    (field.key === 'train.compile_text_encoder' ||
+      field.key === 'train.text_encoder_embedding_only') &&
+    explicitNonMage &&
+    !state.flat[field.key];
+  const compressedAdalnHidden =
+    field.key === 'train.compressed_adaln_dtype' &&
+    explicitNonMage &&
+    (state.flat[field.key] ?? 'float32') === 'float32';
+  const checkpointBlocksHidden =
+    field.key === 'train.checkpoint_blocks' &&
+    (!state.flat['train.gradient_checkpointing'] ||
+      state.flat['train.model_family'] === 'flux3') &&
+    (!Array.isArray(state.flat[field.key]) || state.flat[field.key].length === 0);
   const disabled =
     field.kind !== 'ResolutionStagesEditor' &&
     field.kind !== 'SubsetEditor' &&
     (state.validation.enabled[field.key] === false || flowShiftInactive);
   if (field.kind === 'WeightsEditor' && disabled) return null;
-  if (!searching && AUTO_HIDE_WHEN_DISABLED.has(field.key) && disabled) return null;
+  if (
+    !searching &&
+    ((AUTO_HIDE_WHEN_DISABLED.has(field.key) && disabled) ||
+      liveTextNonMageHidden ||
+      compressedAdalnHidden ||
+      checkpointBlocksHidden)
+  )
+    return null;
   const full = [
     'CurriculumEditor',
     'SubsetEditor',

@@ -202,18 +202,19 @@ export function Settings() {
                     </div>
                   ))
                 )}
-                {group.keys.includes('quant.matmul_tuning') && (
-                  <button
-                    disabled={
-                      state.busy ||
-                      !state.validation.valid ||
-                      !state.validation.enabled['quant.matmul_tuning']
-                    }
-                    onClick={() => void start('calibrate').catch(error)}
-                  >
-                    Calibrate INT8 kernels
-                  </button>
-                )}
+                {group.keys.includes('quant.matmul_tuning') &&
+                  (Boolean(search.trim()) || state.validation.enabled['quant.matmul_tuning']) && (
+                    <button
+                      disabled={
+                        state.busy ||
+                        !state.validation.valid ||
+                        !state.validation.enabled['quant.matmul_tuning']
+                      }
+                      onClick={() => void start('calibrate').catch(error)}
+                    >
+                      Calibrate INT8 kernels
+                    </button>
+                  )}
               </div>
             )}
           </section>

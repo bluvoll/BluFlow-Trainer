@@ -175,6 +175,9 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
     assert "dataset.mask_path" in qt_pages["Dataset"]["Loss Masks"]
     assert "Batching" in qt_pages["Training"]
     assert "Staged Resolutions" in qt_pages["Training"]
+    assert "train.cache_text_embeddings" in qt_pages["Training"]["Memory / Precision"]
+    assert "train.offload_text_encoder" in qt_pages["Training"]["Memory / Precision"]
+    assert "train.compile_text_encoder" in qt_pages["Training"]["torch.compile"]
     assert "REX / ReREX" in qt_pages["Optimizer"]
     assert "Full Finetuning" in qt_pages["Method"]
     assert "flow.flux_shift" in qt_pages["Method"]["Flow Matching"]
@@ -192,6 +195,33 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
     assert "Batching" not in pages["Training"]
     assert "Staged Resolutions" not in pages["Training"]
     assert "Resolutions and Batching" in pages["Training"]
+    assert "Text Encoder" in pages["Training"]
+    assert pages["Training"]["Text Encoder"] == [
+        "train.cache_text_embeddings",
+        "train.max_text_tokens",
+        "train.text_cache_batch_size",
+        "train.caption_variations",
+        "train.caption_cache_path",
+        "train.compile_text_encoder",
+        "train.text_encoder_embedding_only",
+    ]
+    assert definition["fields"]["train.cache_text_embeddings"]["kind"] == "TextEncoderModeEditor"
+    assert pages["Training"]["torch.compile"] == [
+        "train.compile",
+        "train.compile_dynamic",
+        "train.compile_regional",
+    ]
+    for moved in (
+        "train.max_text_tokens",
+        "train.cache_text_embeddings",
+        "train.text_cache_batch_size",
+        "train.caption_variations",
+        "train.caption_cache_path",
+        "train.offload_text_encoder",
+    ):
+        assert moved not in pages["Training"]["Memory / Precision"]
+    assert "quant.quantize_text_encoder" in pages["Method"]["Quantization"]
+    assert "quant.text_encoder_weights_dtype" in pages["Method"]["Quantization"]
     group = pages["Training"]["Resolutions and Batching"]
     assert group.index("train.gradient_accumulation_steps") == group.index(
         "resolution_schedule.stages"
@@ -249,6 +279,7 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
         "dataset.mask_path",
         "flow.flux_shift",
         "flow.cabal_shift",
+        "train.offload_text_encoder",
     }
     assert len(rendered) + len(covered) == len(set(rendered) | set(covered))
     assert set(rendered) | set(covered) == set(definition["fields"])
@@ -297,6 +328,17 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
         }
     )
     assert collapsed["validation"]["valid"], collapsed["validation"]["error"]
+
+    # Text encoder mode dropdown transitions stay mutually exclusive and valid.
+    for patch, exp_cache, exp_offload in (
+        ({"train.cache_text_embeddings": False, "train.offload_text_encoder": True}, False, True),
+        ({"train.cache_text_embeddings": True, "train.offload_text_encoder": False}, True, False),
+        ({"train.cache_text_embeddings": False, "train.offload_text_encoder": False}, False, False),
+    ):
+        te = session.edit(patch)
+        assert te["validation"]["valid"], te["validation"]["error"]
+        assert te["flat"]["train.cache_text_embeddings"] is exp_cache
+        assert te["flat"]["train.offload_text_encoder"] is exp_offload
 
     # Flow resolution shift dropdown transitions stay mutually exclusive and valid.
     for patch, expected_flag in (

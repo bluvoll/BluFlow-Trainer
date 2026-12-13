@@ -265,6 +265,21 @@ def descriptors():
         ),
         covers=["flow.flux_shift", "flow.cabal_shift"],
     )
+    fields["train.cache_text_embeddings"].update(
+        kind="TextEncoderModeEditor",
+        label="Text encoder mode",
+        inline=False,
+        args=[],
+        kwargs={},
+        tooltip=(
+            "How the frozen text encoder runs during training. "
+            "Live (GPU) keeps Qwen3-VL resident on GPU for on-the-fly caption augmentation. "
+            "Live (CPU offload) moves Qwen3-VL to GPU only while encoding each batch to save VRAM. "
+            "Cached pre-encodes captions and unloads Qwen3-VL before training (set Caption variations > 0 "
+            "for persistent augmented slots in SQLite)."
+        ),
+        covers=["train.offload_text_encoder"],
+    )
     fields["resolution_schedule.stages"].update(
         label="Resolution tiers",
         tooltip=(
@@ -318,6 +333,66 @@ def descriptors():
                             "dataset.min_source_area",
                             "train.num_workers",
                             "train.vae_encode_chunk",
+                        ],
+                    ]
+                )
+                continue
+            if title == "Training" and group == "Memory / Precision":
+                text_encoder_keys = {
+                    "train.max_text_tokens",
+                    "train.cache_text_embeddings",
+                    "train.text_cache_batch_size",
+                    "train.caption_variations",
+                    "train.caption_cache_path",
+                    "train.offload_text_encoder",
+                }
+                preferred_mem = [
+                    "train.dtype",
+                    "train.compressed_adaln_dtype",
+                    "train.nonfinite_patience",
+                    "train.gradient_checkpointing",
+                    "train.checkpoint_blocks",
+                    "train.activation_offload",
+                    "train.activation_offload_budget_mb",
+                    "train.activation_offload_pin_memory",
+                    "train.activation_offload_prefetch",
+                    "train.attention_backend",
+                    "train.pack_resolutions",
+                    "train.pack_mode",
+                    "train.pack_token_budget",
+                ]
+                remaining_mem = [k for k in keys if k not in text_encoder_keys]
+                ordered_mem = [k for k in preferred_mem if k in remaining_mem] + [
+                    k for k in remaining_mem if k not in preferred_mem
+                ]
+                regular.append([group, ordered_mem])
+                regular.append(
+                    [
+                        "Text Encoder",
+                        [
+                            "train.cache_text_embeddings",
+                            "train.max_text_tokens",
+                            "train.text_cache_batch_size",
+                            "train.caption_variations",
+                            "train.caption_cache_path",
+                            "train.compile_text_encoder",
+                            "train.text_encoder_embedding_only",
+                        ],
+                    ]
+                )
+                continue
+            if title == "Training" and group == "torch.compile":
+                regular.append(
+                    [
+                        group,
+                        [
+                            k
+                            for k in keys
+                            if k
+                            not in (
+                                "train.compile_text_encoder",
+                                "train.text_encoder_embedding_only",
+                            )
                         ],
                     ]
                 )
