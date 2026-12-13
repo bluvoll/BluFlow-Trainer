@@ -323,6 +323,28 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     const { flat } = await window.bluflow.request('state');
     return flat['train.batch_size'] === 1 && flat['train.gradient_accumulation_steps'] === 1;
   });
+  const seedInput = page.locator('[data-field="train.seed"] input');
+  const randomSeedButton = page.getByRole('button', {
+    name: 'Random seed each start (-1)',
+    exact: true,
+  });
+  await randomSeedButton.click();
+  await page.waitForFunction(async () => {
+    const { flat, validation } = await window.bluflow.request('state');
+    return flat['train.seed'] === -1 && validation.valid;
+  });
+  assert.equal(await seedInput.inputValue(), '-1');
+  assert.equal(await randomSeedButton.getAttribute('aria-pressed'), 'true');
+  await randomSeedButton.click();
+  await page.waitForFunction(async () => {
+    const { flat, validation } = await window.bluflow.request('state');
+    return Number.isInteger(flat['train.seed']) && flat['train.seed'] >= 0 && validation.valid;
+  });
+  assert.equal(await randomSeedButton.getAttribute('aria-pressed'), 'false');
+  await seedInput.fill('42');
+  await page.waitForFunction(
+    async () => (await window.bluflow.request('state')).flat['train.seed'] === 42,
+  );
   await page.getByRole('checkbox', { name: 'Staged resolutions', exact: true }).check();
   await page.getByLabel('Stage duration', { exact: true }).selectOption({ label: 'Epochs' });
   await page.getByLabel('Epochs', { exact: true }).fill('50');
@@ -738,10 +760,15 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   assert.ok(await page.locator('[data-field="flow.normal_low_snr"] input').isEnabled());
   assert.ok(await page.locator('[data-field="flow.logit_mean"] input').isDisabled());
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  assert.match(
-    fs.readFileSync(path.join(configs, 'electron-smoke-edited.toml'), 'utf8'),
-    /normal_low_snr = true/,
-  );
+  const savedMossPath = path.join(configs, 'electron-smoke-edited.toml');
+  const saveDeadline = Date.now() + 5000;
+  let savedMossText = '';
+  while (Date.now() < saveDeadline) {
+    savedMossText = fs.readFileSync(savedMossPath, 'utf8');
+    if (/normal_low_snr = true/.test(savedMossText)) break;
+    await delay(50);
+  }
+  assert.match(savedMossText, /normal_low_snr = true/);
   await page.getByText('Utilities', { exact: true }).click();
   await page.getByRole('button', { name: 'Resize LoRA rank (SVD)', exact: true }).click();
   await page.getByRole('dialog', { name: 'Resize LoRA rank', exact: true }).waitFor();

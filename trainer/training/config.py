@@ -355,6 +355,10 @@ class TrainConfig:
                 raise ValueError(f"train.{name} must be a boolean")
         if type(self.nonfinite_patience) is not int or self.nonfinite_patience < 1:
             raise ValueError("train.nonfinite_patience must be a positive integer")
+        if type(self.seed) is not int or (self.seed != -1 and not 0 <= self.seed <= 2**32 - 1):
+            raise ValueError(
+                f"train.seed must be -1 (random each start) or an integer in [0, {2**32 - 1}], got {self.seed!r}"
+            )
         if type(self.activation_offload_budget_mb) is not int or self.activation_offload_budget_mb < 1:
             raise ValueError("activation_offload_budget_mb must be a positive integer (per rank)")
         if self.activation_offload and (not self.gradient_checkpointing or self.compile):

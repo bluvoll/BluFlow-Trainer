@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
@@ -143,6 +144,80 @@ def _text_cache_batches(items, size):
         yield batch
 
 
+def _read_resume_seed(resume_from: str) -> int | None:
+    """Read the original resolved seed from a checkpoint's state.json or safetensors metadata."""
+    p = Path(resume_from)
+    sf_path = None
+    if p.is_file() and p.suffix == ".safetensors":
+        sf_path = p
+        p = p.with_name(p.stem.removesuffix("_te") + "-state")
+    state_file = p / "state.json"
+    if state_file.is_file():
+        try:
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            saved = None
+        if isinstance(saved, dict):
+            seed = saved.get("seed")
+            if type(seed) is int and 0 <= seed <= 2**32 - 1:
+                return seed
+    if sf_path is not None and sf_path.is_file():
+        try:
+            from safetensors import safe_open
+            with safe_open(str(sf_path), framework="pt") as handle:
+                raw_cfg = (handle.metadata() or {}).get("training_config")
+            if raw_cfg:
+                seed = json.loads(raw_cfg).get("train", {}).get("seed")
+                if type(seed) is int and 0 <= seed <= 2**32 - 1:
+                    return seed
+        except Exception:
+            pass
+    return None
+
+
+def resolve_training_seed(cfg: Config, accelerator=None) -> tuple[int, str]:
+    """Resolve train.seed (-1 -> random in [0, 2**31 - 1], or saved seed on exact resume)."""
+    seed = cfg.train.seed
+    if seed != -1:
+        return seed, "fixed"
+
+    is_main = accelerator is None or accelerator.is_main_process
+    payload: list = [None, None, None]
+    if is_main:
+        if cfg.train.resume_from and cfg.train.resume_mode == "exact":
+            resumed = _read_resume_seed(cfg.train.resume_from)
+            if resumed is not None:
+                payload = [resumed, "resumed", None]
+            else:
+                p = Path(cfg.train.resume_from)
+                state_dir = (
+                    p.with_name(p.stem.removesuffix("_te") + "-state")
+                    if p.is_file() and p.suffix == ".safetensors"
+                    else p
+                )
+                if (state_dir / "state.json").is_file():
+                    payload = [
+                        None,
+                        None,
+                        (
+                            "Exact resume with train.seed = -1 requires the original seed to be recorded "
+                            "in state.json (or checkpoint metadata). Set train.seed to the original run's "
+                            "seed, or use train.resume_mode = 'weights' for a new phase."
+                        ),
+                    ]
+                else:
+                    payload = [secrets.randbelow(2**31), "random", None]
+        else:
+            payload = [secrets.randbelow(2**31), "random", None]
+
+    if accelerator is not None and accelerator.num_processes > 1:
+        from accelerate.utils import broadcast_object_list
+        broadcast_object_list(payload)
+    if payload[2]:
+        raise ValueError(payload[2])
+    return int(payload[0]), str(payload[1])
+
+
 class Trainer:
     def __init__(self, cfg: Config, config_path: str | Path | None = None):
         self.timing = TrainingTiming(_SESSION_STARTED_AT, _SESSION_STARTED_COUNTER)
@@ -206,6 +281,14 @@ class Trainer:
         check_attention_backend(cfg.train.attention_backend, self.accelerator.device, self.dtype)
         from .int8_calibration import prepare_training
         prepare_training(cfg, self.accelerator)
+        # Resolve -1 to a concrete seed on rank 0 and broadcast across ranks before
+        # any RNG stream, dataset sampler, caption variation cache, or checkpoint metadata reads it.
+        resolved_seed, self._seed_source = resolve_training_seed(cfg, self.accelerator)
+        cfg.train.seed = resolved_seed
+        if self._seed_source == "random":
+            self.accelerator.print(f"Randomized train.seed=-1 -> {cfg.train.seed}")
+        elif self._seed_source == "resumed":
+            self.accelerator.print(f"Restored train.seed=-1 -> {cfg.train.seed} from resume state")
         # Rank-local global RNG still serves dropout and other model operations.
         # DDP synchronizes initial model/adapter weights. Flow draws use separate
         # streams below; stochastic optimizer updates use shared isolated RNG.
@@ -1985,6 +2068,14 @@ class Trainer:
                       "progressively worsening anatomy twice. You are re-testing an unproven fix; "
                       "compare against a single-GPU control at matched steps.")
         print(f"mode     {'LoRA/' + cfg.adapter.kind if cfg.is_lora else 'full finetune'}")
+        seed_note = (
+            " (randomized from -1)"
+            if getattr(self, "_seed_source", "fixed") == "random"
+            else " (restored from resume state)"
+            if getattr(self, "_seed_source", "fixed") == "resumed"
+            else ""
+        )
+        print(f"seed     {cfg.train.seed}{seed_note}")
         if getattr(self, "slider", None) is not None:
             print(self.slider.describe())
         if cfg.adapter.kind == "lora" and cfg.adapter.loraplus_lr_ratio != 1.0:
@@ -2211,6 +2302,8 @@ class Trainer:
             runtime['resolution_schedule_state'] = self._resolution_state()
         runtime.update(
             save_tag=tag,
+            seed=cfg.train.seed,
+            seed_randomized=getattr(self, "_seed_source", "fixed") == "random",
             successful_updates=self.successful_updates, skipped_updates=self.skipped_updates,
             source_checkpoint=self.source_checkpoint,
             world_size=acc.num_processes,
@@ -2248,6 +2341,7 @@ class Trainer:
                 json.dumps({
                     "checkpoint_id": checkpoint_id,
                     "run_name": cfg.train.run_name,
+                    "seed": cfg.train.seed,
                     "global_step": self.global_step,
                     "tensors": n,
                     "successful_updates": self.successful_updates,

@@ -240,6 +240,15 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
     assert disabled_varied["flat"]["train.batch_size"] == {512: 12, 640: 6, 1024: 3}
 
 
+def test_electron_random_seed_minus_one_validation(session):
+    rand_seed = session.edit({"train.seed": -1})
+    assert rand_seed["flat"]["train.seed"] == -1
+    assert rand_seed["validation"]["valid"], rand_seed["validation"]["error"]
+    bad_seed = session.edit({"train.seed": -2})
+    assert not bad_seed["validation"]["valid"]
+    assert "train.seed" in bad_seed["validation"]["error"]
+
+
 def test_normalization_stages_optimizer_and_quantization(session):
     state = session.edit(
         {

@@ -531,9 +531,11 @@ SPEC: dict[str, Spec] = {
     ),
     "train.seed": _spec(
         "Seed",
-        "Seeds sampling, caption RNG and the batch order. Each sample folds the seed with "
-        "its index and epoch, so DDP ranks draw different captions rather than identical ones.",
-        lambda: F.IntEditor(0, 2**31 - 1),
+        "Seeds sampling, caption RNG and the batch order. Use -1 to pick a random seed on each "
+        "training start (logged at startup and recorded in checkpoint metadata; exact resume "
+        "restores the checkpoint's seed). Each sample folds the seed with its index and epoch, so "
+        "DDP ranks draw different captions rather than identical ones.",
+        lambda: F.IntEditor(-1, 2**31 - 1),
     ),
     "train.num_workers": _spec(
         "Dataloader workers",

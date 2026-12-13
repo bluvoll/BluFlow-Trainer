@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Field, Flat } from './types';
 import { edit, error, useStore } from './store';
 import { BlockLRPreview } from './BlockLRPreview';
@@ -58,12 +58,10 @@ export function ValueInput({
   const [text, setText] = useState(() => formatValue(value));
   const last = useRef(value),
     focused = useRef(false);
-  useEffect(() => {
-    if (!same(value, last.current)) {
-      last.current = value;
-      if (!focused.current) setText(formatValue(value));
-    }
-  }, [value]);
+  if (!same(value, last.current)) {
+    last.current = value;
+    if (!focused.current) setText(formatValue(value));
+  }
   const Input = multiline ? 'textarea' : 'input';
   return (
     <Input
@@ -147,6 +145,26 @@ export function CloseIcon() {
       aria-hidden="true"
     >
       <path d="m4 4 8 8m0-8-8 8" />
+    </svg>
+  );
+}
+function DiceIcon() {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      aria-hidden="true"
+    >
+      <rect x="3" y="3" width="14" height="14" rx="2.5" />
+      <circle cx="7" cy="7" r="1" fill="currentColor" stroke="none" />
+      <circle cx="13" cy="7" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="10" r="1" fill="currentColor" stroke="none" />
+      <circle cx="7" cy="13" r="1" fill="currentColor" stroke="none" />
+      <circle cx="13" cy="13" r="1" fill="currentColor" stroke="none" />
     </svg>
   );
 }
@@ -670,7 +688,7 @@ function Editor({ field, value }: { field: Field; value: any }) {
   if (['FloatEditor', 'IntEditor', 'OptIntEditor', 'SciEditor'].includes(field.kind)) {
     const integer = field.kind === 'IntEditor' || field.kind === 'OptIntEditor';
     const optional = field.kind === 'OptIntEditor' || Boolean(k.optional);
-    return (
+    const input = (
       <ValueInput
         aria-label={label}
         value={value}
@@ -682,11 +700,13 @@ function Editor({ field, value }: { field: Field; value: any }) {
         placeholder={
           field.key === 'block_lr.min_lr_mul'
             ? '0.1'
-            : typeof a[0] === 'string'
-              ? a[0]
-              : k.optional
-                ? 'Unset'
-                : ''
+            : field.key === 'train.seed'
+              ? '-1 = random'
+              : typeof a[0] === 'string'
+                ? a[0]
+                : k.optional
+                  ? 'Unset'
+                  : ''
         }
         parse={(s) => {
           const v = numeric(s, integer);
@@ -695,6 +715,34 @@ function Editor({ field, value }: { field: Field; value: any }) {
         onChange={set}
       />
     );
+    if (field.key === 'train.seed') {
+      const randomActive = value === -1;
+      const rollFixed = () => {
+        const buf = new Uint32Array(1);
+        crypto.getRandomValues(buf);
+        return buf[0] & 0x7fffffff;
+      };
+      return (
+        <div className="seed-input">
+          {input}
+          <button
+            type="button"
+            className={randomActive ? 'selected' : ''}
+            aria-label="Random seed each start (-1)"
+            aria-pressed={randomActive}
+            title={
+              randomActive
+                ? 'Random seed on each start (-1) — click to pick a fixed random seed'
+                : 'Use random seed on each start (-1)'
+            }
+            onClick={() => set(randomActive ? rollFixed() : -1)}
+          >
+            <DiceIcon />
+          </button>
+        </div>
+      );
+    }
+    return input;
   }
   if (['TextEditor', 'OptTextEditor'].includes(field.kind))
     return (

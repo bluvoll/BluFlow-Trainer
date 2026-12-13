@@ -630,16 +630,19 @@ h2 {
 .field-row select {
   min-height: 28px;
 }
-.path-input {
+.path-input,
+.seed-input {
   display: flex;
   gap: 4px;
   min-width: 0;
 }
-.path-input > input {
+.path-input > input,
+.seed-input > input {
   flex: 1;
   min-width: 0;
 }
-.path-input > button {
+.path-input > button,
+.seed-input > button {
   flex: none;
   padding: 4px 6px;
 }
