@@ -161,6 +161,85 @@ def test_headless_coverage_and_renderer_kinds():
     assert len(definition["curriculumPreset"]) == 9
 
 
+def test_electron_layout_consolidates_resolutions_and_batching(session):
+    from trainer.gui.schema import LAYOUT as qt_layout
+    from trainer.training.config import load_config
+
+    definition = descriptors()
+    pages = {title: dict(groups) for title, groups in definition["pages"]}
+
+    # Qt layout keeps its legacy sections untouched.
+    qt_pages = {title: dict(groups) for title, groups in qt_layout}
+    assert "Resolution" in qt_pages["Dataset"]
+    assert "Batching" in qt_pages["Training"]
+    assert "Staged Resolutions" in qt_pages["Training"]
+
+    # Electron consolidates Resolution, Batching, and Staged Resolutions into one card.
+    assert "Resolution" not in pages["Dataset"]
+    assert "Batching" not in pages["Training"]
+    assert "Staged Resolutions" not in pages["Training"]
+    assert "Resolutions and Batching" in pages["Training"]
+    group = pages["Training"]["Resolutions and Batching"]
+    assert group.index("train.gradient_accumulation_steps") == group.index(
+        "resolution_schedule.stages"
+    ) + 1
+    assert "dataset.tier_collapse" in group
+    assert "dataset.min_source_area" in group
+    assert "train.num_workers" in group
+    assert "train.vae_encode_chunk" in group
+
+    # Every Python field is either laid out directly or covered by the unified table, once.
+    rendered = [
+        key
+        for _, groups in definition["pages"]
+        for _, keys in groups
+        for key in keys
+    ]
+    covered = [
+        cov
+        for key in rendered
+        for cov in definition["fields"][key].get("covers", [])
+    ]
+    assert set(covered) == {"dataset.resolution", "dataset.resolutions", "train.batch_size"}
+    assert len(rendered) + len(covered) == len(set(rendered) | set(covered))
+    assert set(rendered) | set(covered) == set(definition["fields"])
+
+    # Disabling staged resolutions collapses uniform per-tier batch dict to a scalar int
+    # (preventing packed-mode validation errors) while preserving distinct per-tier batches.
+    session.edit({"dataset.source": "latents", "train.batch_size": 4})
+    enabled = session.edit({"resolution_schedule.enabled": True})
+    assert enabled["validation"]["valid"], enabled["validation"]["error"]
+    assert enabled["flat"]["train.batch_size"] == {512: 4, 768: 4, 1024: 4}
+    disabled_uniform = session.edit({"resolution_schedule.enabled": False})
+    assert disabled_uniform["flat"]["train.batch_size"] == 4
+    assert disabled_uniform["validation"]["valid"], disabled_uniform["validation"]["error"]
+
+    re_enabled = session.edit({"resolution_schedule.enabled": True})
+    assert re_enabled["validation"]["valid"], re_enabled["validation"]["error"]
+    varied = session.edit(
+        {
+            "dataset.resolutions": [512, 640, 1024],
+            "train.batch_size": {512: 12, 640: 6, 1024: 3},
+            "train.gradient_accumulation_steps": 4,
+            "resolution_schedule.stages": [
+                {"resolution": 512, "share": 0.2, "lr_mul": 0.8},
+                {"resolution": 640, "share": 0.2, "lr_mul": 0.9},
+                {"resolution": 1024, "share": 0.6, "lr_mul": 1.0},
+            ],
+        }
+    )
+    assert varied["validation"]["valid"], varied["validation"]["error"]
+    assert [s["effective_batch"] for s in varied["validation"]["stages"]] == [48, 24, 12]
+    saved = session.save()["path"]
+    loaded = load_config(saved)
+    assert loaded.dataset.resolutions == [512, 640, 1024]
+    assert loaded.train.batch_size == {512: 12, 640: 6, 1024: 3}
+    assert loaded.train.gradient_accumulation_steps == 4
+
+    disabled_varied = session.edit({"resolution_schedule.enabled": False})
+    assert disabled_varied["flat"]["train.batch_size"] == {512: 12, 640: 6, 1024: 3}
+
+
 def test_normalization_stages_optimizer_and_quantization(session):
     state = session.edit(
         {

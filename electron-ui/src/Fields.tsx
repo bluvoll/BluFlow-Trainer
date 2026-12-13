@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Field, Flat } from './types';
 import { edit, error, useStore } from './store';
-import { StageExposure } from './StageExposure';
 import { BlockLRPreview } from './BlockLRPreview';
+import { ResolutionBatchEditor } from './ResolutionBatchEditor';
 
 export const editorKinds = [
   'TextEditor',
@@ -30,8 +30,8 @@ export const editorKinds = [
   'BlockLRRangesEditor',
   'ResolutionStagesEditor',
 ];
-const cleanPct = (v: number) => Number((v * 100).toPrecision(12));
-const numeric = (text: string, integer = false) =>
+export const cleanPct = (v: number) => Number((v * 100).toPrecision(12));
+export const numeric = (text: string, integer = false) =>
   text.trim() === ''
     ? null
     : (integer ? /^[+-]?\d+$/ : /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i).test(text) &&
@@ -40,7 +40,7 @@ const numeric = (text: string, integer = false) =>
       : text;
 const same = (a: any, b: any) => JSON.stringify(a) === JSON.stringify(b);
 
-function ValueInput({
+export function ValueInput({
   value,
   onChange,
   format = String,
@@ -210,7 +210,6 @@ function TableEditor({
   const kind = field.kind,
     curriculum = kind === 'CurriculumEditor',
     blockRanges = kind === 'BlockLRRangesEditor';
-  const explicitEpochs = state?.flat['resolution_schedule.unit'] === 'stage_epochs';
   const cacheKey = field.key;
   const [retained, setRetained] = useState<Flat[]>(() => {
     const draft = tableDrafts.get(cacheKey);
@@ -228,9 +227,7 @@ function TableEditor({
       ? ['Folder', 'Image weighting', 'Texture crops', 'Masks']
       : curriculum
         ? ['Start %', 't min', 't max', 'Mode', 'LR ×']
-        : blockRanges
-          ? ['First block', 'Last block', 'LR target (×)', 'Scale LR by depth']
-          : ['Resolution', explicitEpochs ? 'Epochs' : 'Share %', 'LR %'];
+        : ['First block', 'Last block', 'LR target (×)', 'Scale LR by depth'];
   const firstBlock = blockRanges
     ? Array.from({ length: 42 }, (_, i) => i).find(
         (i) => !rows.some((row) => i >= row.start && i <= row.end),
@@ -247,9 +244,7 @@ function TableEditor({
               mode: 'fullres',
               lr_mul: 1,
             }
-          : blockRanges
-            ? { start: firstBlock, end: firstBlock, lr_mul: 1 }
-            : { resolution: 1024, ...(explicitEpochs ? { epochs: 1 } : { share: 0.2 }), lr_mul: 1 };
+          : { start: firstBlock, end: firstBlock, lr_mul: 1 };
     commit([...rows, row], curriculum);
   };
   const cell = (row: Flat, index: number, column: number) => {
@@ -351,49 +346,27 @@ function TableEditor({
         />
       );
     }
-    if (blockRanges) {
-      const label = `Range ${index + 1} ${columns[column]}`;
-      if (column === 3)
-        return (
-          <input
-            aria-label={label}
-            type="checkbox"
-            checked={row.scale_by_depth === true}
-            onChange={(event) => set('scale_by_depth', event.target.checked)}
-          />
-        );
-      const key = ['start', 'end', 'lr_mul'][column];
+    const label = `Range ${index + 1} ${columns[column]}`;
+    if (column === 3)
       return (
-        <ValueInput
+        <input
           aria-label={label}
-          type="number"
-          min="0"
-          max={column < 2 ? 41 : undefined}
-          step={column < 2 ? 1 : 'any'}
-          value={row[key]}
-          parse={(text) => numeric(text, column < 2)}
-          onChange={(value) => set(key, value)}
+          type="checkbox"
+          checked={row.scale_by_depth === true}
+          onChange={(event) => set('scale_by_depth', event.target.checked)}
         />
       );
-    }
-    const key = ['resolution', explicitEpochs ? 'epochs' : 'share', 'lr_mul'][column];
-    const percent = column === 2 || (column === 1 && !explicitEpochs);
+    const key = ['start', 'end', 'lr_mul'][column];
     return (
       <ValueInput
-        aria-label={`${curriculum ? 'Phase' : 'Row'} ${index + 1} ${columns[column]}`}
+        aria-label={label}
         type="number"
-        max={kind === 'ResolutionStagesEditor' && key === 'lr_mul' ? 300 : undefined}
-        step={column === 0 ? '1' : 'any'}
-        value={row[key] ?? 1}
-        format={(val) =>
-          percent && typeof val === 'number' ? String(cleanPct(val)) : String(val)
-        }
-        parse={(text) => {
-          const n = numeric(text, column === 0);
-          if (n === null) return '';
-          return percent && typeof n === 'number' ? n / 100 : n;
-        }}
-        onChange={(val) => set(key, val)}
+        min="0"
+        max={column < 2 ? 41 : undefined}
+        step={column < 2 ? 1 : 'any'}
+        value={row[key]}
+        parse={(text) => numeric(text, column < 2)}
+        onChange={(value) => set(key, value)}
       />
     );
   };
@@ -466,14 +439,7 @@ function TableEditor({
       </div>
       <div className="table-actions">
         <button onClick={add} disabled={blockRanges && firstBlock === undefined}>
-          Add{' '}
-          {kind === 'SubsetEditor'
-            ? 'subset'
-            : curriculum
-              ? 'phase'
-              : blockRanges
-                ? 'range'
-                : 'stage'}
+          Add {kind === 'SubsetEditor' ? 'subset' : curriculum ? 'phase' : 'range'}
         </button>
         {curriculum && (
           <button
@@ -499,28 +465,6 @@ function TableEditor({
         </button>
       </div>
       {blockRanges && <BlockLRPreview preview={state?.validation.blockLRPreview ?? null} />}
-      {kind === 'ResolutionStagesEditor' && state?.validation.stages && (
-        <div className="stage-preview">
-          {state.validation.stages.map((stage, i) => (
-            <div key={i}>
-              {stage.resolution}px · {stage.epochs ?? stage.steps}{' '}
-              {stage.unit !== 'steps' ? 'epochs' : 'updates'} · effective batch{' '}
-              {stage.effective_batch}
-            </div>
-          ))}
-        </div>
-      )}
-      {kind === 'ResolutionStagesEditor' && state && (
-        <>
-          {explicitEpochs && (
-            <p>
-              Enter epochs per stage, including fractions. Switching from step shares starts at 1
-              epoch per stage; review each duration.
-            </p>
-          )}
-          <StageExposure flat={state.flat} world={state.selectedGpus.length} />
-        </>
-      )}
     </div>
   );
 }
@@ -532,11 +476,8 @@ function Editor({ field, value }: { field: Field; value: any }) {
     k = field.kwargs;
   const label = field.label;
   if (field.kind === 'ImageTargetEditor') return <TargetInput value={value} onChange={set} />;
-  if (
-    ['CurriculumEditor', 'SubsetEditor', 'BlockLRRangesEditor', 'ResolutionStagesEditor'].includes(
-      field.kind,
-    )
-  )
+  if (field.kind === 'ResolutionStagesEditor') return <ResolutionBatchEditor />;
+  if (['CurriculumEditor', 'SubsetEditor', 'BlockLRRangesEditor'].includes(field.kind))
     return <TableEditor field={field} value={value} onChange={set} />;
   if (field.kind === 'BoolEditor')
     return (
@@ -780,7 +721,8 @@ export default function FieldRow({ field }: { field: Field }) {
     configRevision: value.configRevision,
   }));
   if (!state) return null;
-  const disabled = state.validation.enabled[field.key] === false;
+  const disabled =
+    field.kind !== 'ResolutionStagesEditor' && state.validation.enabled[field.key] === false;
   if (field.kind === 'WeightsEditor' && disabled) return null;
   const full = [
     'CurriculumEditor',
@@ -809,6 +751,7 @@ export default function FieldRow({ field }: { field: Field }) {
       disabled={disabled}
       title={field.tooltip}
       data-field={field.key}
+      data-covers={field.covers?.length ? field.covers.join(' ') : undefined}
     >
       {!field.inline && <label className="field-label">{field.label}</label>}
       <div className="field-control">

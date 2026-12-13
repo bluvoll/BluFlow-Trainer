@@ -4,6 +4,7 @@ import { chooseCategory, command, edit, error, subscribeEvents, useStore } from 
 import FieldRow from './Fields';
 import MetricsPanel from './Metrics';
 import SettingsGrid from './SettingsGrid';
+import { StageExposure } from './StageExposure';
 import TimestepPreview from './TimestepPreview';
 
 export function Navigation() {
@@ -96,13 +97,17 @@ export function Settings() {
       groups.map(([title, keys]) => ({
         page,
         title,
-        keys: keys.filter(
-          (key) =>
-            !search.trim() ||
-            `${data.fields[key].label} ${data.fields[key].tooltip} ${key}`
-              .toLowerCase()
-              .includes(search.toLowerCase()),
-        ),
+        keys: keys.filter((key) => {
+          if (!search.trim()) return true;
+          const query = search.toLowerCase();
+          const field = data.fields[key];
+          return [key, ...(field.covers || [])].some((candidate) => {
+            const meta = data.fields[candidate];
+            return meta
+              ? `${meta.label} ${meta.tooltip} ${candidate}`.toLowerCase().includes(query)
+              : candidate.toLowerCase().includes(query);
+          });
+        }),
       })),
     )
     .filter((g) => g.keys.length);
@@ -164,6 +169,11 @@ export function Settings() {
                     {group.title === 'Flow Matching' && key === 'flow.use_ot' && (
                       <TimestepPreview />
                     )}
+                    {group.title === 'Resolutions and Batching' &&
+                      key === 'train.gradient_accumulation_steps' &&
+                      state.flat['resolution_schedule.enabled'] && (
+                        <StageExposure flat={state.flat} world={state.selectedGpus.length} />
+                      )}
                   </div>
                 ))}
                 {group.keys.includes('quant.matmul_tuning') && (

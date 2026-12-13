@@ -781,6 +781,55 @@ tr:last-child > td {
   line-height: 1.7;
   margin-top: 8px;
 }
+.resolution-batch-editor th {
+  padding: 5px 4px;
+}
+.resolution-batch-editor th.col-muted {
+  opacity: 0.45;
+}
+.resolution-batch-editor td {
+  min-width: 44px;
+  padding: 3px;
+}
+.resolution-batch-editor td:first-child {
+  min-width: 58px;
+}
+.resolution-batch-editor td:last-child {
+  min-width: 24px;
+  width: 24px;
+}
+.resolution-warning {
+  color: var(--warning);
+  font-size: 10px;
+  line-height: 1.5;
+  margin: 6px 0 0;
+}
+.stage-exposure {
+  margin: 6px 0 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(42, 49, 66, 0.6);
+  font-size: 11px;
+}
+.stage-exposure > button {
+  font-size: 10px;
+  min-height: 25px;
+  padding: 4px 8px;
+}
+.stage-exposure > p {
+  color: var(--ui-muted);
+  font-size: 10px;
+  line-height: 1.5;
+  margin: 5px 0 0;
+}
+.stage-exposure > pre {
+  font-size: 10px;
+  line-height: 1.5;
+  margin: 6px 0 0;
+  padding: 6px;
+  background: var(--ui-input);
+  border: 1px solid var(--ui-border);
+  border-radius: 4px;
+}
 .distribution {
   margin: 12px 0;
   padding: 10px;

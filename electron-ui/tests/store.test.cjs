@@ -136,3 +136,29 @@ test('failed config.edit removes failed pending patch instead of poisoning subse
   assert.equal(patches.length, 2);
   assert.deepEqual(patches[1], { 'good.key': 2 });
 });
+
+test('editMany sends multiple keys in a single atomic config.edit patch', async () => {
+  const patches = [];
+  const store = loadStore(async (method, params) => {
+    if (method === 'config.edit') {
+      patches.push(params.patch);
+      return { flat: { ...params.patch }, validation: { enabled: {} } };
+    }
+    return true;
+  });
+  store.accept({ flat: { 'dataset.resolution': 1024, 'train.batch_size': 1 }, validation: { enabled: {} } });
+  store.editMany({
+    'dataset.resolution': 512,
+    'dataset.resolutions': [512, 1024],
+    'train.batch_size': { 512: 8, 1024: 4 },
+  });
+  assert.deepEqual(store.state().state.flat['dataset.resolutions'], [512, 1024]);
+  assert.deepEqual(store.state().state.flat['train.batch_size'], { 512: 8, 1024: 4 });
+  await store.flush();
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0], {
+    'dataset.resolution': 512,
+    'dataset.resolutions': [512, 1024],
+    'train.batch_size': { 512: 8, 1024: 4 },
+  });
+});

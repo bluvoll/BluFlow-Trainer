@@ -300,6 +300,29 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   );
   await page.getByRole('button', { name: /^Training.*sections/ }).click();
   await page.getByRole('button', { name: 'Expand all', exact: true }).click();
+  const resBatchCard = page.locator('.settings-group').filter({
+    has: page.locator('.group-heading', { hasText: 'Resolutions and Batching' }),
+  });
+  await resBatchCard.waitFor();
+  assert.equal(await page.locator('.group-heading', { hasText: /^Batching$/ }).count(), 0);
+  assert.equal(
+    await page.locator('.group-heading', { hasText: /^Staged Resolutions$/ }).count(),
+    0,
+  );
+  assert.equal(await resBatchCard.getByLabel('Row 1 Resolution', { exact: true }).inputValue(), '1024');
+  assert.equal(await resBatchCard.getByLabel('Row 1 Batch', { exact: true }).inputValue(), '1');
+  assert.ok(await resBatchCard.getByLabel('Row 1 Share %', { exact: true }).isDisabled());
+  assert.ok(await resBatchCard.getByLabel('Row 1 LR %', { exact: true }).isDisabled());
+  await resBatchCard.getByLabel('Row 1 Batch', { exact: true }).fill('2');
+  await resBatchCard.getByLabel('Gradient accumulation', { exact: true }).fill('3');
+  await resBatchCard.getByText('1024px · effective batch 6', { exact: true }).waitFor();
+  await resBatchCard.screenshot({ path: path.join(artifacts, 'resolutions-single.png') });
+  await resBatchCard.getByLabel('Row 1 Batch', { exact: true }).fill('1');
+  await resBatchCard.getByLabel('Gradient accumulation', { exact: true }).fill('1');
+  await page.waitForFunction(async () => {
+    const { flat } = await window.bluflow.request('state');
+    return flat['train.batch_size'] === 1 && flat['train.gradient_accumulation_steps'] === 1;
+  });
   await page.getByRole('checkbox', { name: 'Staged resolutions', exact: true }).check();
   await page.getByLabel('Stage duration', { exact: true }).selectOption({ label: 'Epochs' });
   await page.getByLabel('Epochs', { exact: true }).fill('50');
@@ -310,6 +333,37 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   });
   assert.equal(await page.locator('[data-field="train.max_steps"]').count(), 0);
   await page.getByText('1024px · 30 epochs · effective batch 1', { exact: true }).waitFor();
+  // Editing resolution and batch in the unified table syncs dataset.resolutions, train.batch_size, and stages.
+  await resBatchCard.getByLabel('Row 1 Batch', { exact: true }).fill('4');
+  await resBatchCard.getByLabel('Row 2 Resolution', { exact: true }).fill('640');
+  await resBatchCard.getByLabel('Row 2 Batch', { exact: true }).fill('2');
+  await resBatchCard.getByLabel('Gradient accumulation', { exact: true }).fill('2');
+  await page.waitForFunction(async () => {
+    const { flat, validation } = await window.bluflow.request('state');
+    return (
+      validation.valid &&
+      JSON.stringify(flat['dataset.resolutions']) === '[512,640,1024]' &&
+      flat['train.batch_size']?.[640] === 2 &&
+      flat['train.batch_size']?.[512] === 4 &&
+      flat['resolution_schedule.stages']?.[1]?.resolution === 640
+    );
+  });
+  await resBatchCard.getByText('512px · 10 epochs · effective batch 8', { exact: true }).waitFor();
+  await resBatchCard.getByText('640px · 10 epochs · effective batch 4', { exact: true }).waitFor();
+  await resBatchCard.getByText('1024px · 30 epochs · effective batch 2', { exact: true }).waitFor();
+  await resBatchCard.getByLabel('Row 2 Resolution', { exact: true }).fill('768');
+  await resBatchCard.getByLabel('Row 1 Batch', { exact: true }).fill('1');
+  await resBatchCard.getByLabel('Row 2 Batch', { exact: true }).fill('1');
+  await resBatchCard.getByLabel('Gradient accumulation', { exact: true }).fill('1');
+  await page.waitForFunction(async () => {
+    const { flat, validation } = await window.bluflow.request('state');
+    return (
+      validation.valid &&
+      JSON.stringify(flat['dataset.resolutions']) === '[512,768,1024]' &&
+      flat['train.gradient_accumulation_steps'] === 1
+    );
+  });
+  await resBatchCard.getByText('768px · 10 epochs · effective batch 1', { exact: true }).waitFor();
   const stageLR = page.getByLabel('Row 3 LR %', { exact: true });
   assert.equal(await stageLR.getAttribute('max'), '300');
   await stageLR.fill('301');
@@ -327,6 +381,8 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     const state = await window.bluflow.request('state');
     return state.validation.valid && state.flat['resolution_schedule.stages'][2].lr_mul === 1.5;
   });
+  await resBatchCard.getByText('1024px · 30 epochs · effective batch 1', { exact: true }).waitFor();
+  await resBatchCard.screenshot({ path: path.join(artifacts, 'resolutions-staged.png') });
   await page.screenshot({ path: path.join(artifacts, 'staged-epochs.png') });
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.waitForFunction(async () => !(await window.bluflow.request('state')).busy);
@@ -361,6 +417,8 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   );
   // The timestep preview tests reopen this recipe after the block LR fixture.
   await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByLabel('Search settings', { exact: true }).fill('batch size');
+  await page.locator('[data-field="resolution_schedule.stages"]').waitFor();
   await page.getByLabel('Search settings', { exact: true }).fill('text cache batch');
   await page.locator('[data-field="train.text_cache_batch_size"]').waitFor();
   await page.getByRole('button', { name: 'Clear search', exact: true }).click();
@@ -380,7 +438,12 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     );
     for (const key of await page
       .locator('[data-field]')
-      .evaluateAll((nodes) => nodes.map((n) => n.dataset.field)))
+      .evaluateAll((nodes) =>
+        nodes.flatMap((n) => [
+          n.dataset.field,
+          ...(n.dataset.covers ? n.dataset.covers.split(' ').filter(Boolean) : []),
+        ]),
+      ))
       renderedFields.add(key);
   }
   assert.deepEqual(renderedFields, new Set(fields), 'Every Python field has a rendered editor');
@@ -456,8 +519,8 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await page.waitForFunction(() => {
     const cards = [...document.querySelectorAll('.settings-group')];
     return (
-      cards.length === 6 &&
-      new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size === 6
+      cards.length === 7 &&
+      new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size === 7
     );
   });
   await page.getByRole('button', { name: 'Full Finetuning', exact: true }).click();
@@ -520,7 +583,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await columnLimit.selectOption('0');
   await page.getByRole('button', { name: 'Save preferences', exact: true }).click();
   await page.getByRole('button', { name: /^Method.*sections/ }).click();
-  await expectColumns(6);
+  await expectColumns(7);
   const rankInput = page.locator('[data-field="adapter.rank"] input');
   await rankInput.focus();
   await page.setViewportSize({ width: 1600, height: 1000 });
@@ -530,7 +593,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
         Math.round(card.getBoundingClientRect().x),
       ),
     ).size;
-    return columns >= 2 && columns < 6;
+    return columns >= 2 && columns < 7;
   });
   await packed();
   assert.ok(
@@ -542,12 +605,13 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     .evaluateAll(
       (cards) => new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size,
     );
-  assert.ok(columns >= 2 && columns < 6, 'Sections reflow into fewer columns in a narrower panel');
+  assert.ok(columns >= 2 && columns < 7, 'Sections reflow into fewer columns in a narrower panel');
   await page.screenshot({ path: path.join(artifacts, 'settings-reflow.png') });
-  await page.getByRole('button', { name: /^Dataset.*sections/ }).click();
-  await page.locator('[data-field="dataset.resolutions"] input').fill('512, 768, 1024');
+  await page.getByRole('button', { name: /^Training.*sections/ }).click();
   await page.waitForFunction(
-    async () => (await window.bluflow.request('state')).flat['dataset.resolutions']?.length === 3,
+    async () =>
+      JSON.stringify((await window.bluflow.request('state')).flat['dataset.resolutions']) ===
+      '[512,768,1024]',
   );
   await page.getByRole('button', { name: /^Method.*sections/ }).click();
   await page.locator('[data-field="flow.logit_mean"] input').fill('-0.2');
@@ -640,8 +704,10 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     .waitFor();
   await page.locator('.distribution').scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(artifacts, 'timesteps-flux.png') });
-  await page.getByRole('button', { name: /^Dataset.*sections/ }).click();
-  await page.locator('[data-field="dataset.resolutions"] input').fill('768');
+  await page.getByRole('button', { name: /^Training.*sections/ }).click();
+  const tierTable = page.locator('[data-field="resolution_schedule.stages"]');
+  await tierTable.getByRole('button', { name: 'Remove row 3', exact: true }).click();
+  await tierTable.getByRole('button', { name: 'Remove row 1', exact: true }).click();
   await page.waitForFunction(
     async () =>
       (await window.bluflow.request('state')).validation.resolutionDistributions.length === 1,

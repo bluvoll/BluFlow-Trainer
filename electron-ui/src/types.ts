@@ -7,6 +7,7 @@ export type Field = {
   kind: string;
   args: any[];
   kwargs: Record<string, any>;
+  covers?: string[];
 };
 export type Page = [string, [string, string[]][]];
 export type Metrics = {

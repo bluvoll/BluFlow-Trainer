@@ -117,7 +117,12 @@ export function subscribeEvents(callback: (event: DesktopEvent) => void) {
   };
 }
 export function edit(key: string, value: any) {
-  pending[key] = { value, revision: ++editRevision };
+  editMany({ [key]: value });
+}
+export function editMany(patch: Record<string, any>) {
+  const keys = Object.keys(patch);
+  if (!keys.length) return;
+  for (const key of keys) pending[key] = { value: patch[key], revision: ++editRevision };
   if (current.state) publish({ state: optimisticState(current.state) });
   clearTimeout(timer);
   timer = setTimeout(() => void flush().catch(error), 180);

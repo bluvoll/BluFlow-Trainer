@@ -76,10 +76,17 @@ def normalize(flat, previous=None):
                     for t, w in zip(tiers, shares)
                 ]
             value["dataset.resolutions"] = tiers
-            if not isinstance(value.get("train.batch_size"), dict):
+            bs = value.get("train.batch_size")
+            if not isinstance(bs, dict):
                 value["train.batch_size"] = {
                     t: value.get("train.batch_size", 1) for t in tiers
                 }
+            elif not previous.get("dataset.resolutions") and set(bs) != set(tiers):
+                fallback = next(
+                    (v for v in bs.values() if type(v) is int and v >= 1),
+                    1,
+                )
+                value["train.batch_size"] = {t: bs.get(t, fallback) for t in tiers}
             value["train.pack_resolutions"] = True
             value["train.pack_mode"] = "samples"
             if value.get("train.attention_backend") == "sdpa":
@@ -88,6 +95,14 @@ def normalize(flat, previous=None):
                 )
             if not value.get("train.max_steps"):
                 value["train.max_steps"] = 560
+        elif previous.get("resolution_schedule.enabled") and not value.get(
+            "resolution_schedule.enabled"
+        ):
+            bs = value.get("train.batch_size")
+            if isinstance(bs, dict) and bs:
+                vals = list(bs.values())
+                if all(type(v) is int and v >= 1 for v in vals) and len(set(vals)) == 1:
+                    value["train.batch_size"] = vals[0]
         unit = value.get('resolution_schedule.unit', 'steps')
         old_unit = previous.get('resolution_schedule.unit', 'steps')
         if unit != old_unit:
@@ -217,6 +232,17 @@ def descriptors():
             inline=spec.inline_label,
             **editor,
         )
+    fields["resolution_schedule.stages"].update(
+        label="Resolution tiers",
+        tooltip=(
+            "Configure one or more resolution tiers and per-tier batch sizes in a single table. "
+            "One row trains at a single resolution; multiple rows train multi-resolution. "
+            "When staged resolutions are enabled, Share % (or Epochs) and LR % control each "
+            "stage's duration and learning-rate multiplier (up to 300%). Edits keep dataset "
+            "resolutions, batch sizes, and stage settings synchronized automatically."
+        ),
+        covers=["dataset.resolution", "dataset.resolutions", "train.batch_size"],
+    )
     pages = []
     experiments = []
     for title, groups in LAYOUT:
@@ -224,6 +250,29 @@ def descriptors():
         for group, keys in groups:
             if group.startswith("Experimental "):
                 experiments.append([group, keys])
+                continue
+            if title == "Dataset" and group == "Resolution":
+                continue
+            if title == "Training" and group == "Batching":
+                continue
+            if title == "Training" and group == "Staged Resolutions":
+                regular.append(
+                    [
+                        "Resolutions and Batching",
+                        [
+                            "resolution_schedule.enabled",
+                            "resolution_schedule.unit",
+                            "resolution_schedule.stages",
+                            "train.gradient_accumulation_steps",
+                            "resolution_schedule.restart_lr_each_stage",
+                            "resolution_schedule.save_stage_end",
+                            "dataset.tier_collapse",
+                            "dataset.min_source_area",
+                            "train.num_workers",
+                            "train.vae_encode_chunk",
+                        ],
+                    ]
+                )
                 continue
             dual = [k for k in keys if k.startswith("flow.dual_timestep")]
             if dual:
