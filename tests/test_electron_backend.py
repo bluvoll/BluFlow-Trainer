@@ -171,11 +171,24 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
     # Qt layout keeps its legacy sections untouched.
     qt_pages = {title: dict(groups) for title, groups in qt_layout}
     assert "Resolution" in qt_pages["Dataset"]
+    assert "dataset.path" in qt_pages["Dataset"]["Dataset Source"]
+    assert "dataset.mask_path" in qt_pages["Dataset"]["Loss Masks"]
     assert "Batching" in qt_pages["Training"]
     assert "Staged Resolutions" in qt_pages["Training"]
+    assert "REX / ReREX" in qt_pages["Optimizer"]
+    assert "Full Finetuning" in qt_pages["Method"]
+    assert "flow.flux_shift" in qt_pages["Method"]["Flow Matching"]
+    assert "flow.cabal_shift" in qt_pages["Method"]["Flow Matching"]
 
-    # Electron consolidates Resolution, Batching, and Staged Resolutions into one card.
+    # Electron consolidates Dataset cards, Resolutions/Batching, LRS/REX, Flow shift, and Adapter/Full FT.
     assert "Resolution" not in pages["Dataset"]
+    assert pages["Dataset"]["Dataset Source"] == [
+        "dataset.subsets",
+        "dataset.source",
+        "dataset.cache_validation",
+        "dataset.allow_missing_captions",
+    ]
+    assert "dataset.mask_path" not in pages["Dataset"]["Loss Masks"]
     assert "Batching" not in pages["Training"]
     assert "Staged Resolutions" not in pages["Training"]
     assert "Resolutions and Batching" in pages["Training"]
@@ -184,14 +197,37 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
         "resolution_schedule.stages"
     ) + 1
     assert "resolution_schedule.restart_lr_each_stage" not in group
-    assert "resolution_schedule.restart_lr_each_stage" in pages["Optimizer"]["Learning Rate Schedule"]
+    lrs = pages["Optimizer"]["Learning Rate Schedule"]
+    assert "REX / ReREX" not in pages["Optimizer"]
+    for key in (
+        "schedule.d",
+        "schedule.global_d",
+        "schedule.local_d",
+        "schedule.weight_power",
+        "schedule.num_segments",
+        "resolution_schedule.restart_lr_each_stage",
+    ):
+        assert key in lrs
+    assert "Full Finetuning" not in pages["Method"]
+    assert "Adapter" not in pages["Method"]
+    assert "Training Mode / Adapter" in pages["Method"]
+    assert pages["Method"]["Training Mode / Adapter"][:2] == [
+        "adapter.kind",
+        "component_lr.adaln",
+    ]
+    flow_group = pages["Method"]["Flow Matching"]
+    assert "flow.flux_shift" not in flow_group
+    assert "flow.cabal_shift" not in flow_group
+    assert "flow.res_shift" in flow_group
+    assert definition["fields"]["flow.res_shift"]["kind"] == "ResolutionShiftEditor"
+    assert flow_group.index("flow.moss_steps") < flow_group.index("flow.use_ot")
     assert "dataset.tier_collapse" in group
     assert "dataset.min_source_area" in group
     assert "train.num_workers" in group
     assert "train.vae_encode_chunk" in group
     assert session.state()["validation"]["lrSchedulePreview"]["points"]
 
-    # Every Python field is either laid out directly or covered by the unified table, once.
+    # Every Python field is either laid out directly or covered by a consolidated control, once.
     rendered = [
         key
         for _, groups in definition["pages"]
@@ -203,9 +239,76 @@ def test_electron_layout_consolidates_resolutions_and_batching(session):
         for key in rendered
         for cov in definition["fields"][key].get("covers", [])
     ]
-    assert set(covered) == {"dataset.resolution", "dataset.resolutions", "train.batch_size"}
+    assert set(covered) == {
+        "dataset.resolution",
+        "dataset.resolutions",
+        "train.batch_size",
+        "dataset.path",
+        "dataset.target_images",
+        "dataset.num_repeats",
+        "dataset.mask_path",
+        "flow.flux_shift",
+        "flow.cabal_shift",
+    }
     assert len(rendered) + len(covered) == len(set(rendered) | set(covered))
     assert set(rendered) | set(covered) == set(definition["fields"])
+
+    # Dataset card edits (single <-> multi subset with masks) round-trip cleanly through load_config.
+    single_mask = session.edit({"dataset.mask_path": str(session.root / "masks")})
+    assert single_mask["validation"]["valid"], single_mask["validation"]["error"]
+    assert single_mask["validation"]["enabled"]["dataset.use_masks"] is True
+    multi_ds = session.edit(
+        {
+            "dataset.path": None,
+            "dataset.mask_path": None,
+            "dataset.num_repeats": 1,
+            "dataset.target_images": None,
+            "dataset.subsets": [
+                {
+                    "path": str(session.root / "images"),
+                    "num_repeats": 1.5,
+                    "texture": True,
+                    "mask_path": str(session.root / "masks"),
+                },
+                {
+                    "path": str(session.root / "reg"),
+                    "num_repeats": 1,
+                    "target_images": 40,
+                    "texture": False,
+                },
+            ],
+        }
+    )
+    assert multi_ds["validation"]["valid"], multi_ds["validation"]["error"]
+    assert multi_ds["validation"]["enabled"]["dataset.use_masks"] is True
+    saved_ds = load_config(session.save()["path"])
+    assert len(saved_ds.dataset.subsets) == 2
+    assert saved_ds.dataset.subsets[0].mask_path == str(session.root / "masks")
+    assert saved_ds.dataset.subsets[1].target_images == 40
+    assert saved_ds.dataset.subsets[1].texture is False
+    # Collapse back to single dataset before continuing staged-resolution assertions.
+    collapsed = session.edit(
+        {
+            "dataset.subsets": [],
+            "dataset.path": str(session.root / "images"),
+            "dataset.mask_path": None,
+            "dataset.num_repeats": 1,
+            "dataset.target_images": None,
+        }
+    )
+    assert collapsed["validation"]["valid"], collapsed["validation"]["error"]
+
+    # Flow resolution shift dropdown transitions stay mutually exclusive and valid.
+    for patch, expected_flag in (
+        ({"flow.flux_shift": True, "flow.cabal_shift": False, "flow.res_shift": False}, "flow.flux_shift"),
+        ({"flow.flux_shift": False, "flow.cabal_shift": True, "flow.res_shift": False}, "flow.cabal_shift"),
+        ({"flow.flux_shift": False, "flow.cabal_shift": False, "flow.res_shift": True}, "flow.res_shift"),
+        ({"flow.flux_shift": False, "flow.cabal_shift": False, "flow.res_shift": False}, None),
+    ):
+        shifted = session.edit(patch)
+        assert shifted["validation"]["valid"], shifted["validation"]["error"]
+        for flag in ("flow.flux_shift", "flow.cabal_shift", "flow.res_shift"):
+            assert shifted["flat"][flag] is (flag == expected_flag)
 
     # Disabling staged resolutions collapses uniform per-tier batch dict to a scalar int
     # (preventing packed-mode validation errors) while preserving distinct per-tier batches.

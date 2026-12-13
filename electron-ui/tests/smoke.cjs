@@ -177,6 +177,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     );
   };
   await openFixture('curriculum-phases.toml');
+  await page.getByRole('checkbox', { name: 'Dataset 1 texture crops', exact: true }).waitFor();
   await curriculumToggle.uncheck();
   await page.waitForFunction(
     async () => !(await window.bluflow.request('state')).flat.curriculum.length,
@@ -226,6 +227,16 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   );
   await openFixture('electron-smoke-edited.toml');
   assert.equal(await curriculum.locator('tbody tr').count(), 0);
+  assert.equal(
+    await page.getByRole('checkbox', { name: 'Dataset 1 texture crops', exact: true }).count(),
+    0,
+    'Texture crops toggle hides when no texture curriculum phase is active',
+  );
+  assert.equal(
+    await page.locator('[data-field="dataset.mask_path"]').count(),
+    0,
+    'Duplicate mask directory field is removed from Loss Masks',
+  );
   const captionMode = page.getByLabel('Caption mode', { exact: true });
   assert.deepEqual(await captionMode.locator('option').allTextContents(), [
     'tags', 'nl', 'Mixed (tags + NL)', 'Tags + JSON captions', 'Tags + JSON captions + bounding boxes',
@@ -246,54 +257,83 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await page.waitForFunction(
     async () => (await window.bluflow.request('state')).flat['dataset.caption.mixed_weights'].layout_long === 9.5,
   );
-  const targetSwitch = page.getByRole('switch', {
-    name: 'Image weighting: use target images',
-    exact: true,
+  const datasetSourceCard = page.locator('.settings-group').filter({
+    has: page.locator('.group-heading', { hasText: 'Dataset Source' }),
   });
-  await page.locator('[data-field="dataset.num_repeats"] input').fill('1.56');
+  await datasetSourceCard.waitFor();
+  assert.equal(await datasetSourceCard.locator('[data-dataset-card]').count(), 1);
+  assert.ok(
+    await datasetSourceCard
+      .getByRole('button', { name: 'Remove dataset 1', exact: true })
+      .isDisabled(),
+  );
+  const weightMode1 = datasetSourceCard.getByLabel('Dataset 1 weighting mode', { exact: true });
+  await datasetSourceCard.getByLabel('Dataset 1 repeats', { exact: true }).fill('1.56');
   await page.waitForFunction(
     async () => (await window.bluflow.request('state')).flat['dataset.num_repeats'] === 1.56,
   );
-  await targetSwitch.check();
-  await page.getByLabel('Image weighting: target image count', { exact: true }).fill('156');
+  await weightMode1.selectOption('target');
+  await datasetSourceCard.getByLabel('Dataset 1 target images', { exact: true }).fill('156');
   await page.waitForFunction(
     async () => (await window.bluflow.request('state')).flat['dataset.target_images'] === 156,
   );
-  assert.equal(await page.locator('[data-field="dataset.num_repeats"]').count(), 0);
-  await page.screenshot({ path: path.join(artifacts, 'image-target.png') });
-  await targetSwitch.uncheck();
+  assert.equal(await datasetSourceCard.getByLabel('Dataset 1 repeats', { exact: true }).count(), 0);
+  await datasetSourceCard.screenshot({ path: path.join(artifacts, 'dataset-cards-single.png') });
+  await weightMode1.selectOption('repeats');
   await page.waitForFunction(
     async () => (await window.bluflow.request('state')).flat['dataset.target_images'] == null,
   );
-  assert.equal(await page.locator('[data-field="dataset.num_repeats"] input').inputValue(), '1.56');
-  await page.screenshot({ path: path.join(artifacts, 'fractional-repeats.png') });
-  await page.getByRole('button', { name: 'Add subset', exact: true }).click();
-  await page.getByLabel('Subset 1 folder', { exact: true }).fill('日本語/dataset');
+  assert.equal(
+    await datasetSourceCard.getByLabel('Dataset 1 repeats', { exact: true }).inputValue(),
+    '1.56',
+  );
+  await datasetSourceCard.getByRole('button', { name: 'Add dataset', exact: true }).click();
+  await datasetSourceCard.locator('[data-dataset-card="2"]').waitFor();
+  await datasetSourceCard
+    .getByLabel('Dataset 2 directory', { exact: true })
+    .fill('日本語/dataset');
   await page.waitForFunction(
     async () =>
-      (await window.bluflow.request('state')).flat['dataset.subsets']?.[0]?.path ===
+      (await window.bluflow.request('state')).flat['dataset.subsets']?.[1]?.path ===
       '日本語/dataset',
   );
-  await page.getByLabel('Subset 1 repeats', { exact: true }).fill('1.56');
+  await datasetSourceCard.getByLabel('Dataset 2 repeats', { exact: true }).fill('2.5');
   await page.waitForFunction(
     async () =>
-      (await window.bluflow.request('state')).flat['dataset.subsets']?.[0]?.num_repeats === 1.56,
+      (await window.bluflow.request('state')).flat['dataset.subsets']?.[1]?.num_repeats === 2.5,
   );
-  await page.getByRole('switch', { name: 'Subset 1: use target images', exact: true }).check();
-  await page.getByLabel('Subset 1: target image count', { exact: true }).fill('75');
+  const weightMode2 = datasetSourceCard.getByLabel('Dataset 2 weighting mode', { exact: true });
+  await weightMode2.selectOption('target');
+  await datasetSourceCard.getByLabel('Dataset 2 target images', { exact: true }).fill('75');
   await page.waitForFunction(
     async () =>
-      (await window.bluflow.request('state')).flat['dataset.subsets']?.[0]?.target_images === 75,
+      (await window.bluflow.request('state')).flat['dataset.subsets']?.[1]?.target_images === 75,
   );
-  await page.getByRole('switch', { name: 'Subset 1: use target images', exact: true }).uncheck();
+  await weightMode2.selectOption('repeats');
   await page.waitForFunction(
     async () =>
-      (await window.bluflow.request('state')).flat['dataset.subsets']?.[0]?.target_images == null,
+      (await window.bluflow.request('state')).flat['dataset.subsets']?.[1]?.target_images == null,
   );
-  assert.equal(await page.getByLabel('Subset 1 repeats', { exact: true }).inputValue(), '1.56');
+  assert.equal(
+    await datasetSourceCard.getByLabel('Dataset 2 repeats', { exact: true }).inputValue(),
+    '2.5',
+  );
+  await datasetSourceCard
+    .getByLabel('Dataset 2 mask directory', { exact: true })
+    .fill(path.join(profile, 'masks'));
   await page.waitForFunction(
-    () => document.querySelector('[data-field="dataset.path"]')?.disabled === true,
+    () => document.querySelector('[data-field="dataset.use_masks"]')?.disabled === false,
   );
+  await datasetSourceCard.screenshot({ path: path.join(artifacts, 'dataset-cards-multi.png') });
+  await datasetSourceCard.getByRole('button', { name: 'Remove dataset 2', exact: true }).click();
+  await page.waitForFunction(async () => {
+    const { flat, validation } = await window.bluflow.request('state');
+    return (
+      (!flat['dataset.subsets'] || flat['dataset.subsets'].length === 0) &&
+      flat['dataset.num_repeats'] === 1.56 &&
+      validation.enabled['dataset.use_masks'] === false
+    );
+  });
   await page.locator('[data-field="dataset.source"] select').selectOption({ label: 'latents' });
   await page.waitForFunction(
     async () => (await window.bluflow.request('state')).flat['dataset.source'] === 'latents',
@@ -433,13 +473,27 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   assert.equal(await page.locator('[data-field="train.epochs"]').count(), 0);
   assert.equal(await page.locator('[data-field="train.max_steps"]').count(), 0);
   await page.getByRole('button', { name: 'Calculate dataset exposure', exact: true }).waitFor();
-  // Verify Restart LR moved to Optimizer -> Learning Rate Schedule alongside the LR schedule graph.
+  // Verify REX/ReREX merged into Learning Rate Schedule with dynamic reveal + LR schedule graph.
   await page.getByRole('button', { name: /^Optimizer.*sections/ }).click();
+  assert.equal(
+    await page.locator('.group-heading', { hasText: /^REX \/ ReREX$/ }).count(),
+    0,
+    'REX / ReREX separate card is retired',
+  );
   const lrScheduleCard = page.locator('.settings-group').filter({
     has: page.locator('.group-heading', { hasText: 'Learning Rate Schedule' }),
   });
   await lrScheduleCard.waitFor();
+  assert.equal(await lrScheduleCard.locator('[data-field="schedule.min_lr_ratio"]').count(), 0);
+  assert.equal(await lrScheduleCard.locator('[data-field="schedule.d"]').count(), 0);
+  assert.equal(await lrScheduleCard.locator('[data-field="schedule.global_d"]').count(), 0);
+  await lrScheduleCard.locator('[data-field="schedule.kind"] select').selectOption({ label: 'rerex' });
+  await lrScheduleCard.locator('[data-field="schedule.global_d"]').waitFor();
+  await lrScheduleCard.locator('[data-field="schedule.num_segments"]').waitFor();
+  assert.equal(await lrScheduleCard.locator('[data-field="schedule.d"]').count(), 0);
   await lrScheduleCard.locator('[data-field="schedule.kind"] select').selectOption({ label: 'rex' });
+  await lrScheduleCard.locator('[data-field="schedule.d"]').waitFor();
+  assert.equal(await lrScheduleCard.locator('[data-field="schedule.global_d"]').count(), 0);
   await lrScheduleCard.locator('[data-field="schedule.warmup_steps"] input').fill('20');
   const restartLR = lrScheduleCard.getByRole('checkbox', {
     name: 'Restart LR schedule at each resolution',
@@ -486,6 +540,12 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.getByLabel('Search settings', { exact: true }).fill('batch size');
   await page.locator('[data-field="resolution_schedule.stages"]').waitFor();
+  await page.getByLabel('Search settings', { exact: true }).fill('dataset directory');
+  await page.locator('[data-field="dataset.subsets"]').waitFor();
+  await page.getByLabel('Search settings', { exact: true }).fill('flux');
+  await page.locator('[data-field="flow.res_shift"]').waitFor();
+  await page.getByLabel('Search settings', { exact: true }).fill('REX d');
+  await page.locator('[data-field="schedule.d"]').waitFor();
   await page.getByLabel('Search settings', { exact: true }).fill('text cache batch');
   await page.locator('[data-field="train.text_cache_batch_size"]').waitFor();
   await page.getByRole('button', { name: 'Clear search', exact: true }).click();
@@ -497,12 +557,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     .check();
   await page.getByRole('button', { name: 'Save preferences', exact: true }).click();
   const renderedFields = new Set();
-  for (const category of ['Dataset', 'Training', 'Optimizer', 'Method', 'Experimental']) {
-    await page.getByRole('button', { name: new RegExp('^' + category + '.*sections') }).click();
-    await page.waitForFunction(
-      (category) => document.querySelector('.content-heading h2')?.textContent === category,
-      category,
-    );
+  const recordRendered = async () => {
     for (const key of await page
       .locator('[data-field]')
       .evaluateAll((nodes) =>
@@ -512,6 +567,74 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
         ]),
       ))
       renderedFields.add(key);
+  };
+  for (const category of ['Dataset', 'Training', 'Optimizer', 'Method', 'Experimental']) {
+    await page.getByRole('button', { name: new RegExp('^' + category + '.*sections') }).click();
+    await page.waitForFunction(
+      (category) => document.querySelector('.content-heading h2')?.textContent === category,
+      category,
+    );
+    await recordRendered();
+    if (category === 'Optimizer') {
+      const schedSel = page.locator('[data-field="schedule.kind"] select');
+      await schedSel.selectOption({ label: 'rex' });
+      await page.locator('[data-field="schedule.d"]').waitFor();
+      await recordRendered();
+      await schedSel.selectOption({ label: 'rerex' });
+      await page.locator('[data-field="schedule.global_d"]').waitFor();
+      await recordRendered();
+      await schedSel.selectOption({ label: 'constant' });
+      await page.waitForFunction(() => !document.querySelector('[data-field="schedule.global_d"]'));
+    }
+    if (category === 'Method') {
+      assert.equal(
+        await page.locator('.group-heading', { hasText: /^Full Finetuning$/ }).count(),
+        0,
+        'Full Finetuning separate card is merged into Training Mode / Adapter',
+      );
+      const adapterCard = page.locator('.settings-group').filter({
+        has: page.locator('.group-heading', { hasText: 'Training Mode / Adapter' }),
+      });
+      await adapterCard.screenshot({ path: path.join(artifacts, 'adapter-lora.png') });
+      const kindSel = adapterCard.locator('[data-field="adapter.kind"] select');
+      await kindSel.selectOption({ label: 'none (full finetune)' });
+      await adapterCard.locator('[data-field="component_lr.adaln"]').waitFor();
+      assert.equal(await adapterCard.locator('[data-field="adapter.rank"]').count(), 0);
+      await adapterCard.screenshot({ path: path.join(artifacts, 'adapter-full-ft.png') });
+      await recordRendered();
+      await kindSel.selectOption({ label: 'LoKr (PEFT)' });
+      await adapterCard.locator('[data-field="adapter.lokr_init"]').waitFor();
+      assert.equal(await adapterCard.locator('[data-field="component_lr.adaln"]').count(), 0);
+      await recordRendered();
+      await kindSel.selectOption({ label: 'LyCORIS' });
+      await adapterCard.locator('[data-field="adapter.lycoris_algo"]').waitFor();
+      const algoSel = adapterCard.locator('[data-field="adapter.lycoris_algo"] select');
+      await algoSel.selectOption({ label: 'LoCon (LyCORIS)' });
+      await adapterCard.locator('[data-field="adapter.lycoris_bypass"]').waitFor();
+      await recordRendered();
+      await algoSel.selectOption({ label: 'DoRA (LyCORIS)' });
+      await adapterCard.locator('[data-field="adapter.lycoris_wd_on_output"]').waitFor();
+      await recordRendered();
+      await kindSel.selectOption({ label: 'LoRA (PEFT)' });
+      await adapterCard.locator('[data-field="adapter.loraplus_lr_ratio"]').waitFor();
+
+      const shiftSel = page.locator('[data-field="flow.res_shift"] select');
+      await shiftSel.selectOption('cabal');
+      await page.locator('[data-field="flow.cabal_shift_offset"]').waitFor();
+      await recordRendered();
+      await shiftSel.selectOption('none');
+      const samplerSel = page.locator('[data-field="flow.timestep_sample_method"] select');
+      await samplerSel.selectOption({ label: 'moss' });
+      await page.locator('[data-field="flow.moss_steps"]').waitFor();
+      await recordRendered();
+      await samplerSel.selectOption({ label: 'logit_normal' });
+      await page.locator('[data-field="flow.logit_mean"]').waitFor();
+      await openFixture('curriculum-phases.toml');
+      await page.locator('[data-field="flow.phase_mapping"]').waitFor();
+      await recordRendered();
+      await openFixture('electron-smoke-edited.toml');
+      await page.waitForFunction(() => !document.querySelector('[data-field="flow.phase_mapping"]'));
+    }
   }
   assert.deepEqual(renderedFields, new Set(fields), 'Every Python field has a rendered editor');
   await openFixture('block-lr.toml');
@@ -586,11 +709,11 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await page.waitForFunction(() => {
     const cards = [...document.querySelectorAll('.settings-group')];
     return (
-      cards.length === 7 &&
-      new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size === 7
+      cards.length === 6 &&
+      new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size === 6
     );
   });
-  await page.getByRole('button', { name: 'Full Finetuning', exact: true }).click();
+  await page.getByRole('button', { name: 'Concept Slider', exact: true }).click();
   const packed = async () => {
     await page.waitForFunction(() => {
       const grid = document.querySelector('.settings-groups');
@@ -650,7 +773,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await columnLimit.selectOption('0');
   await page.getByRole('button', { name: 'Save preferences', exact: true }).click();
   await page.getByRole('button', { name: /^Method.*sections/ }).click();
-  await expectColumns(7);
+  await expectColumns(6);
   const rankInput = page.locator('[data-field="adapter.rank"] input');
   await rankInput.focus();
   await page.setViewportSize({ width: 1600, height: 1000 });
@@ -660,7 +783,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
         Math.round(card.getBoundingClientRect().x),
       ),
     ).size;
-    return columns >= 2 && columns < 7;
+    return columns >= 2 && columns < 6;
   });
   await packed();
   assert.ok(
@@ -672,7 +795,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     .evaluateAll(
       (cards) => new Set(cards.map((card) => Math.round(card.getBoundingClientRect().x))).size,
     );
-  assert.ok(columns >= 2 && columns < 7, 'Sections reflow into fewer columns in a narrower panel');
+  assert.ok(columns >= 2 && columns < 6, 'Sections reflow into fewer columns in a narrower panel');
   await page.screenshot({ path: path.join(artifacts, 'settings-reflow.png') });
   await page.getByRole('button', { name: /^Training.*sections/ }).click();
   await page.waitForFunction(
@@ -681,11 +804,18 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
       '[512,768,1024]',
   );
   await page.getByRole('button', { name: /^Method.*sections/ }).click();
-  await page.locator('[data-field="flow.logit_mean"] input').fill('-0.2');
-  await page.locator('[data-field="flow.sigmoid_scale"] input').fill('1.5');
-  await page.locator('[data-field="flow.normal_low_snr"] input').check();
+  const flowCard = page.locator('.settings-group').filter({
+    has: page.locator('.group-heading', { hasText: 'Flow Matching' }),
+  });
+  await flowCard.locator('[data-field="flow.logit_mean"] input').fill('-0.2');
+  await flowCard.locator('[data-field="flow.sigmoid_scale"] input').fill('1.5');
+  await flowCard.locator('[data-field="flow.normal_low_snr"] input').check();
+  assert.equal(await flowCard.locator('[data-field="flow.cabal_shift_offset"]').count(), 0);
+  assert.equal(await flowCard.locator('[data-field="flow.moss_mu"]').count(), 0);
   await page.getByTestId('timestep-2d').waitFor();
-  await page.locator('[data-field="flow.cabal_shift"] input').check();
+  const resShiftSelect = flowCard.locator('[data-field="flow.res_shift"] select');
+  await resShiftSelect.selectOption('cabal');
+  await flowCard.locator('[data-field="flow.cabal_shift_offset"]').waitFor();
   await page.getByTestId('timestep-3d').waitFor();
   await page
     .getByLabel('Resolution shifts', { exact: true })
@@ -751,12 +881,13 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     0,
     'Invalid settings clear the old curves',
   );
-  await page.locator('[data-field="flow.cabal_shift_offset"] input').fill('0.25');
+  await flowCard.locator('[data-field="flow.cabal_shift_offset"] input').fill('0.25');
   await page
     .getByLabel('Resolution shifts', { exact: true })
     .getByText('1024px · shift 6.250', { exact: true })
     .waitFor();
-  await page.locator('[data-field="flow.flux_shift"] input').check();
+  await flowCard.screenshot({ path: path.join(artifacts, 'flow-matching-cabal.png') });
+  await resShiftSelect.selectOption('flux');
   await page.waitForFunction(async () => {
     const state = await window.bluflow.request('state');
     return (
@@ -765,6 +896,13 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
       state.flat['flow.shift'] === null
     );
   });
+  await page.waitForFunction(
+    () =>
+      !document.querySelector('[data-field="flow.shift"]') &&
+      !document.querySelector('[data-field="flow.cabal_shift_offset"]'),
+  );
+  assert.equal(await flowCard.locator('[data-field="flow.shift"]').count(), 0);
+  assert.equal(await flowCard.locator('[data-field="flow.cabal_shift_offset"]').count(), 0);
   await page
     .getByLabel('Resolution shifts', { exact: true })
     .getByText('1024px · shift 3.158', { exact: true })
@@ -787,23 +925,35 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
     await page.getByLabel('Resolution shifts', { exact: true }).locator('span').count(),
     1,
   );
-  await page.locator('[data-field="flow.flux_shift"] input').uncheck();
+  await resShiftSelect.selectOption('none');
+  await flowCard.locator('[data-field="flow.shift"]').waitFor();
   await page.getByTestId('timestep-2d').waitFor();
-  await page
+  await flowCard
     .locator('[data-field="flow.timestep_sample_method"] select')
     .selectOption({ label: 'uniform' });
   await page.waitForFunction(
     async () => (await window.bluflow.request('state')).flat['flow.sigmoid_scale'] === 1,
   );
-  assert.ok(await page.locator('[data-field="flow.normal_low_snr"] input').isEnabled());
-  await page
+  await page.waitForFunction(
+    () =>
+      !document.querySelector('[data-field="flow.logit_mean"]') &&
+      !document.querySelector('[data-field="flow.sigmoid_scale"]'),
+  );
+  assert.equal(await flowCard.locator('[data-field="flow.logit_mean"]').count(), 0);
+  assert.equal(await flowCard.locator('[data-field="flow.sigmoid_scale"]').count(), 0);
+  assert.ok(await flowCard.locator('[data-field="flow.normal_low_snr"] input').isEnabled());
+  await flowCard
     .locator('[data-field="flow.timestep_sample_method"] select')
     .selectOption({ label: 'moss' });
-  await page.waitForFunction(
-    () => document.querySelector('[data-field="flow.cabal_shift"]')?.disabled === true,
-  );
-  assert.ok(await page.locator('[data-field="flow.normal_low_snr"] input').isEnabled());
-  assert.ok(await page.locator('[data-field="flow.logit_mean"] input').isDisabled());
+  await flowCard.locator('[data-field="flow.moss_mu"]').waitFor();
+  assert.equal(await flowCard.locator('[data-field="flow.shift"]').count(), 0);
+  assert.equal(await flowCard.locator('[data-field="flow.logit_mean"]').count(), 0);
+  assert.deepEqual(await resShiftSelect.locator('option').allTextContents(), [
+    'None',
+    'SNR shift (√(N/4096))',
+  ]);
+  assert.ok(await flowCard.locator('[data-field="flow.normal_low_snr"] input').isEnabled());
+  await flowCard.screenshot({ path: path.join(artifacts, 'flow-matching-moss.png') });
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   const savedMossPath = path.join(configs, 'electron-smoke-edited.toml');
   const saveDeadline = Date.now() + 5000;

@@ -1,8 +1,10 @@
 import { useRef, useState } from 'react';
 import type { Field, Flat } from './types';
-import { edit, error, useStore } from './store';
+import { edit, editMany, error, useStore } from './store';
 import { BlockLRPreview } from './BlockLRPreview';
+import { DatasetCardsEditor } from './DatasetCardsEditor';
 import { ResolutionBatchEditor } from './ResolutionBatchEditor';
+import { patchResolutionShift, resolutionShiftModeFromFlat } from './flowShift';
 
 export const editorKinds = [
   'TextEditor',
@@ -29,6 +31,7 @@ export const editorKinds = [
   'SubsetEditor',
   'BlockLRRangesEditor',
   'ResolutionStagesEditor',
+  'ResolutionShiftEditor',
 ];
 export const cleanPct = (v: number) => Number((v * 100).toPrecision(12));
 export const numeric = (text: string, integer = false) =>
@@ -240,83 +243,28 @@ function TableEditor({
     tableDrafts.set(cacheKey, { revision: configRevision, rows: next });
     onChange(curriculum && !enabled && !forceEnable ? [] : next);
   };
-  const columns =
-    kind === 'SubsetEditor'
-      ? ['Folder', 'Image weighting', 'Texture crops', 'Masks']
-      : curriculum
-        ? ['Start %', 't min', 't max', 'Mode', 'LR ×']
-        : ['First block', 'Last block', 'LR target (×)', 'Scale LR by depth'];
+  const columns = curriculum
+    ? ['Start %', 't min', 't max', 'Mode', 'LR ×']
+    : ['First block', 'Last block', 'LR target (×)', 'Scale LR by depth'];
   const firstBlock = blockRanges
     ? Array.from({ length: 42 }, (_, i) => i).find(
         (i) => !rows.some((row) => i >= row.start && i <= row.end),
       )
     : undefined;
   const add = () => {
-    const row =
-      kind === 'SubsetEditor'
-        ? { path: '', num_repeats: 1, texture: false }
-        : curriculum
-          ? {
-              at: rows.length ? Math.min(0.99, Number(rows.at(-1)?.at || 0) + 0.1) : 0,
-              t_range: [0, 1],
-              mode: 'fullres',
-              lr_mul: 1,
-            }
-          : { start: firstBlock, end: firstBlock, lr_mul: 1 };
+    const row = curriculum
+      ? {
+          at: rows.length ? Math.min(0.99, Number(rows.at(-1)?.at || 0) + 0.1) : 0,
+          t_range: [0, 1],
+          mode: 'fullres',
+          lr_mul: 1,
+        }
+      : { start: firstBlock, end: firstBlock, lr_mul: 1 };
     commit([...rows, row], curriculum);
   };
   const cell = (row: Flat, index: number, column: number) => {
     const set = (key: string, v: any) =>
       commit(rows.map((r, i) => (i === index ? { ...r, [key]: v } : r)));
-    if (kind === 'SubsetEditor') {
-      if (column === 0)
-        return (
-          <PathInput
-            label={`Subset ${index + 1} folder`}
-            value={row.path}
-            kind="folder"
-            onChange={(v) => set('path', v)}
-          />
-        );
-      if (column === 1)
-        return (
-          <div>
-            <TargetInput
-              value={row.target_images}
-              label={`Subset ${index + 1}`}
-              onChange={(v) => set('target_images', v)}
-            />
-            {row.target_images == null && (
-              <ValueInput
-                aria-label={`Subset ${index + 1} repeats`}
-                type="number"
-                min="0"
-                step="any"
-                value={row.num_repeats ?? 1}
-                parse={(text) => numeric(text) ?? ''}
-                onChange={(v) => set('num_repeats', v)}
-              />
-            )}
-          </div>
-        );
-      if (column === 2)
-        return (
-          <input
-            aria-label={`Subset ${index + 1} texture crops`}
-            type="checkbox"
-            checked={Boolean(row.texture)}
-            onChange={(e) => set('texture', e.target.checked)}
-          />
-        );
-      return (
-        <PathInput
-          label={`Subset ${index + 1} masks`}
-          value={row.mask_path ?? ''}
-          kind="folder"
-          onChange={(v) => set('mask_path', v || null)}
-        />
-      );
-    }
     if (curriculum) {
       const rowDisabled = !enabled;
       if (column === 3)
@@ -389,12 +337,7 @@ function TableEditor({
     );
   };
   return (
-    <div
-      className={
-        'table-editor ' +
-        (kind === 'SubsetEditor' ? 'subset-editor' : blockRanges ? 'block-lr-ranges' : '')
-      }
-    >
+    <div className={'table-editor ' + (blockRanges ? 'block-lr-ranges' : '')}>
       {curriculum && (
         <label className="check">
           <input
@@ -447,17 +390,11 @@ function TableEditor({
             ))}
           </tbody>
         </table>
-        {!rows.length && (
-          <div className="empty-table">
-            {kind === 'SubsetEditor'
-              ? 'Use a single dataset folder, or add subsets.'
-              : 'No rows configured.'}
-          </div>
-        )}
+        {!rows.length && <div className="empty-table">No rows configured.</div>}
       </div>
       <div className="table-actions">
         <button onClick={add} disabled={blockRanges && firstBlock === undefined}>
-          Add {kind === 'SubsetEditor' ? 'subset' : curriculum ? 'phase' : 'range'}
+          Add {curriculum ? 'phase' : 'range'}
         </button>
         {curriculum && (
           <button
@@ -494,8 +431,30 @@ function Editor({ field, value }: { field: Field; value: any }) {
     k = field.kwargs;
   const label = field.label;
   if (field.kind === 'ImageTargetEditor') return <TargetInput value={value} onChange={set} />;
+  if (field.kind === 'SubsetEditor') return <DatasetCardsEditor />;
   if (field.kind === 'ResolutionStagesEditor') return <ResolutionBatchEditor />;
-  if (['CurriculumEditor', 'SubsetEditor', 'BlockLRRangesEditor'].includes(field.kind))
+  if (field.kind === 'ResolutionShiftEditor') {
+    const flat = state?.flat ?? {};
+    const isMoss = flat['flow.timestep_sample_method'] === 'moss';
+    const mode = resolutionShiftModeFromFlat(flat);
+    return (
+      <select
+        aria-label={label}
+        value={mode}
+        onChange={(e) => {
+          const next = e.target.value as 'none' | 'flux' | 'cabal' | 'res';
+          editMany(patchResolutionShift(next));
+        }}
+      >
+        {mode === 'invalid' && <option value="invalid">Multiple shifts (invalid)</option>}
+        <option value="none">{isMoss ? 'None' : 'Static / None'}</option>
+        {(!isMoss || mode === 'flux') && <option value="flux">Flux shift</option>}
+        {(!isMoss || mode === 'cabal') && <option value="cabal">Cabal shift</option>}
+        <option value="res">SNR shift (√(N/4096))</option>
+      </select>
+    );
+  }
+  if (['CurriculumEditor', 'BlockLRRangesEditor'].includes(field.kind))
     return <TableEditor field={field} value={value} onChange={set} />;
   if (field.kind === 'BoolEditor')
     return (
@@ -763,15 +722,63 @@ function Editor({ field, value }: { field: Field; value: any }) {
   throw Error('Unimplemented editor: ' + field.kind);
 }
 
-export default function FieldRow({ field }: { field: Field }) {
+const AUTO_HIDE_WHEN_DISABLED = new Set([
+  'schedule.min_lr_ratio',
+  'schedule.d',
+  'schedule.global_d',
+  'schedule.local_d',
+  'schedule.weight_power',
+  'schedule.num_segments',
+  'flow.logit_mean',
+  'flow.sigmoid_scale',
+  'flow.shift',
+  'flow.cabal_shift_offset',
+  'flow.moss_mu',
+  'flow.moss_std',
+  'flow.moss_cutoff',
+  'flow.moss_uniform_mix',
+  'flow.moss_p_full',
+  'flow.moss_steps',
+  'flow.phase_mapping',
+  'component_lr.adaln',
+  'adapter.lycoris_algo',
+  'adapter.lokr_factor',
+  'adapter.lokr_decompose_both',
+  'adapter.lokr_init',
+  'adapter.lycoris_bypass',
+  'adapter.lycoris_wd_on_output',
+  'adapter.rank',
+  'adapter.dtype',
+  'adapter.alpha',
+  'adapter.dropout',
+  'adapter.loraplus_lr_ratio',
+  'adapter.moss_train_text_refiner',
+]);
+
+export default function FieldRow({
+  field,
+  searching = false,
+  compact = false,
+}: {
+  field: Field;
+  searching?: boolean;
+  compact?: boolean;
+}) {
   const { state, configRevision } = useStore((value) => ({
     state: value.state,
     configRevision: value.configRevision,
   }));
   if (!state) return null;
+  const flowShiftInactive =
+    field.key === 'flow.shift' &&
+    (state.flat['flow.timestep_sample_method'] === 'moss' ||
+      Boolean(state.flat['flow.flux_shift']));
   const disabled =
-    field.kind !== 'ResolutionStagesEditor' && state.validation.enabled[field.key] === false;
+    field.kind !== 'ResolutionStagesEditor' &&
+    field.kind !== 'SubsetEditor' &&
+    (state.validation.enabled[field.key] === false || flowShiftInactive);
   if (field.kind === 'WeightsEditor' && disabled) return null;
+  if (!searching && AUTO_HIDE_WHEN_DISABLED.has(field.key) && disabled) return null;
   const full = [
     'CurriculumEditor',
     'SubsetEditor',
@@ -795,7 +802,12 @@ export default function FieldRow({ field }: { field: Field }) {
     return null;
   return (
     <fieldset
-      className={'field-row ' + (full ? 'field-full ' : '') + (field.inline ? 'field-inline' : '')}
+      className={
+        'field-row ' +
+        (full ? 'field-full ' : '') +
+        (field.inline ? 'field-inline ' : '') +
+        (compact ? 'field-compact' : '')
+      }
       disabled={disabled}
       title={field.tooltip}
       data-field={field.key}

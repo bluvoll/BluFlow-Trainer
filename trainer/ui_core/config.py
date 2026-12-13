@@ -233,6 +233,38 @@ def descriptors():
             inline=spec.inline_label,
             **editor,
         )
+    fields["dataset.subsets"].update(
+        label="Datasets",
+        inline=True,
+        tooltip=(
+            "Configure one or more dataset folders as structured cards. A single dataset saves "
+            "as a standard dataset folder; adding additional datasets switches to "
+            "[[dataset.subsets]]. Each card configures its folder path, image weighting "
+            "(repeats or target images), optional loss mask directory, and (when a texture "
+            "curriculum phase is active) texture-crop eligibility."
+        ),
+        covers=[
+            "dataset.path",
+            "dataset.target_images",
+            "dataset.num_repeats",
+            "dataset.mask_path",
+        ],
+    )
+    fields["flow.res_shift"].update(
+        kind="ResolutionShiftEditor",
+        label="Resolution shift",
+        inline=False,
+        args=[],
+        kwargs={},
+        tooltip=(
+            "How timestep shift scales with image resolution. "
+            "Static uses the fixed Shift value below (leave Shift blank for no shift). "
+            "Flux shift scales shift by token count (mutually exclusive with static Shift). "
+            "Cabal shift anchors at 1024px Shift with an optional offset. "
+            "SNR shift scales by sqrt(tokens / 4096) anchored at 1024px (works with MOSS too)."
+        ),
+        covers=["flow.flux_shift", "flow.cabal_shift"],
+    )
     fields["resolution_schedule.stages"].update(
         label="Resolution tiers",
         tooltip=(
@@ -251,6 +283,22 @@ def descriptors():
         for group, keys in groups:
             if group.startswith("Experimental "):
                 experiments.append([group, keys])
+                continue
+            if title == "Dataset" and group == "Dataset Source":
+                regular.append(
+                    [
+                        group,
+                        [
+                            "dataset.subsets",
+                            "dataset.source",
+                            "dataset.cache_validation",
+                            "dataset.allow_missing_captions",
+                        ],
+                    ]
+                )
+                continue
+            if title == "Dataset" and group == "Loss Masks":
+                regular.append([group, [k for k in keys if k != "dataset.mask_path"]])
                 continue
             if title == "Dataset" and group == "Resolution":
                 continue
@@ -278,9 +326,61 @@ def descriptors():
                 regular.append(
                     [
                         group,
-                        [*keys, "resolution_schedule.restart_lr_each_stage"],
+                        [
+                            *keys,
+                            "schedule.d",
+                            "schedule.global_d",
+                            "schedule.local_d",
+                            "schedule.weight_power",
+                            "schedule.num_segments",
+                            "resolution_schedule.restart_lr_each_stage",
+                        ],
                     ]
                 )
+                continue
+            if title == "Optimizer" and group == "REX / ReREX":
+                continue
+            if title == "Method" and group == "Adapter":
+                regular.append(
+                    [
+                        "Training Mode / Adapter",
+                        [
+                            "adapter.kind",
+                            "component_lr.adaln",
+                            *[k for k in keys if k != "adapter.kind"],
+                        ],
+                    ]
+                )
+                continue
+            if title == "Method" and group == "Full Finetuning":
+                continue
+            if title == "Method" and group == "Flow Matching":
+                dual = [k for k in keys if k.startswith("flow.dual_timestep")]
+                if dual:
+                    experiments.append(["Dual timestep noising", dual])
+                covered_flow = {"flow.flux_shift", "flow.cabal_shift", *dual}
+                preferred = [
+                    "flow.timestep_sample_method",
+                    "flow.logit_mean",
+                    "flow.sigmoid_scale",
+                    "flow.normal_low_snr",
+                    "flow.res_shift",
+                    "flow.shift",
+                    "flow.cabal_shift_offset",
+                    "flow.moss_mu",
+                    "flow.moss_std",
+                    "flow.moss_cutoff",
+                    "flow.moss_uniform_mix",
+                    "flow.moss_p_full",
+                    "flow.moss_steps",
+                    "flow.phase_mapping",
+                    "flow.use_ot",
+                ]
+                available = [k for k in keys if k not in covered_flow]
+                ordered = [k for k in preferred if k in available] + [
+                    k for k in available if k not in preferred
+                ]
+                regular.append([group, ordered])
                 continue
             dual = [k for k in keys if k.startswith("flow.dual_timestep")]
             if dual:

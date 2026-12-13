@@ -1,0 +1,186 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const ts = require('typescript');
+
+function loadTs(relPath) {
+  const filename = path.resolve(__dirname, relPath);
+  const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const compiledModule = new Module(filename, module);
+  compiledModule.filename = filename;
+  compiledModule.paths = Module._nodeModulePaths(path.dirname(filename));
+  compiledModule._compile(compiled, filename);
+  return compiledModule.exports;
+}
+
+const datasetHelper = loadTs('../src/datasetCards.ts');
+const flowHelper = loadTs('../src/flowShift.ts');
+
+const seq = () => {
+  let id = 1;
+  return () => id++;
+};
+
+test('single-folder config maps to one card and stays in canonical single-folder form on edit', () => {
+  const flat = {
+    'dataset.path': '/data/main',
+    'dataset.num_repeats': 2,
+    'dataset.target_images': null,
+    'dataset.mask_path': '/data/masks',
+    'dataset.subsets': [],
+  };
+  const cards = datasetHelper.cardsFromFlat(flat, seq());
+  assert.equal(cards.length, 1);
+  assert.deepEqual(cards[0], {
+    id: 1,
+    path: '/data/main',
+    num_repeats: 2,
+    target_images: null,
+    mask_path: '/data/masks',
+    texture: true,
+  });
+
+  const patch = datasetHelper.patchFromCards([
+    { ...cards[0], path: '/data/updated', target_images: 120, mask_path: '' },
+  ]);
+  assert.deepEqual(patch, {
+    'dataset.subsets': [],
+    'dataset.path': '/data/updated',
+    'dataset.num_repeats': 2,
+    'dataset.target_images': 120,
+    'dataset.mask_path': null,
+  });
+});
+
+test('adding a second card promotes to dataset.subsets and removing back to one collapses to single-folder form', () => {
+  const flat = {
+    'dataset.path': '/data/a',
+    'dataset.num_repeats': 1.5,
+    'dataset.target_images': null,
+    'dataset.mask_path': '/data/a_masks',
+    'dataset.subsets': [],
+  };
+  const cards = datasetHelper.cardsFromFlat(flat, seq());
+  const added = [
+    ...cards,
+    { id: 2, path: '/data/b', num_repeats: 1, target_images: 50, mask_path: '', texture: false },
+  ];
+  const multiPatch = datasetHelper.patchFromCards(added);
+  assert.deepEqual(multiPatch, {
+    'dataset.path': null,
+    'dataset.mask_path': null,
+    'dataset.num_repeats': 1,
+    'dataset.target_images': null,
+    'dataset.subsets': [
+      { path: '/data/a', num_repeats: 1.5, texture: true, mask_path: '/data/a_masks' },
+      { path: '/data/b', num_repeats: 1, texture: false, target_images: 50 },
+    ],
+  });
+
+  const backToOne = datasetHelper.patchFromCards([added[0]]);
+  assert.deepEqual(backToOne, {
+    'dataset.subsets': [],
+    'dataset.path': '/data/a',
+    'dataset.num_repeats': 1.5,
+    'dataset.target_images': null,
+    'dataset.mask_path': '/data/a_masks',
+  });
+});
+
+test('single card with texture=false stays in dataset.subsets so texture opt-out is preserved', () => {
+  const patch = datasetHelper.patchFromCards([
+    { id: 1, path: '/data/reg', num_repeats: 1, target_images: null, mask_path: '', texture: false },
+  ]);
+  assert.deepEqual(patch, {
+    'dataset.path': null,
+    'dataset.mask_path': null,
+    'dataset.num_repeats': 1,
+    'dataset.target_images': null,
+    'dataset.subsets': [{ path: '/data/reg', num_repeats: 1, texture: false }],
+  });
+});
+
+test('hasTextureCurriculum detects texture phases only', () => {
+  assert.equal(datasetHelper.hasTextureCurriculum({ curriculum: [] }), false);
+  assert.equal(
+    datasetHelper.hasTextureCurriculum({ curriculum: [{ at: 0, mode: 'fullres' }] }),
+    false,
+  );
+  assert.equal(
+    datasetHelper.hasTextureCurriculum({
+      curriculum: [
+        { at: 0, mode: 'fullres' },
+        { at: 0.5, mode: 'texture' },
+      ],
+    }),
+    true,
+  );
+});
+
+test('flow resolution shift helpers map all shift flags cleanly and detect invalid combinations', () => {
+  assert.equal(
+    flowHelper.resolutionShiftModeFromFlat({
+      'flow.flux_shift': false,
+      'flow.cabal_shift': false,
+      'flow.res_shift': false,
+    }),
+    'none',
+  );
+  assert.equal(
+    flowHelper.resolutionShiftModeFromFlat({
+      'flow.flux_shift': true,
+      'flow.cabal_shift': false,
+      'flow.res_shift': false,
+    }),
+    'flux',
+  );
+  assert.equal(
+    flowHelper.resolutionShiftModeFromFlat({
+      'flow.flux_shift': false,
+      'flow.cabal_shift': true,
+      'flow.res_shift': false,
+    }),
+    'cabal',
+  );
+  assert.equal(
+    flowHelper.resolutionShiftModeFromFlat({
+      'flow.flux_shift': false,
+      'flow.cabal_shift': false,
+      'flow.res_shift': true,
+    }),
+    'res',
+  );
+  assert.equal(
+    flowHelper.resolutionShiftModeFromFlat({
+      'flow.flux_shift': true,
+      'flow.cabal_shift': true,
+      'flow.res_shift': false,
+    }),
+    'invalid',
+  );
+
+  assert.deepEqual(flowHelper.patchResolutionShift('none'), {
+    'flow.flux_shift': false,
+    'flow.cabal_shift': false,
+    'flow.res_shift': false,
+  });
+  assert.deepEqual(flowHelper.patchResolutionShift('flux'), {
+    'flow.flux_shift': true,
+    'flow.cabal_shift': false,
+    'flow.res_shift': false,
+  });
+  assert.deepEqual(flowHelper.patchResolutionShift('cabal'), {
+    'flow.flux_shift': false,
+    'flow.cabal_shift': true,
+    'flow.res_shift': false,
+  });
+  assert.deepEqual(flowHelper.patchResolutionShift('res'), {
+    'flow.flux_shift': false,
+    'flow.cabal_shift': false,
+    'flow.res_shift': true,
+  });
+});

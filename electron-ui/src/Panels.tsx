@@ -164,21 +164,44 @@ export function Settings() {
             </button>
             {(!collapsed.has(group.title) || search) && (
               <div className="group-content">
-                {group.keys.map((key) => (
-                  <div key={key}>
-                    <FieldRow field={data.fields[key]} />
-                    {group.title === 'Flow Matching' && key === 'flow.use_ot' && (
-                      <TimestepPreview />
-                    )}
-                    {group.title === 'Resolutions and Batching' &&
-                      key === 'train.gradient_accumulation_steps' &&
-                      state.flat['resolution_schedule.enabled'] && (
-                        <StageExposure flat={state.flat} world={state.selectedGpus.length} />
+                {group.title === 'Dataset Source' &&
+                !search.trim() &&
+                group.keys.includes('dataset.subsets') &&
+                group.keys.includes('dataset.source') &&
+                group.keys.includes('dataset.cache_validation') &&
+                group.keys.includes('dataset.allow_missing_captions') ? (
+                  <>
+                    <FieldRow field={data.fields['dataset.subsets']} />
+                    <div className="dataset-shared-bar">
+                      <div className="section-caption dataset-shared-caption">
+                        SHARED DATASET OPTIONS
+                      </div>
+                      <div className="dataset-shared-pair">
+                        <FieldRow field={data.fields['dataset.source']} compact />
+                        <FieldRow field={data.fields['dataset.cache_validation']} compact />
+                      </div>
+                      <FieldRow field={data.fields['dataset.allow_missing_captions']} />
+                    </div>
+                  </>
+                ) : (
+                  group.keys.map((key) => (
+                    <div key={key}>
+                      <FieldRow field={data.fields[key]} searching={Boolean(search.trim())} />
+                      {group.title === 'Flow Matching' && key === 'flow.use_ot' && (
+                        <TimestepPreview />
                       )}
-                    {group.title === 'Learning Rate Schedule' &&
-                      key === 'resolution_schedule.restart_lr_each_stage' && <LRSchedulePreview />}
-                  </div>
-                ))}
+                      {group.title === 'Resolutions and Batching' &&
+                        key === 'train.gradient_accumulation_steps' &&
+                        state.flat['resolution_schedule.enabled'] && (
+                          <StageExposure flat={state.flat} world={state.selectedGpus.length} />
+                        )}
+                      {group.title === 'Learning Rate Schedule' &&
+                        key === 'resolution_schedule.restart_lr_each_stage' && (
+                          <LRSchedulePreview />
+                        )}
+                    </div>
+                  ))
+                )}
                 {group.keys.includes('quant.matmul_tuning') && (
                   <button
                     disabled={
