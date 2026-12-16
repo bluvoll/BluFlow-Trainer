@@ -7,8 +7,15 @@ import {
 } from 'dockview-react';
 import { ActionsContext } from './actions';
 import { panels } from './Panels';
-import { Dialog, Preferences, UtilityDialog } from './Dialogs';
+import {
+  Dialog,
+  ExpertConfigDialog,
+  Preferences,
+  UtilityDialog,
+  WelcomeModeDialog,
+} from './Dialogs';
 import { ConfigPicker } from './ConfigPicker';
+import type { UIMode } from './types';
 import {
   clearError,
   chooseCategory,
@@ -53,11 +60,19 @@ export default function App() {
     panel: value.panel,
   }));
   const api = useRef<DockviewApi | null>(null),
-    layoutTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    layoutTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
+    welcomeBootChecked = useRef(false),
+    suppressPresentationSave = useRef(false);
   const [search, setSearch] = useState(''),
     [preferences, setPreferences] = useState(false),
     [tool, setTool] = useState<string | null>(null),
     [question, setQuestion] = useState<Question | null>(null),
+    [expertPrompt, setExpertPrompt] = useState<{ filename: string; reasons: string[] } | null>(
+      null,
+    ),
+    [showWelcome, setShowWelcome] = useState(false),
+    [notice, setNotice] = useState<{ text: string; showWelcomeAction?: boolean } | null>(null),
+    [choosingMode, setChoosingMode] = useState(false),
     [working, setWorking] = useState('');
   const ask = useCallback(
     (title: string, message: string, confirm = 'Continue') =>
@@ -172,6 +187,7 @@ export default function App() {
             chooseCategory(p.category);
           dock.onDidLayoutChange(() => {
             clearTimeout(layoutTimer.current);
+            if (suppressPresentationSave.current) return;
             layoutTimer.current = setTimeout(
               () => void window.bluflow.preferences({ layout: dock.toJSON() }).catch(error),
               400,
@@ -287,7 +303,15 @@ export default function App() {
     if (api.current) reveal('settings');
   }, [category, reveal]);
   useEffect(() => {
-    if (data) void window.bluflow.preferences({ category }).catch(error);
+    if (!state || welcomeBootChecked.current) return;
+    welcomeBootChecked.current = true;
+    const searchParams = new URLSearchParams(location.search);
+    const skipWelcomeInTest = searchParams.has('test') && !searchParams.has('welcome');
+    if (state.uiMode == null && !skipWelcomeInTest) setShowWelcome(true);
+  }, [state]);
+  useEffect(() => {
+    if (data && !suppressPresentationSave.current)
+      void window.bluflow.preferences({ category }).catch(error);
   }, [category, !!data]);
   useEffect(
     () =>
@@ -296,6 +320,66 @@ export default function App() {
       }),
     [reveal],
   );
+  const openConfigPath = useCallback(async (path: string) => {
+    try {
+      const result = await command('config.open', { path });
+      const reasons: string[] = Array.isArray(result?.expertReasons) ? result.expertReasons : [];
+      if ((result?.uiMode ?? store().state?.uiMode) === 'simple' && reasons.length > 0) {
+        const filename =
+          (typeof result?.path === 'string' ? result.path : path).split(/[\\/]/).at(-1) || path;
+        setExpertPrompt({ filename, reasons });
+      }
+    } catch (exc) {
+      error(exc);
+    }
+  }, []);
+  const switchMode = useCallback(
+    async (mode: UIMode, resetToSimple = false) => {
+      setChoosingMode(true);
+      try {
+        await command('mode.set', { mode, resetToSimple });
+        setShowWelcome(false);
+        setNotice(null);
+        setExpertPrompt(null);
+        reveal('settings');
+      } catch (exc) {
+        error(exc);
+      } finally {
+        setChoosingMode(false);
+      }
+    },
+    [reveal],
+  );
+  const resetPreferences = useCallback(async () => {
+    clearTimeout(layoutTimer.current);
+    suppressPresentationSave.current = true;
+    try {
+      await command('preferences.reset');
+      await (window.bluflow.preferences as (patch?: any) => Promise<any>)({ reset: true });
+      if (api.current) resetLayout(api.current);
+      chooseCategory('Training');
+      window.dispatchEvent(new Event('bluflow:preferences-reset'));
+      setNotice({
+        text: 'Preferences reset — the Welcome mode chooser will appear on next startup.',
+        showWelcomeAction: true,
+      });
+    } finally {
+      setTimeout(() => {
+        suppressPresentationSave.current = false;
+      }, 500);
+    }
+  }, [resetLayout]);
+  const open = useCallback(async () => {
+    try {
+      const path = await window.bluflow.file({
+        kind: 'toml',
+        defaultPath: store().state?.configDir,
+      });
+      if (path) await openConfigPath(path);
+    } catch (exc) {
+      error(exc);
+    }
+  }, [openConfigPath]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -309,18 +393,7 @@ export default function App() {
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [save]);
-  async function open() {
-    try {
-      const path = await window.bluflow.file({
-        kind: 'toml',
-        defaultPath: store().state?.configDir,
-      });
-      if (path) await command('config.open', { path });
-    } catch (exc) {
-      error(exc);
-    }
-  }
+  }, [save, open]);
   async function saveAs() {
     try {
       const path = await window.bluflow.file({
@@ -345,6 +418,7 @@ export default function App() {
         <p>{failure || 'Loading your training workspace…'}</p>
       </div>
     );
+  const isSimpleMode = state.uiMode === 'simple';
   return (
     <ActionsContext.Provider
       value={{
@@ -367,7 +441,7 @@ export default function App() {
             <ConfigPicker
               presets={state.presets}
               path={state.path}
-              onSelect={(path) => void command('config.open', { path }).catch(error)}
+              onSelect={(path) => void openConfigPath(path)}
             />
             <button onClick={() => void open()}>Open</button>
             <button onClick={() => void save().catch(error)}>Save</button>
@@ -380,6 +454,26 @@ export default function App() {
             </button>
           </div>
           <div className="toolbar-menus">
+            <div className="mode-switch" role="group" aria-label="Interface mode">
+              <button
+                type="button"
+                className={isSimpleMode ? 'selected' : ''}
+                aria-pressed={isSimpleMode}
+                disabled={choosingMode}
+                onClick={() => void switchMode('simple')}
+              >
+                Simple
+              </button>
+              <button
+                type="button"
+                className={!isSimpleMode ? 'selected' : ''}
+                aria-pressed={!isSimpleMode}
+                disabled={choosingMode}
+                onClick={() => void switchMode('expert')}
+              >
+                Expert
+              </button>
+            </div>
             <details className="toolbar-menu">
               <summary>Panels</summary>
               <div className="popover">
@@ -461,6 +555,27 @@ export default function App() {
             </button>
           </div>
         )}
+        {notice && (
+          <div className="info-banner" role="status">
+            <span>{notice.text}</span>
+            <div className="button-row">
+              {notice.showWelcomeAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotice(null);
+                    setShowWelcome(true);
+                  }}
+                >
+                  Show Welcome now
+                </button>
+              )}
+              <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss notice">
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
         <main className="workspace">
           <DockviewReact
             className="dockview-theme-bluflow"
@@ -481,7 +596,26 @@ export default function App() {
         </footer>
       </div>
       <UtilityDialog tool={tool} onClose={() => setTool(null)} />
-      {preferences && <Preferences onClose={() => setPreferences(false)} />}{' '}
+      {preferences && (
+        <Preferences
+          onClose={() => setPreferences(false)}
+          onResetPreferences={resetPreferences}
+        />
+      )}
+      {showWelcome && (
+        <WelcomeModeDialog
+          busy={choosingMode}
+          onChoose={(mode) => void switchMode(mode, mode === 'simple')}
+        />
+      )}
+      {expertPrompt && (
+        <ExpertConfigDialog
+          filename={expertPrompt.filename}
+          reasons={expertPrompt.reasons}
+          onStayInSimple={() => setExpertPrompt(null)}
+          onSwitchToExpert={() => void switchMode('expert')}
+        />
+      )}
       {question && (
         <Dialog
           title={question.title}

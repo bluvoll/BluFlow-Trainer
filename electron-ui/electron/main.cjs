@@ -59,7 +59,11 @@ const allowed = new Set([
   'config.open',
   'config.edit',
   'config.save',
+  'simple.edit',
+  'simple.new',
+  'mode.set',
   'preferences.set',
+  'preferences.reset',
   'gpus.set',
   'preview.timestep',
   'preview.stages',
@@ -93,6 +97,20 @@ ipcMain.handle('bluflow:request', async (event, method, params) => {
 ipcMain.handle('bluflow:presentation', (event, patch) => {
   trusted(event);
   if (patch !== undefined) {
+    if (
+      patch &&
+      typeof patch === 'object' &&
+      patch.reset === true &&
+      Object.keys(patch).length === 1
+    ) {
+      presentation = {};
+      try {
+        fs.unlinkSync(presentationPath());
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+      return presentation;
+    }
     if (
       !patch ||
       typeof patch !== 'object' ||

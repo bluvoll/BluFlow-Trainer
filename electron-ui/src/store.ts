@@ -1,5 +1,5 @@
 import { useRef, useSyncExternalStore } from 'react';
-import type { Bootstrap, DesktopEvent, State, Metrics } from './types';
+import type { Bootstrap, DesktopEvent, State, Metrics, SimplePatch } from './types';
 type Store = {
   data: Bootstrap | null;
   state: State | null;
@@ -8,6 +8,8 @@ type Store = {
   consoleTotal: number;
   error: string;
   category: string;
+  simpleSection: string;
+  simpleSectionSeq: number;
   panel: string;
   paused: boolean;
   configRevision: number;
@@ -21,6 +23,8 @@ let current: Store = {
   consoleTotal: 0,
   error: '',
   category: 'Training',
+  simpleSection: 'model',
+  simpleSectionSeq: 0,
   panel: 'settings',
   paused: false,
   configRevision: 0,
@@ -29,6 +33,7 @@ let current: Store = {
 const listeners = new Set<() => void>(),
   events = new Set<(event: DesktopEvent) => void>();
 let pending: Record<string, { value: any; revision: number }> = {},
+  simplePending: Record<string, { value: any; revision: number }> = {},
   timer: ReturnType<typeof setTimeout>,
   flight: Promise<void> | null = null,
   editRevision = 0;
@@ -65,6 +70,17 @@ export function useStore<T = Store>(
     return () => listeners.delete(listener);
   }, snapshot);
 }
+function optimisticSimple(simple: State['simple']): State['simple'] {
+  if (!Object.keys(simplePending).length) return simple;
+  const next = { ...simple };
+  for (const [key, item] of Object.entries(simplePending)) {
+    (next as any)[key] = item.value;
+  }
+  if (simplePending.captionMode && !simplePending.mixedWeights) {
+    next.mixedWeights = {};
+  }
+  return next;
+}
 function optimisticState(value: State): State {
   const blockLRPending = ['enabled', 'min_lr_mul', 'ranges'].some(
     (key) => pending[`block_lr.${key}`],
@@ -84,6 +100,7 @@ function optimisticState(value: State): State {
       ...value.flat,
       ...Object.fromEntries(Object.entries(pending).map(([key, edit]) => [key, edit.value])),
     },
+    ...(value.simple ? { simple: optimisticSimple(value.simple) } : {}),
     validation,
   };
 }
@@ -107,6 +124,9 @@ export function clearError() {
 export function chooseCategory(category: string) {
   publish({ category, panel: 'settings' });
 }
+export function chooseSimpleSection(simpleSection: string) {
+  publish({ simpleSection, simpleSectionSeq: current.simpleSectionSeq + 1, panel: 'settings' });
+}
 export function choosePanel(panel: string) {
   publish({ panel });
 }
@@ -127,24 +147,51 @@ export function editMany(patch: Record<string, any>) {
   clearTimeout(timer);
   timer = setTimeout(() => void flush().catch(error), 180);
 }
+export function editSimple(patch: SimplePatch, immediate = false) {
+  for (const [key, value] of Object.entries(patch)) {
+    simplePending[key] = { value, revision: ++editRevision };
+  }
+  if (current.state) publish({ state: optimisticState(current.state) });
+  clearTimeout(timer);
+  if (immediate) return flush().catch(error);
+  timer = setTimeout(() => void flush().catch(error), 180);
+  return undefined;
+}
 export function flush(): Promise<void> {
   clearTimeout(timer);
   if (flight) return flight;
   flight = (async () => {
-    while (Object.keys(pending).length) {
-      const batch = { ...pending },
-        patch = Object.fromEntries(Object.entries(batch).map(([key, item]) => [key, item.value]));
-      const clearBatch = () => {
-        for (const [key, item] of Object.entries(batch))
-          if (pending[key]?.revision === item.revision) delete pending[key];
-      };
-      try {
-        const result = await window.bluflow.request<State>('config.edit', { patch });
-        clearBatch();
-        accept(result);
-      } catch (err) {
-        clearBatch();
-        throw err;
+    while (Object.keys(pending).length || Object.keys(simplePending).length) {
+      if (Object.keys(pending).length) {
+        const batch = { ...pending },
+          patch = Object.fromEntries(Object.entries(batch).map(([key, item]) => [key, item.value]));
+        const clearBatch = () => {
+          for (const [key, item] of Object.entries(batch))
+            if (pending[key]?.revision === item.revision) delete pending[key];
+        };
+        try {
+          const result = await window.bluflow.request<State>('config.edit', { patch });
+          clearBatch();
+          accept(result);
+        } catch (err) {
+          clearBatch();
+          throw err;
+        }
+      } else {
+        const batch = { ...simplePending },
+          patch = Object.fromEntries(Object.entries(batch).map(([key, item]) => [key, item.value]));
+        const clearBatch = () => {
+          for (const [key, item] of Object.entries(batch))
+            if (simplePending[key]?.revision === item.revision) delete simplePending[key];
+        };
+        try {
+          const result = await window.bluflow.request<State>('simple.edit', { patch });
+          clearBatch();
+          accept(result);
+        } catch (err) {
+          clearBatch();
+          throw err;
+        }
       }
     }
   })().finally(() => {
@@ -153,9 +200,14 @@ export function flush(): Promise<void> {
   return flight;
 }
 export async function command(method: string, params: any = {}) {
-  if (method === 'config.open') {
+  const resetsDraft =
+    method === 'config.open' ||
+    method === 'simple.new' ||
+    (method === 'mode.set' && Boolean(params?.resetToSimple));
+  if (resetsDraft) {
     clearTimeout(timer);
     pending = {};
+    simplePending = {};
     if (flight) await flight.catch(() => {});
   } else if (
     ![
@@ -172,7 +224,7 @@ export async function command(method: string, params: any = {}) {
     ].includes(method)
   )
     await flush();
-  return accept(await window.bluflow.request(method, params), method === 'config.open');
+  return accept(await window.bluflow.request(method, params), resetsDraft);
 }
 export async function initialize() {
   window.bluflow.onEvent((event) => {

@@ -29,11 +29,23 @@ from ..training.optimizer_specs import OPTIMIZERS, optimizer_defaults, supports
 from .metrics import LiveMetricsWidget
 from .timestep_plot import TimestepDistributionWidget
 from .run_queue import RunQueueWidget
-from .preferences import Preferences
+from .preferences import Preferences, PreferencesDialog
+from .simple_mode import (
+    ExpertConfigPromptDialog,
+    SimpleModeWidget,
+    WelcomeModeDialog,
+)
 from .process import (Job, Launch, ProcessRunner, audit_launch, cache_launch, concat_launch,
                       train_launch, training_env, toolchain_jobs, calibration_launch)
 from .schema import LAYOUT, SPEC
 from ..ui_core.rules import captions_optional as _captions_optional
+from ..ui_core.simple_mode import (
+    apply_simple_patch,
+    compat_advisories,
+    derive_simple_view,
+    detect_expert_settings,
+    simple_defaults,
+)
 from .widgets import (
     DANGER,
     PROJECT_ROOT,
@@ -89,7 +101,7 @@ from ..ui_core.rules import _RULES, _has_texture_phase, _adapter_targets
 
 
 class TrainingGUI(QtWidgets.QWidget):
-    def __init__(self, *, preferences=None, config_dir=None):
+    def __init__(self, *, preferences=None, config_dir=None, prompt_welcome=False):
         super().__init__()
         self.setWindowTitle("BluFlow-Trainer")
         available = self.screen().availableGeometry()
@@ -121,11 +133,27 @@ class TrainingGUI(QtWidgets.QWidget):
         self.sections = {}
         self._launch_configs = []
 
+        saved_ui_mode = self.preferences.values.get("ui_mode")
+        self._ui_mode: str = saved_ui_mode if saved_ui_mode in ("simple", "expert") else "expert"
+        self._simple_auto_notes: list[str] = []
+        self._simple_model_source_mode: str | None = None
+        self._initial_load = False
+
         self._setup_ui()
+        self._apply_ui_mode(self._ui_mode, persist=False, refresh=False)
         self._on_gpu_selection()
         if config_dir is not None:
             self._set_config_dir(config_dir)
-        self._load_presets()
+        self._initial_load = True
+        try:
+            self._load_presets()
+        finally:
+            self._initial_load = False
+        if self._ui_mode == "simple":
+            self._current_path = None
+            self._apply(simple_defaults(sys.platform))
+        if prompt_welcome and saved_ui_mode not in ("simple", "expert"):
+            QtCore.QTimer.singleShot(0, self.maybe_show_welcome)
 
     # ---------------------------------------------------------------- build
 
@@ -165,6 +193,23 @@ class TrainingGUI(QtWidgets.QWidget):
         nav_lay.addWidget(make_btn("Save", self._save))
         nav_lay.addWidget(make_btn("Save As", self._save_as))
         nav_lay.addWidget(make_btn("Reload", self._reload))
+        nav_lay.addSpacing(8)
+        self.simple_mode_btn = QtWidgets.QPushButton("Simple")
+        self.simple_mode_btn.setCheckable(True)
+        self.simple_mode_btn.setObjectName("nav_simple_mode_btn")
+        self.simple_mode_btn.setToolTip("Switch to Simple Training Mode (guided MOSS-Image LoRA)")
+        self.expert_mode_btn = QtWidgets.QPushButton("Expert")
+        self.expert_mode_btn.setCheckable(True)
+        self.expert_mode_btn.setObjectName("nav_expert_mode_btn")
+        self.expert_mode_btn.setToolTip("Switch to Expert Mode (all settings tabs)")
+        self._nav_mode_group = QtWidgets.QButtonGroup(self)
+        self._nav_mode_group.setExclusive(True)
+        self._nav_mode_group.addButton(self.simple_mode_btn)
+        self._nav_mode_group.addButton(self.expert_mode_btn)
+        self.simple_mode_btn.clicked.connect(lambda: self.choose_ui_mode("simple"))
+        self.expert_mode_btn.clicked.connect(lambda: self.choose_ui_mode("expert"))
+        nav_lay.addWidget(self.simple_mode_btn)
+        nav_lay.addWidget(self.expert_mode_btn)
         main.addWidget(nav, 0)
 
         frame = QtWidgets.QFrame()
@@ -174,6 +219,7 @@ class TrainingGUI(QtWidgets.QWidget):
         self.stack = QtWidgets.QStackedWidget()
         frame_lay.addWidget(self.stack, 1)
 
+        self._expert_tabs: list[int] = []
         experimental_groups = []
         for title, groups in LAYOUT:
             regular_groups = []
@@ -185,13 +231,23 @@ class TrainingGUI(QtWidgets.QWidget):
                 if dual:
                     experimental_groups.append(("Dual timestep noising", dual))
                 regular_groups.append((group_title, [k for k in keys if k not in dual]))
-            self.tab_bar.addTab(title)
+            tab_idx = self.tab_bar.addTab(title)
+            self._expert_tabs.append(tab_idx)
             self.stack.addWidget(self._build_page(regular_groups))
 
         self.experimental_tab = self.tab_bar.addTab("Experimental")
         self.stack.addWidget(self._build_page(experimental_groups))
         self.tab_bar.setTabVisible(
             self.experimental_tab, bool(self.preferences.values.get("show_experimental", False)))
+
+        self.simple_widget = SimpleModeWidget()
+        self.simple_widget.set_autosave(self.autosave_chk.isChecked())
+        self.simple_widget.patchRequested.connect(self._on_simple_patch)
+        self.simple_widget.newConfigRequested.connect(self._new_simple_config)
+        self.simple_widget.switchToExpertRequested.connect(lambda: self.choose_ui_mode("expert"))
+        self.simple_widget.autosaveToggled.connect(self._on_simple_autosave_toggled)
+        self.simple_tab = self.tab_bar.addTab("Simple Training")
+        self.stack.addWidget(self.simple_widget)
 
         self.run_queue = RunQueueWidget()
         self.run_queue.startRequested.connect(self._start_queue)
@@ -229,9 +285,128 @@ class TrainingGUI(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Could not open utility", f"Failed to launch {module}")
 
     def _show_experimental(self, enabled):
+        if self._ui_mode == "simple":
+            self.tab_bar.setTabVisible(self.experimental_tab, False)
+            return
         if not enabled and self.tab_bar.currentIndex() == self.experimental_tab:
             self.tab_bar.setCurrentIndex(0)
         self.tab_bar.setTabVisible(self.experimental_tab, enabled)
+
+    def _apply_ui_mode(self, mode: str, *, persist: bool = False, refresh: bool = True):
+        if mode not in ("simple", "expert"):
+            raise ValueError(f"Unsupported UI mode: {mode!r}")
+        self._ui_mode = mode
+        self._simple_auto_notes = []
+        if persist:
+            self._save_preference("ui_mode", mode)
+
+        is_simple = mode == "simple"
+        prev_tab = self.tab_bar.currentIndex()
+
+        if is_simple:
+            # Show Simple Training before hiding Expert tabs so QTabBar does not jump to Run Queue.
+            self.tab_bar.setTabVisible(self.simple_tab, True)
+            if prev_tab in (*self._expert_tabs, self.experimental_tab) or prev_tab < 0:
+                self.tab_bar.setCurrentIndex(self.simple_tab)
+            for idx in self._expert_tabs:
+                self.tab_bar.setTabVisible(idx, False)
+            self.tab_bar.setTabVisible(self.experimental_tab, False)
+        else:
+            for idx in self._expert_tabs:
+                self.tab_bar.setTabVisible(idx, True)
+            if prev_tab == self.simple_tab or prev_tab < 0:
+                self.tab_bar.setCurrentIndex(self._expert_tabs[0] if self._expert_tabs else 0)
+            self.tab_bar.setTabVisible(self.simple_tab, False)
+
+        self.simple_mode_btn.blockSignals(True)
+        self.expert_mode_btn.blockSignals(True)
+        self.simple_mode_btn.setChecked(is_simple)
+        self.expert_mode_btn.setChecked(not is_simple)
+        self.simple_mode_btn.blockSignals(False)
+        self.expert_mode_btn.blockSignals(False)
+
+        if refresh and hasattr(self, "start_btn"):
+            self._refresh()
+
+    def choose_ui_mode(self, mode: str, *, reset_to_simple: bool = False):
+        if mode not in ("simple", "expert"):
+            raise ValueError(f"Unsupported UI mode: {mode!r}")
+        will_reset = mode == "simple" and reset_to_simple
+        self._apply_ui_mode(mode, persist=True, refresh=not will_reset)
+        if will_reset:
+            self._new_simple_config()
+
+    def maybe_show_welcome(self) -> str | None:
+        """Show the first-boot Simple vs Expert chooser when ``ui_mode`` is not yet saved."""
+        saved = self.preferences.values.get("ui_mode")
+        if saved in ("simple", "expert"):
+            return saved
+        dialog = WelcomeModeDialog(self)
+        if (
+            dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+            and dialog.chosen_mode in ("simple", "expert")
+        ):
+            chosen = dialog.chosen_mode
+            self.choose_ui_mode(chosen, reset_to_simple=(chosen == "simple"))
+            return chosen
+        return None
+
+    def _new_simple_config(self):
+        self._simple_auto_notes = []
+        self._simple_model_source_mode = None
+        self._current_path = None
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.setCurrentIndex(-1)
+        self.preset_combo.blockSignals(False)
+        self.preset_combo.sync_display()
+        self._apply(simple_defaults(sys.platform))
+        self.log("Loaded clean MOSS-Image LoRA Simple Mode defaults.")
+
+    def _on_simple_patch(self, patch: dict):
+        if self._applying:
+            return
+        if "modelSourceMode" in patch or "model_source_mode" in patch:
+            mode = patch.get("modelSourceMode", patch.get("model_source_mode"))
+            self._simple_model_source_mode = mode if mode in ("directory", "single_files") else None
+        elif any(
+            k in patch
+            for k in (
+                "transformerPath",
+                "transformer_path",
+                "textEncoderPath",
+                "text_encoder_path",
+                "vaePath",
+                "vae_path",
+            )
+        ):
+            self._simple_model_source_mode = "single_files"
+        flat = self.collect()
+        try:
+            updated, notes = apply_simple_patch(flat, patch, platform=sys.platform)
+        except ValueError as exc:
+            self.log(f"Simple Mode edit skipped: {exc}")
+            return
+        if notes:
+            self._simple_auto_notes = list(notes)
+            for note in notes:
+                self.log(f"Simple Mode: {note}")
+        elif not set(patch).issubset({"runName", "run_name", "outputDir", "output_dir"}):
+            self._simple_auto_notes = []
+        self._apply(updated)
+
+    def _on_simple_autosave_toggled(self, enabled: bool):
+        if self.autosave_chk.isChecked() != bool(enabled):
+            self.autosave_chk.setChecked(bool(enabled))
+
+    def _prompt_expert_config(self, reasons: list[str], config_name: str = "") -> bool:
+        """Ask whether to switch to Expert Mode when loading an Expert TOML in Simple Mode."""
+        if not reasons or self._ui_mode != "simple":
+            return False
+        dialog = ExpertConfigPromptDialog(reasons, config_name=config_name, parent=self)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted and dialog.switch_to_expert:
+            self.choose_ui_mode("expert")
+            return True
+        return False
 
     def _build_page(self, groups):
         page = QtWidgets.QWidget()
@@ -327,7 +502,7 @@ class TrainingGUI(QtWidgets.QWidget):
             self.autosave_chk.setToolTip(
                 "Save the current settings when starting training. When off, Save and Save As "
                 "still work; Start uses a temporary TOML without changing your saved configs.")
-            self.autosave_chk.toggled.connect(lambda on: self._save_preference("autosave", on))
+            self.autosave_chk.toggled.connect(self._on_autosave_toggled)
             layout.addWidget(self.autosave_chk)
             label = QtWidgets.QLabel(spec.label)
             form.addRow(label, row)
@@ -510,6 +685,11 @@ class TrainingGUI(QtWidgets.QWidget):
 
     # ---------------------------------------------------------------- config I/O
 
+    def _on_autosave_toggled(self, on: bool):
+        self._save_preference("autosave", on)
+        if hasattr(self, "simple_widget"):
+            self.simple_widget.set_autosave(on)
+
     def _save_preference(self, key, value):
         try:
             self.preferences.set(key, value)
@@ -534,70 +714,75 @@ class TrainingGUI(QtWidgets.QWidget):
         self.config_dir = target
         return True
 
+    def reset_preferences(self) -> bool:
+        """Clear saved machine-local GUI preferences and restore live UI defaults."""
+        try:
+            self.preferences.reset()
+        except OSError as exc:
+            self.log(f"Could not reset GUI preferences: {exc}")
+            return False
+        self.config_dir = CONFIG_DIR
+        self._simple_auto_notes = []
+        self.autosave_chk.blockSignals(True)
+        self.autosave_chk.setChecked(True)
+        self.autosave_chk.blockSignals(False)
+        if hasattr(self, "simple_widget"):
+            self.simple_widget.set_autosave(True)
+        for section in self.sections.values():
+            section.blockSignals(True)
+            section.setExpanded(True)
+            section.blockSignals(False)
+        self._refresh()
+        if self._current_path is not None and self._current_path.resolve() not in {
+            p.resolve() for p in self._external
+        }:
+            self._external.append(self._current_path)
+        self._load_presets(select=self._current_path, apply=False)
+        self.log(
+            "GUI preferences reset to defaults. The Welcome mode chooser will appear "
+            "again on next startup."
+        )
+        return True
+
     def _preferences_dialog(self):
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle("GUI preferences")
-        layout = QtWidgets.QVBoxLayout(dialog)
-        layout.addWidget(QtWidgets.QLabel("Folder for saved TOMLs (blank uses the repository's configs/):"))
-        row = QtWidgets.QHBoxLayout()
-        folder = QtWidgets.QLineEdit(str(self.config_dir))
-        folder.setMinimumWidth(420)
-        row.addWidget(folder)
-        def browse():
-            selected = QtWidgets.QFileDialog.getExistingDirectory(dialog, "TOML folder", folder.text())
-            if selected:
-                folder.setText(selected)
-        row.addWidget(make_btn("Browse", browse))
-        row.addWidget(make_btn("Use default", folder.clear))
-        layout.addLayout(row)
-        experimental = QtWidgets.QCheckBox("Enable advanced experimental settings")
-        experimental.setObjectName("show_experimental")
-        experimental.setChecked(bool(self.preferences.values.get("show_experimental", False)))
-        layout.addWidget(experimental)
-        experimental_help = QtWidgets.QLabel(
-            "Show the Experimental tab by default. This does not enable individual training features. "
-            "Configs with active experiments always show their controls, even when this preference is off.")
-        experimental_help.setWordWrap(True)
-        layout.addWidget(experimental_help)
-        allocator = None
-        if sys.platform == "win32":
-            layout.addWidget(QtWidgets.QLabel("CUDA memory allocator:"))
-            allocator = QtWidgets.QComboBox()
-            allocator.setObjectName("windows_allocator")
-            allocator.addItem("Default — respect environment, otherwise native", "inherit")
-            allocator.addItem("Native — compatibility", "native")
-            allocator.addItem("cudaMallocAsync — optional memory savings", "cudaMallocAsync")
-            saved = self.preferences.values.get("windows_allocator", "inherit")
-            allocator.setCurrentIndex(max(0, allocator.findData(saved)))
-            layout.addWidget(allocator)
-            help_text = QtWidgets.QLabel(
-                "Native is the compatibility default. cudaMallocAsync can reduce VRAM use, "
-                "but may crash on some Windows setups; select Native if that happens. "
-                "An explicit selection overrides allocator environment settings. "
-                "Applies to the next training, caching, or calibration process, including queued jobs; "
-                "running jobs are unchanged.")
-            help_text.setWordWrap(True)
-            layout.addWidget(help_text)
-            layout.addWidget(make_btn("Install English C++ language pack", self._install_cpp_english))
-        info = QtWidgets.QLabel(f"Remembered for future launches in:\n{self.preferences.path}\nExisting TOMLs are not moved.")
-        info.setWordWrap(True)
-        layout.addWidget(info)
-        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Save |
-                                             QtWidgets.QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted and self._set_config_dir(folder.text().strip()):
-            self._save_preference("show_experimental", experimental.isChecked())
+        dialog = PreferencesDialog(
+            self,
+            config_dir=self.config_dir,
+            preferences=self.preferences,
+            ui_mode=self._ui_mode,
+            platform=sys.platform,
+            install_cpp_callback=self._install_cpp_english,
+            reset_callback=self.reset_preferences,
+        )
+        result = dialog.exec()
+        if dialog.reset_performed:
+            if self.isVisible():
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Preferences reset",
+                    "Saved GUI preferences have been cleared.\n\n"
+                    "The Welcome mode chooser will appear again on next startup.",
+                )
+            return
+        if (
+            result == QtWidgets.QDialog.DialogCode.Accepted
+            and self._set_config_dir(dialog.selected_config_dir())
+        ):
+            self._save_preference("show_experimental", dialog.show_experimental())
+            selected_mode = dialog.selected_ui_mode()
+            if selected_mode in ("simple", "expert"):
+                self._save_preference("ui_mode", selected_mode)
+                if selected_mode != self._ui_mode:
+                    self._apply_ui_mode(selected_mode, persist=False, refresh=False)
             self._refresh()
-            if allocator is not None:
-                self._save_preference("windows_allocator", allocator.currentData())
+            if dialog.allocator is not None:
+                self._save_preference("windows_allocator", dialog.selected_allocator())
             if self._current_path is not None:
                 self._external.append(self._current_path)
             self._load_presets(select=self._current_path, apply=False)
             self.log(f"TOML save folder: {self.config_dir}")
 
-    def _load_presets(self, select: Path | None = None, *, apply=True):
+    def _load_presets(self, select: Path | None = None, *, apply=True, prompt_expert=False):
         # Stat before populating: deleted/inaccessible files must not break the GUI.
         candidates = {}
         for path in [*self.config_dir.glob("*.toml"), *self._external]:
@@ -613,8 +798,9 @@ class TrainingGUI(QtWidgets.QWidget):
             date = QtCore.QDateTime.fromMSecsSinceEpoch(modified // 1_000_000).toString("yyyy-MM-dd HH:mm:ss")
             self.preset_combo.setItemData(self.preset_combo.count() - 1, f"{path}\nModified: {date}",
                                          QtCore.Qt.ItemDataRole.ToolTipRole)
+        skip_simple_startup = getattr(self, "_initial_load", False) and self._ui_mode == "simple" and select is None
         index = self.preset_combo.findData(str(select)) if select is not None else 0
-        if not apply and select is None:
+        if (not apply and select is None) or skip_simple_startup:
             index = -1  # The form has unsaved values; do not label it as another file.
         self.preset_combo.setCurrentIndex(index if self.preset_combo.count() else -1)
         self.preset_combo.blockSignals(False)
@@ -622,10 +808,10 @@ class TrainingGUI(QtWidgets.QWidget):
         # selection moved; push the current item's name back into it by hand.
         self.preset_combo.sync_display()
 
-        if not apply:
+        if not apply or skip_simple_startup:
             return
         if self.preset_combo.count():
-            self._on_preset_changed(self.preset_combo.currentIndex())
+            self._on_preset_changed(self.preset_combo.currentIndex(), prompt_expert=prompt_expert)
         else:
             self._apply(bridge.defaults())
 
@@ -640,9 +826,9 @@ class TrainingGUI(QtWidgets.QWidget):
         p = Path(path)
         if p.resolve() not in {q.resolve() for q in self._external}:
             self._external.append(p)
-        self._load_presets(select=p)
+        self._load_presets(select=p, prompt_expert=True)
 
-    def _on_preset_changed(self, index):
+    def _on_preset_changed(self, index, *, prompt_expert=True):
         path = self.preset_combo.itemData(index)
         if not path:
             return
@@ -658,15 +844,21 @@ class TrainingGUI(QtWidgets.QWidget):
             merged["flow.shift"] = None
         if merged.get("adapter.kind") == "lycoris_lora" and "train.compile" not in flat:
             merged["train.compile"] = "default"
+        self._simple_auto_notes = []
+        self._simple_model_source_mode = None
         self._apply(merged)
         self.log(f"Loaded {path}")
         base = bridge.defaults()
         advanced = sorted(k for k in bridge.CLI_ONLY_KEYS if merged.get(k) != base.get(k))
         if advanced:
             self.log("Retained TOML-only settings: " + ", ".join(advanced))
+        if prompt_expert and self._ui_mode == "simple":
+            reasons = detect_expert_settings(merged)
+            if reasons:
+                self._prompt_expert_config(reasons, config_name=Path(path).name)
 
     def _reload(self):
-        self._on_preset_changed(self.preset_combo.currentIndex())
+        self._on_preset_changed(self.preset_combo.currentIndex(), prompt_expert=False)
 
     def _apply(self, flat):
         self._cli_values = {k: v for k, v in flat.items() if k in bridge.CLI_ONLY_KEYS or k == bridge.IMPORTED_CAPTION}
@@ -838,6 +1030,8 @@ class TrainingGUI(QtWidgets.QWidget):
     def _on_edit(self):
         if self._applying:
             return
+        self._simple_auto_notes = []
+        self._simple_model_source_mode = None
         from ..ui_core.config import normalize
         flat = self.collect()
         previous = dict(flat)
@@ -875,6 +1069,14 @@ class TrainingGUI(QtWidgets.QWidget):
         self._last_flow_selection = tuple(normalized.get(k) for k in
             ('flow.timestep_sample_method', 'flow.flux_shift', 'flow.cabal_shift', 'flow.res_shift'))
         self._refresh()
+
+    def _advisories(self, flat: dict, processes: int | None = None) -> list[tuple[str, str]]:
+        procs = self.num_processes() if processes is None else processes
+        notes = list(bridge.advisories(flat, procs))
+        for item in compat_advisories(flat, ui_mode=self._ui_mode, platform=sys.platform):
+            if item not in notes:
+                notes.append(item)
+        return notes
 
     def _use_windows_attention(self):
         self.editors["train.attention_backend"].set("sdpa")
@@ -956,7 +1158,7 @@ class TrainingGUI(QtWidgets.QWidget):
         # ones cannot be seen from the file alone. An "error" advisory blocks Start, because the
         # trainer would refuse the same combination anyway; blocking here turns a 30-second wait
         # and a traceback into an immediate, readable no.
-        notes = bridge.advisories(flat, self.num_processes())
+        notes = self._advisories(flat)
         blocking = [m for lvl, m in notes if lvl == "error"]
         self.calibrate_btn.setEnabled(ok and not running and _RULES["quant.matmul_tuning"](flat))
         self.start_btn.setEnabled(ok and not running and not blocking)
@@ -983,6 +1185,16 @@ class TrainingGUI(QtWidgets.QWidget):
         self.advice.setText("<br>".join(
             f"<span style='color:{colour[lvl]}'>{mark[lvl]} {msg}</span>" for lvl, msg in notes))
         self.advice.setVisible(bool(notes))
+
+        if hasattr(self, "simple_widget"):
+            view = derive_simple_view(
+                flat,
+                platform=sys.platform,
+                auto_notes=self._simple_auto_notes,
+                model_source_mode=self._simple_model_source_mode,
+            )
+            self.simple_widget.set_view(view)
+            self.simple_widget.set_exposure_context(flat, self.num_processes())
 
     # ---------------------------------------------------------------- running
 
@@ -1094,7 +1306,7 @@ class TrainingGUI(QtWidgets.QWidget):
     def _save_to_queue(self):
         flat = self.collect()
         ok, error = bridge.validate(flat)
-        errors = [text for level, text in bridge.advisories(flat, self.num_processes()) if level == "error"]
+        errors = [text for level, text in self._advisories(flat) if level == "error"]
         if not ok or errors:
             self.log(f"CONFIG ERROR: {error or '; '.join(errors)}")
             return
@@ -1114,7 +1326,7 @@ class TrainingGUI(QtWidgets.QWidget):
             raise ValueError("Queued snapshot was modified; remove it and add the config again.")
         cfg = load_config(entry.snapshot)
         flat = bridge.flatten(asdict(cfg))
-        errors = [text for level, text in bridge.advisories(flat, self.num_processes()) if level == "error"]
+        errors = [text for level, text in self._advisories(flat) if level == "error"]
         if errors:
             raise ValueError("; ".join(errors))
         destination = (PROJECT_ROOT / cfg.train.output_dir / cfg.train.run_name).resolve()
@@ -1275,7 +1487,7 @@ class TrainingGUI(QtWidgets.QWidget):
             return
         flat = self.collect()
         ok, err = bridge.validate(flat)
-        errors = [text for level, text in bridge.advisories(flat, self.num_processes()) if level == "error"]
+        errors = [text for level, text in self._advisories(flat) if level == "error"]
         if not ok or errors:
             self.log(f"CONFIG ERROR: {err or '; '.join(errors)}")
             return
@@ -1386,7 +1598,7 @@ class TrainingGUI(QtWidgets.QWidget):
         """
         flat = self.collect()
         ok, err = bridge.validate(flat)
-        errors = [text for level, text in bridge.advisories(flat, self.num_processes()) if level == "error"]
+        errors = [text for level, text in self._advisories(flat) if level == "error"]
         if not ok or errors:
             self.log(f"CONFIG ERROR: {err or '; '.join(errors)}")
             return
@@ -1526,6 +1738,6 @@ def main():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     app.setStyleSheet(STYLESHEET)
     app.setApplicationName("BluFlow-Trainer")
-    window = TrainingGUI(config_dir=options.config_dir)
+    window = TrainingGUI(config_dir=options.config_dir, prompt_welcome=True)
     window.show()
     sys.exit(app.exec())

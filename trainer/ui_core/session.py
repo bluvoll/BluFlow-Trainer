@@ -17,6 +17,12 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .config import bridge, descriptors, normalize, evaluate
+from .simple_mode import (
+    apply_simple_patch,
+    derive_simple_view,
+    detect_expert_settings,
+    simple_defaults,
+)
 from .metrics import parse_step, REPORT_RE, compact_records
 from .rules import captions_optional
 from .paths import PROJECT_ROOT, safe_stem
@@ -88,6 +94,8 @@ class Session:
         self.path = None
         self._saved_single_path = None
         self._saved_single_mask_path = None
+        self._simple_auto_notes: list[str] = []
+        self._simple_model_source_mode: str | None = None
         self.external = []
         self.storage = tempfile.TemporaryDirectory(prefix="bluflow-desktop-")
         self.entries: list[QueueEntry] = []
@@ -111,12 +119,19 @@ class Session:
         )
         self.snapshot_sent = False
         self.preview_grid = (64, 64)
-        presets = self.presets()
-        if presets:
-            try:
-                self.open(presets[0]["path"])
-            except (ValueError, OSError) as exc:
-                self.log(f"Could not load preset: {exc}")
+        if self._ui_mode() == "simple":
+            self.flat = normalize(simple_defaults())
+        else:
+            presets = self.presets()
+            if presets:
+                try:
+                    self.open(presets[0]["path"])
+                except (ValueError, OSError) as exc:
+                    self.log(f"Could not load preset: {exc}")
+
+    def _ui_mode(self):
+        mode = self.preferences.values.get("ui_mode")
+        return mode if mode in ("simple", "expert") else None
 
     def event(self, name, **data):
         self.emit(dict(event=name, **data))
@@ -174,6 +189,8 @@ class Session:
 
     def state(self):
         with self.lock:
+            ui_mode = self._ui_mode()
+            effective_mode = ui_mode or "expert"
             return dict(
                 flat=copy.deepcopy(self.flat),
                 path=str(self.path) if self.path else None,
@@ -184,6 +201,12 @@ class Session:
                 selectedGpus=list(self.selected),
                 multiGpu=sys.platform != "win32",
                 platform=sys.platform,
+                uiMode=ui_mode,
+                simple=derive_simple_view(
+                    self.flat,
+                    auto_notes=self._simple_auto_notes,
+                    model_source_mode=self._simple_model_source_mode,
+                ),
                 busy=self.busy,
                 queueActive=self.queue_active,
                 active=self.active,
@@ -194,6 +217,7 @@ class Session:
                     len(self.selected),
                     self.preferences.values.get("show_experimental", False),
                     *self.preview_grid,
+                    ui_mode=effective_mode,
                 ),
                 previewGrid=list(self.preview_grid),
             )
@@ -219,10 +243,16 @@ class Session:
         with self.lock:
             self.flat, self.path, self._saved_single_path = normalize(values), path, None
             self._saved_single_mask_path = None
+            self._simple_auto_notes = []
+            self._simple_model_source_mode = None
             if path not in self.external:
                 self.external.append(path)
         self.log(f"Loaded {path}")
-        return self.state()
+        result = self.state()
+        result["expertReasons"] = (
+            detect_expert_settings(self.flat) if self._ui_mode() == "simple" else []
+        )
+        return result
 
     def edit(self, patch):
         if not isinstance(patch, dict) or any(
@@ -244,6 +274,53 @@ class Session:
                 ):
                     merged["dataset.mask_path"] = self._saved_single_mask_path
             self.flat = normalize(merged, self.flat)
+            self._simple_auto_notes = []
+            self._simple_model_source_mode = None
+        return self.state()
+
+    def edit_simple(self, patch):
+        if not isinstance(patch, dict):
+            raise ValueError("Simple mode patch must be an object")
+        with self.lock:
+            updated, notes = apply_simple_patch(self.flat, patch)
+            self.flat = updated
+            self._simple_auto_notes = list(notes)
+            mode_hint = patch.get("modelSourceMode", patch.get("model_source_mode"))
+            if mode_hint in ("directory", "single_files"):
+                self._simple_model_source_mode = mode_hint
+            elif any(
+                str(self.flat.get(k) or "").strip()
+                for k in (
+                    "train.transformer_path",
+                    "train.text_encoder_path",
+                    "train.vae_path",
+                )
+            ):
+                self._simple_model_source_mode = "single_files"
+        return self.state()
+
+    def new_simple_config(self):
+        with self.lock:
+            self.flat = normalize(simple_defaults())
+            self.path = None
+            self._saved_single_path = None
+            self._saved_single_mask_path = None
+            self._simple_auto_notes = []
+            self._simple_model_source_mode = None
+        return self.state()
+
+    def choose_ui_mode(self, mode, *, reset_to_simple=False):
+        if mode not in ("simple", "expert"):
+            raise ValueError("UI mode must be 'simple' or 'expert'")
+        with self.lock:
+            self.preferences.set("ui_mode", mode)
+            self._simple_auto_notes = []
+            if mode == "simple" and reset_to_simple:
+                self.flat = normalize(simple_defaults())
+                self.path = None
+                self._saved_single_path = None
+                self._saved_single_mask_path = None
+                self._simple_model_source_mode = None
         return self.state()
 
     def save(self, destination=None, overwrite=False):
@@ -276,9 +353,12 @@ class Session:
             "windows_allocator",
             "collapsed_sections",
             "electron_max_columns",
+            "ui_mode",
         }
         if not isinstance(patch, dict) or set(patch) - allowed:
             raise ValueError("Unknown preference")
+        if "ui_mode" in patch and patch["ui_mode"] not in ("simple", "expert"):
+            raise ValueError("UI mode must be 'simple' or 'expert'")
         if "electron_max_columns" in patch:
             columns = patch["electron_max_columns"]
             if type(columns) is not int or columns not in range(5):
@@ -299,6 +379,16 @@ class Session:
             self.config_dir = directory.resolve()
         for key, value in patch.items():
             self.preferences.set(key, value)
+        if "ui_mode" in patch:
+            with self.lock:
+                self._simple_auto_notes = []
+        return self.state()
+
+    def reset_preferences(self):
+        with self.lock:
+            self.preferences.reset()
+            self.config_dir = (self.root / "configs").resolve()
+            self._simple_auto_notes = []
         return self.state()
 
     def select_gpus(self, selected):
@@ -328,7 +418,11 @@ class Session:
         return self.state()
 
     def check(self, flat):
-        valid = evaluate(flat, len(self.selected))
+        valid = evaluate(
+            flat,
+            len(self.selected),
+            ui_mode=self._ui_mode() or "expert",
+        )
         if not valid["valid"]:
             raise ValueError(valid["error"])
         errors = [m for level, m in valid["advisories"] if level == "error"]

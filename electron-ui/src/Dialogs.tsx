@@ -2,6 +2,7 @@
 import { useActions } from './actions';
 import { CloseIcon, PathInput } from './Fields';
 import { command, error, subscribeEvents, useStore } from './store';
+import type { UIMode } from './types';
 
 export function Dialog({
   title,
@@ -9,22 +10,26 @@ export function Dialog({
   children,
   footer,
   wide = false,
+  dismissible = true,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
   wide?: boolean;
+  dismissible?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  const canDismiss = useRef(dismissible);
+  canDismiss.current = dismissible;
   useEffect(() => {
     const previous = document.activeElement as HTMLElement;
     ref.current?.focus();
     const key = (event: KeyboardEvent) => {
       if (Array.from(document.querySelectorAll('[role="dialog"]')).at(-1) !== ref.current) return;
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && canDismiss.current) {
         event.preventDefault();
         close.current();
       }
@@ -63,9 +68,11 @@ export function Dialog({
       >
         <div className="window-heading">
           <strong>{title}</strong>
-          <button aria-label="Close dialog" className="window-close" onClick={onClose}>
-            <CloseIcon />
-          </button>
+          {dismissible && (
+            <button aria-label="Close dialog" className="window-close" onClick={onClose}>
+              <CloseIcon />
+            </button>
+          )}
         </div>
         <div className="dialog-body">{children}</div>
         {footer && <div className="dialog-footer">{footer}</div>}
@@ -74,37 +81,205 @@ export function Dialog({
   );
 }
 
-export function Preferences({ onClose }: { onClose: () => void }) {
+export function WelcomeModeDialog({
+  onChoose,
+  busy = false,
+}: {
+  onChoose: (mode: UIMode) => void;
+  busy?: boolean;
+}) {
+  return (
+    <Dialog
+      title="Welcome to BluFlow-Trainer"
+      onClose={() => {}}
+      wide
+      dismissible={false}
+    >
+      <div className="welcome-intro">
+        <div className="brand-emblem" aria-hidden="true">
+          B
+        </div>
+        <div>
+          <h3>Choose your training interface</h3>
+          <p className="hint">
+            Pick the workflow that fits you best. You can switch between Simple and Expert mode at
+            any time from the top toolbar or Preferences.
+          </p>
+        </div>
+      </div>
+      <div className="welcome-mode-grid">
+        <section className="welcome-mode-card recommended">
+          <div className="welcome-card-header">
+            <strong>Simple Mode</strong>
+            <span className="welcome-badge">Recommended</span>
+          </div>
+          <p className="welcome-card-lead">
+            Guided MOSS-Image LoRA setup with proven defaults.
+          </p>
+          <ul className="welcome-card-list">
+            <li>Single-page setup for model, datasets, resolutions, batch size, rank, and LR</li>
+            <li>Unified Single, Multi-Res, and Staged table with auto-synced batching</li>
+            <li>Automatic checks blocking pre-quantized / ConvRot checkpoints</li>
+            <li>Keeps Run Queue, Live Metrics, Console, and LoRA Utilities accessible</li>
+          </ul>
+          <button
+            type="button"
+            className="primary"
+            disabled={busy}
+            onClick={() => onChoose('simple')}
+          >
+            Start in Simple Mode
+          </button>
+        </section>
+        <section className="welcome-mode-card">
+          <div className="welcome-card-header">
+            <strong>Expert Mode</strong>
+            <span className="welcome-badge subtle">All 224 settings</span>
+          </div>
+          <p className="welcome-card-lead">
+            Full access to all 224 knobs, Full FT, Block LR, and custom recipes.
+          </p>
+          <ul className="welcome-card-list">
+            <li>Full Finetuning, LyCORIS (LoCon, LoKr, DoRA), and non-MOSS families</li>
+            <li>Custom quantization presets, Block LR, Component LR, and curricula</li>
+            <li>High-frequency, perceptual, paired texture, and experimental options</li>
+            <li>Full multi-tab workspace and preset controls</li>
+          </ul>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onChoose('expert')}
+          >
+            Start in Expert Mode
+          </button>
+        </section>
+      </div>
+    </Dialog>
+  );
+}
+
+export function ExpertConfigDialog({
+  filename,
+  reasons,
+  onSwitchToExpert,
+  onStayInSimple,
+}: {
+  filename: string;
+  reasons: string[];
+  onSwitchToExpert: () => void;
+  onStayInSimple: () => void;
+}) {
+  return (
+    <Dialog
+      title="Expert settings detected"
+      onClose={onStayInSimple}
+      footer={
+        <>
+          <button type="button" onClick={onStayInSimple}>
+            Stay in Simple Mode
+          </button>
+          <button type="button" className="primary" onClick={onSwitchToExpert}>
+            Switch to Expert Mode
+          </button>
+        </>
+      }
+    >
+      <p className="question-message">
+        “{filename}” contains settings outside Simple Mode’s controls:
+      </p>
+      <ul className="expert-reasons-list">
+        {reasons.map((reason, index) => (
+          <li key={index}>{reason}</li>
+        ))}
+      </ul>
+      <p className="hint">
+        If you stay in Simple Mode, untouched expert settings are preserved when saving or training
+        — only fields that conflict with edits you make in Simple Mode will be reconciled.
+      </p>
+    </Dialog>
+  );
+}
+
+export function Preferences({
+  onClose,
+  onResetPreferences,
+}: {
+  onClose: () => void;
+  onResetPreferences?: () => Promise<void>;
+}) {
   const { state } = useStore((value) => ({ state: value.state })),
     { ask, start } = useActions();
-  const [folder, setFolder] = useState(state?.configDir || ''),
+  const initialMode: UIMode = state?.uiMode === 'simple' ? 'simple' : 'expert';
+  const [uiMode, setUiMode] = useState<UIMode>(initialMode),
+    [folder, setFolder] = useState(state?.configDir || ''),
     [maxColumns, setMaxColumns] = useState<number>(state?.preferences.electron_max_columns ?? 0),
     [experimental, setExperimental] = useState(!!state?.preferences.show_experimental),
-    [allocator, setAllocator] = useState(state?.preferences.windows_allocator || 'inherit');
-  const save = () =>
-    void command('preferences.set', {
-      patch: {
-        config_dir: folder,
-        electron_max_columns: maxColumns,
-        show_experimental: experimental,
-        windows_allocator: allocator,
-      },
-    })
-      .then(onClose)
-      .catch(error);
+    [allocator, setAllocator] = useState(state?.preferences.windows_allocator || 'inherit'),
+    [resetting, setResetting] = useState(false);
+  const save = () => {
+    const patch: Record<string, any> = {
+      config_dir: folder,
+      electron_max_columns: maxColumns,
+      show_experimental: experimental,
+      windows_allocator: allocator,
+    };
+    if (state?.uiMode != null || uiMode !== 'expert') patch.ui_mode = uiMode;
+    void command('preferences.set', { patch }).then(onClose).catch(error);
+  };
+  const reset = async () => {
+    if (
+      !(await ask(
+        'Reset preferences',
+        'Clear all saved GUI preferences (UI mode, TOML save folder, settings columns, experimental visibility, and workspace layout)? The Welcome mode chooser will appear again on next startup.',
+        'Reset preferences',
+      ))
+    )
+      return;
+    setResetting(true);
+    try {
+      if (onResetPreferences) await onResetPreferences();
+      else await command('preferences.reset');
+      onClose();
+    } catch (exc) {
+      error(exc);
+    } finally {
+      setResetting(false);
+    }
+  };
   return (
     <Dialog
       title="Preferences"
       onClose={onClose}
       footer={
         <>
-          <button onClick={onClose}>Cancel</button>
-          <button className="primary" onClick={save}>
+          <button
+            type="button"
+            className="dialog-footer-left"
+            disabled={resetting}
+            onClick={() => void reset()}
+          >
+            Reset preferences
+          </button>
+          <button type="button" disabled={resetting} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="primary" disabled={resetting} onClick={save}>
             Save preferences
           </button>
         </>
       }
     >
+      <div className="dialog-field">
+        <label htmlFor="ui-mode-select">UI Mode</label>
+        <select
+          id="ui-mode-select"
+          value={uiMode}
+          onChange={(e) => setUiMode(e.target.value as UIMode)}
+        >
+          <option value="simple">Simple · Guided MOSS-Image LoRA</option>
+          <option value="expert">Expert · All training settings</option>
+        </select>
+      </div>
       <label className="dialog-field">
         <span>TOML save folder</span>
         <PathInput value={folder} kind="folder" label="TOML save folder" onChange={setFolder} />

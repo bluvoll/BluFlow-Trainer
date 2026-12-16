@@ -94,7 +94,7 @@ def normalize(flat, previous=None):
                 value["train.attention_backend"] = (
                     "flash_attn_2" if sys.platform == "win32" else "torch_varlen"
                 )
-            if not value.get("train.max_steps"):
+            if value.get("resolution_schedule.unit", "steps") == "steps" and not value.get("train.max_steps"):
                 value["train.max_steps"] = 560
         elif previous.get("resolution_schedule.enabled") and not value.get(
             "resolution_schedule.enabled"
@@ -466,7 +466,15 @@ def descriptors():
     return dict(fields=fields, pages=pages, curriculumPreset=TRAINTRAIN_CURRICULUM)
 
 
-def evaluate(flat, processes=1, show_experimental=False, latent_h=64, latent_w=64):
+def evaluate(
+    flat,
+    processes=1,
+    show_experimental=False,
+    latent_h=64,
+    latent_w=64,
+    *,
+    ui_mode="expert",
+):
     enabled = {k: True for k in SPEC}
     locked = {f"quant.{k}" for k in QUANT_PRESETS.get(flat.get("quant.preset"), {})}
     for key, rule in _RULES.items():
@@ -482,6 +490,10 @@ def evaluate(flat, processes=1, show_experimental=False, latent_h=64, latent_w=6
         summary = bridge.summarize(flat) if ok else "Review configuration"
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         ok, error, notes, summary = False, str(exc), [], "Review configuration"
+    from .simple_mode import compat_advisories
+    extra_notes = compat_advisories(flat, ui_mode=ui_mode)
+    if extra_notes:
+        notes = list(notes) + [n for n in extra_notes if n not in notes]
     preview = None
     curves = []
     preview_error = ""

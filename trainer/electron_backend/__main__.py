@@ -39,7 +39,13 @@ class Server:
             "config.save": lambda p: session.save(
                 p.get("destination"), p.get("overwrite", False)
             ),
+            "simple.edit": lambda p: session.edit_simple(p["patch"]),
+            "simple.new": lambda p: session.new_simple_config(),
+            "mode.set": lambda p: session.choose_ui_mode(
+                p["mode"], reset_to_simple=bool(p.get("resetToSimple", False))
+            ),
             "preferences.set": lambda p: session.set_preferences(p["patch"]),
+            "preferences.reset": lambda p: session.reset_preferences(),
             "gpus.set": lambda p: session.select_gpus(p["selected"]),
             "preview.timestep": lambda p: session.set_preview(p["height"], p["width"]),
             "preview.stages": self.stage_preview,

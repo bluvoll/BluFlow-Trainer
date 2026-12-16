@@ -44,3 +44,7 @@ class Preferences:
         finally:
             Path(temporary).unlink(missing_ok=True)
         self.values = values
+
+    def reset(self):
+        self.path.unlink(missing_ok=True)
+        self.values = {}

@@ -1,21 +1,101 @@
 import { useEffect, useRef, useState } from 'react';
 import { useActions } from './actions';
-import { chooseCategory, command, edit, error, subscribeEvents, useStore } from './store';
+import {
+  chooseCategory,
+  chooseSimpleSection,
+  command,
+  edit,
+  error,
+  subscribeEvents,
+  useStore,
+} from './store';
 import FieldRow from './Fields';
 import LRSchedulePreview from './LRSchedulePreview';
 import MetricsPanel from './Metrics';
 import SettingsGrid from './SettingsGrid';
 import { StageExposure } from './StageExposure';
+import SimpleSettings from './SimpleSettings';
 import TimestepPreview from './TimestepPreview';
 
+const SIMPLE_SECTIONS = [
+  { id: 'model', title: 'Model', subtitle: 'MOSS-Image weights' },
+  { id: 'run', title: 'Run & Datasets', subtitle: 'Name, output & folders' },
+  { id: 'resolution', title: 'Resolution & Batch', subtitle: 'Single, Multi-Res, Staged' },
+  { id: 'lora', title: 'Length & LoRA', subtitle: 'Epochs/steps, rank & LR' },
+  { id: 'captions', title: 'Captions', subtitle: 'Modes, variants & dropout' },
+] as const;
+
 export function Navigation() {
-  const { data, state, category } = useStore((value) => ({
+  const { data, state, category, simpleSection } = useStore((value) => ({
       data: value.data,
       state: value.state,
       category: value.category,
+      simpleSection: value.simpleSection,
     })),
     { search, setSearch, reveal } = useActions();
   if (!data || !state) return null;
+  if (state.uiMode === 'simple') {
+    const modelIssue = Boolean(
+      state.simple?.fieldErrors?.transformer_path || state.simple?.fieldErrors?.text_encoder_path,
+    );
+    const resIssue = Boolean(
+      state.platform === 'win32' &&
+        state.simple &&
+        !state.simple.flashAttnAvailable &&
+        state.simple.batchingMode === 'packed',
+    );
+    return (
+      <div className="navigation-panel simple-navigation">
+        <div className="simple-nav-header">
+          <span className="eyebrow">SIMPLE TRAINING</span>
+        </div>
+        <div className="section-navigation">
+          {SIMPLE_SECTIONS.map((section, idx) => {
+            const hasIssue =
+              (section.id === 'model' && modelIssue) ||
+              (section.id === 'resolution' && resIssue);
+            return (
+              <button
+                key={section.id}
+                type="button"
+                className={simpleSection === section.id ? 'selected' : ''}
+                onClick={() => {
+                  chooseSimpleSection(section.id);
+                  reveal('settings');
+                }}
+              >
+                <span className="simple-nav-index">{idx + 1}</span>
+                <span>
+                  {section.title}
+                  <small>{section.subtitle}</small>
+                </span>
+                {hasIssue && (
+                  <span className="nav-count nav-count-error" title="Compatibility issue">
+                    !
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <div className="simple-nav-footer">
+          <p className="hint">
+            Need Full Finetuning, LyCORIS, Block LR, or custom quantization?
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              void command('mode.set', { mode: 'expert' })
+                .then(() => reveal('settings'))
+                .catch(error);
+            }}
+          >
+            Switch to Expert Mode
+          </button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="navigation-panel">
       <input
@@ -85,8 +165,12 @@ export function Settings() {
       .preferences()
       .then((p) => setCollapsed(new Set(p.collapsed || [])))
       .catch(error);
+    const onReset = () => setCollapsed(new Set());
+    window.addEventListener('bluflow:preferences-reset', onReset);
+    return () => window.removeEventListener('bluflow:preferences-reset', onReset);
   }, []);
   if (!data || !state) return null;
+  if (state.uiMode === 'simple') return <SimpleSettings />;
   const pages = search.trim()
     ? data.pages.filter(([title]) => title !== 'Experimental' || state.validation.experimental)
     : data.pages.filter(
