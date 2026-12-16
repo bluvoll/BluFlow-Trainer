@@ -29,6 +29,7 @@ def main():
     import ultralytics
     from trainer.training.config import load_config
     from trainer.data.cache import load_and_crop
+    from trainer.data.masks import is_keymask
     cfg=load_config(args.config)
     subsets=cfg.dataset.active_subsets()
     if not subsets:raise ValueError('Dataset weighting produces an empty dataset')
@@ -37,7 +38,8 @@ def main():
     model=YOLO(args.model)
     if model.task!='segment':raise ValueError('Expected an eye segmentation model')
     files=sorted({p.resolve() for subset in subsets
-                  for p in Path(subset.path).rglob('*') if p.suffix.lower() in {'.png','.jpg','.jpeg','.webp','.bmp'}})
+                  for p in Path(subset.path).rglob('*') if p.suffix.lower() in {'.png','.jpg','.jpeg','.webp','.bmp'}
+                  and not is_keymask(p)})
     with open(args.model,'rb') as f:model_hash=hashlib.file_digest(f,'sha256').hexdigest()
     manifest=dict(model=str(Path(args.model).resolve()),model_sha256=model_hash,
                   ultralytics_version=ultralytics.__version__,classes=model.names,

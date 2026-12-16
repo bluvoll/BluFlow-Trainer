@@ -551,7 +551,7 @@ def evaluate(
         lr_schedule = lr_schedule_preview(flat)
     except (ValueError, TypeError, KeyError, ZeroDivisionError, OverflowError) as exc:
         lr_schedule = dict(points=None, error=str(exc))
-    experiments = show_experimental or any(
+    experiments = show_experimental or flat.get("keymask.mode") in ("positive", "competitive") or any(
         flat.get(k)
         for k in (
             "self_flow.enabled",

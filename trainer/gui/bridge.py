@@ -45,6 +45,7 @@ from ..training.config import (
     PerceptualConfig,
     EyeAdversarialConfig,
     PairedTextureConfig,
+    KeymaskConfig,
     ScheduleConfig,
     TrainConfig,
     load_config,
@@ -71,6 +72,7 @@ SECTIONS: dict[str, type] = {
     "perceptual": PerceptualConfig,
     "adversarial": EyeAdversarialConfig,
     "paired_texture": PairedTextureConfig,
+    "keymask": KeymaskConfig,
     "slider": SliderConfig,
 }
 

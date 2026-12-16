@@ -138,13 +138,13 @@ class LiveMetricsWidget(QtWidgets.QWidget):
 
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(8)
-        # The loss decomposition shares an axis on purpose: total = mse + hf exactly, so seeing the
-        # three together is the only way to read what the hf term is actually contributing.
+        # Plot the weighted terms on the same scale as the combined objective.
         grid.addWidget(self._add_graph("loss", "Loss", "loss", [
             ("Loss", ACCENT, "solid"),
             ("Loss EMA", ACCENT2, "solid"),
             ("MSE", THEME.text_muted, "dash"),
             ("HF", SUCCESS, "dash"),
+            ("Keymask", WARN, "dash"),
         ]), 0, 0)
         grid.addWidget(self._add_graph("lr", "Learning rate", "lr", [
             ("LR", ACCENT, "solid"),
@@ -195,6 +195,11 @@ class LiveMetricsWidget(QtWidgets.QWidget):
         ]
         if "hf" in L:
             parts.insert(3, cell("hf", f"{L['hf']:.4f}"))
+        if "keymask" in L:
+            parts.append(cell("Keymask", f"{L['keymask']:.4g}"))
+            parts.append(cell("Weight", f"{L['km_weight']:.3g}"))
+            parts.append(cell("Matched / skipped", f"{L['km_matched']:.0f} / {L['km_skipped']:.0f}"))
+            parts.append(cell("Margin", f"{L['km_margin']:.3g}"))
         if "ot" in L:
             parts.append(cell("ot", f"{L['ot']:.2f}"))
         memory_parts = []
@@ -246,7 +251,10 @@ class LiveMetricsWidget(QtWidgets.QWidget):
             self._append("loss", "Loss EMA", step, self.loss_ema)
             if "mse" in rec:
                 self._append("loss", "MSE", step, rec["mse"])
+            if "hf" in rec:
                 self._append("loss", "HF", step, rec["hf"])
+            if "keymask" in rec:
+                self._append("loss", "Keymask", step, rec["keymask"])
             self._append("lr", "LR", step, rec["lr"])
             self._append("speed", "s/it", step, rec["sit"])
             for i, p in enumerate(rec["peak"][:2]):

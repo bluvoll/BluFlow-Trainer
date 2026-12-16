@@ -19,7 +19,7 @@ STEP_RE = re.compile(
 
 # Startup summary lines worth surfacing on the metrics tab rather than leaving in the console.
 REPORT_RE = re.compile(
-    r"^(dataset|steps|stage|mode|seed|slider|params|quant|flow|sched|compile|optim|hf loss)\s{2,}"
+    r"^(dataset|steps|stage|mode|seed|slider|params|quant|flow|sched|compile|optim|hf loss|keymask)\s{2,}"
 )
 
 
@@ -50,6 +50,10 @@ def parse_step(text):
     if d["mse"] is not None:
         rec["mse"] = float(d["mse"])
         rec["hf"] = float(d["hf"])
+    for key, value in re.findall(rf"\b(keymask|km_weight|km_matched|km_skipped|km_margin)\s+({NUMBER})", text):
+        rec[key] = float(value)
+    if "keymask" in rec and "mse" not in rec:
+        rec["mse"] = rec["loss"] - rec["keymask"]
     if d["ot"] is not None:
         rec["ot"] = float(d["ot"])
     if d["eta"] is not None:
@@ -66,7 +70,7 @@ def compact_records(records, limit=60000):
     for start in range(0, len(records), stride):
         block = records[start : start + stride]
         indices = {0, len(block) - 1}
-        for key in ("loss", "ema", "mse", "hf", "lr", "sit", "peak0", "peak1"):
+        for key in ("loss", "ema", "mse", "hf", "keymask", "lr", "sit", "peak0", "peak1"):
             values = []
             for index, record in enumerate(block):
                 value = (

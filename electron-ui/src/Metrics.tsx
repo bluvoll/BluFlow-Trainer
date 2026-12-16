@@ -16,6 +16,7 @@ const LOSS: Series = [
   ['Loss EMA', (r) => r.ema],
   ['MSE', (r) => r.mse],
   ['HF', (r) => r.hf],
+  ['Keymask', (r) => r.keymask],
 ];
 const LR: Series = [['LR', (r) => r.lr]],
   SPEED: Series = [['s/it', (r) => r.sit]];
@@ -89,6 +90,25 @@ export function MetricsView({
                   <span>
                     HF <b>{latest.hf.toPrecision(4)}</b>
                   </span>
+                )}
+                {latest.keymask !== undefined && (
+                  <>
+                    <span>
+                      Keymask <b>{latest.keymask.toPrecision(4)}</b>
+                    </span>
+                    <span>
+                      Weight <b>{latest.km_weight}</b>
+                    </span>
+                    <span>
+                      Matched / skipped{' '}
+                      <b>
+                        {latest.km_matched} / {latest.km_skipped}
+                      </b>
+                    </span>
+                    <span>
+                      Margin <b>{latest.km_margin}</b>
+                    </span>
+                  </>
                 )}
                 {latest.ot !== undefined && (
                   <span>

@@ -33,12 +33,13 @@ from ..data.cache import (
     read_image_size,
 )
 from ..data.dataset import IMAGE_EXTENSIONS, DatasetConfig
+from ..data.masks import is_keymask
 
 
 def _images(root: Path) -> list[Path]:
     return sorted(
         p for p in root.iterdir()
-        if p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.endswith(CACHE_SUFFIX)
+        if p.suffix.lower() in IMAGE_EXTENSIONS and not is_keymask(p) and not p.name.endswith(CACHE_SUFFIX)
     )
 
 

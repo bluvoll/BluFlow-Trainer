@@ -20,6 +20,16 @@ def captions_optional(c: dict) -> bool:
 # Controls that exist but would do nothing in the current combination. Each entry is
 # key -> predicate(flat_config) -> enabled.
 _RULES = {
+    "keymask.mode": lambda c: c.get("keymask.mode") in ("positive", "competitive") or (
+        c.get("train.model_family") in ("auto", "moss_image") and not c.get("slider.enabled")
+    ),
+    **{
+        f"keymask.{field}": lambda c: (
+            c.get("train.model_family") in ("auto", "moss_image") and not c.get("slider.enabled")
+            and c.get("keymask.mode") in ("positive", "competitive")
+        )
+        for field in ("scale", "margin", "blocks", "fade_end")
+    },
     "dataset.mask_path": lambda c: not c.get("dataset.subsets"),
     "dataset.use_masks": _has_mask_folder,
     **{

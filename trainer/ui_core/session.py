@@ -588,6 +588,7 @@ class Session:
         from ..data.cache import CACHE_SUFFIX
         from ..data.caption import CaptionConfig, LEGACY_VARIANTS
         from ..data.dataset import IMAGE_EXTENSIONS
+        from ..data.masks import is_keymask
 
         restored = bridge._restore_imported_caption(flat)
         caption_cfg = CaptionConfig(
@@ -607,6 +608,7 @@ class Session:
                 for p in root.iterdir()
                 if p.is_file()
                 and p.suffix.lower() in IMAGE_EXTENSIONS
+                and not is_keymask(p)
                 and not p.name.endswith(CACHE_SUFFIX)
             )
             missing = []

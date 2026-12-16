@@ -166,4 +166,6 @@ def collate_native(batch):
     }
     if "mask" in batch[0]:
         out["mask"] = [item["mask"].unsqueeze(0) for item in batch]
+    if any("keymasks" in item for item in batch):
+        out["keymasks"] = [item.get("keymasks", {}) for item in batch]
     return out

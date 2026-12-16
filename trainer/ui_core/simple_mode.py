@@ -603,6 +603,8 @@ def detect_expert_settings(flat: dict[str, Any]) -> list[str]:
     )
     if bool(flat.get("dataset.use_masks", True)) and has_mask_path:
         reasons.append("Loss masks (dataset.use_masks / mask_path)")
+    if flat.get("keymask.mode") in ("positive", "competitive"):
+        reasons.append(f"Keymask attention loss (keymask.mode = '{flat['keymask.mode']}')")
     if flat.get("train.pack_mode") == "tokens":
         reasons.append("Token-budget packing (train.pack_mode = 'tokens')")
 

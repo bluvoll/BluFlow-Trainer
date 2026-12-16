@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from safetensors.torch import load_file
 
 from .bucket import BucketManager
-from .masks import center_crop_box
+from .masks import center_crop_box, is_keymask
 
 Image.MAX_IMAGE_PIXELS = None  # dataset images legitimately exceed the decompression-bomb guard
 
@@ -257,7 +257,7 @@ def find_cached_latents(root: str | Path) -> dict[str, list[tuple[Path, tuple[in
     out: dict[str, list[tuple[Path, tuple[int, int]]]] = {}
     for p in sorted(Path(root).glob(f"*{CACHE_SUFFIX}")):
         parsed = parse_cache_filename(p)
-        if parsed:
+        if parsed and not is_keymask(parsed[0] + ".png"):
             stem, bucket = parsed
             out.setdefault(stem, []).append((p, bucket))
     return out
@@ -305,7 +305,7 @@ def audit_cache(root: str | Path, image_extensions: tuple[str, ...]) -> CacheAud
 
     images_by_stem: dict[str, list[Path]] = {}
     for p in sorted(root.iterdir()):
-        if p.is_file() and p.suffix.lower() in image_extensions and not p.name.endswith(CACHE_SUFFIX):
+        if p.is_file() and p.suffix.lower() in image_extensions and not is_keymask(p) and not p.name.endswith(CACHE_SUFFIX):
             images_by_stem.setdefault(p.stem, []).append(p)
     duplicate_stems = {
         stem: [p.name for p in ps] for stem, ps in sorted(images_by_stem.items()) if len(ps) > 1

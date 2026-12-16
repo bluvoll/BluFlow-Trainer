@@ -23,7 +23,7 @@ from torch.utils.data import Dataset, Sampler
 
 from .bucket import BucketManager, verify_max_resolution
 from .caption import JSON_MIXES, CaptionConfig, build_caption, read_caption_files
-from .masks import LATENT_SCALE, find_masks, load_mask, loss_weights
+from .masks import LATENT_SCALE, find_masks, is_keymask, load_mask, loss_weights
 from .texture import TextureConfig, fitting_canvases
 from .cache import (
     CACHE_SUFFIX,
@@ -296,6 +296,7 @@ class ImageEntry:
     # Per-cell loss weights from the painted mask, (1, h/16, w/16) on this entry's bucket. None for
     # an entry without one; it then trains at uniform weight.
     mask: torch.Tensor | None = None
+    keymasks: dict[str, torch.Tensor] | None = None
 
 
 def resume_caption_fields(entry):
@@ -356,7 +357,7 @@ class MageFlowDataset(Dataset):
     """
 
     def __init__(self, config: DatasetConfig, require_cache: bool = True, caption_seed: int = 0,
-                 *, layout_tokenizer_path=None, max_text_tokens=512):
+                 *, layout_tokenizer_path=None, max_text_tokens=512, keymasks=False):
         self.config = config
         self.bucket_managers = config.build_bucket_managers()
         # Back-compat alias: single-tier callers (the cache CLI, older tests) want one manager.
@@ -370,6 +371,7 @@ class MageFlowDataset(Dataset):
         self.max_text_tokens = max_text_tokens
         self.tier_report: TierReport | None = None
         self.masked = config.masked
+        self.keymasks = keymasks
         self._weighted_epoch_counts: dict[int, Counter[int]] = {}
         self._scan()
 
@@ -436,6 +438,9 @@ class MageFlowDataset(Dataset):
                     e.texture_ok = False
             if self.masked and sub.mask_path:
                 self._attach_masks(fresh, Path(sub.mask_path))
+            if self.keymasks:
+                from .keymasks import attach_keymasks
+                attach_keymasks(fresh, root, self.bucket_managers, use_cached=not self.encode_on_the_fly)
             # Per-subset repeats, applied to that subset's slice only. This is the knob that
             # balances a small regularization set against a large training set.
             if self.weighted:
@@ -591,7 +596,7 @@ class MageFlowDataset(Dataset):
             raise FileNotFoundError(f"dataset path not found: {root}")
         source = self.config.source
         if source == "auto":
-            has_images = any(p.suffix.lower() in IMAGE_EXTENSIONS for p in root.iterdir())
+            has_images = any(p.suffix.lower() in IMAGE_EXTENSIONS and not is_keymask(p) for p in root.iterdir())
             source = "images" if has_images else "latents"
         if source not in ("images", "latents", "encode"):
             raise ValueError(f"unknown source mode: {source!r}")
@@ -817,7 +822,7 @@ class MageFlowDataset(Dataset):
     def _scan_images(self, root: Path) -> None:
         files = sorted(
             p for p in root.iterdir()
-            if p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.endswith(".safetensors")
+            if p.suffix.lower() in IMAGE_EXTENSIONS and not is_keymask(p)
         )
         if not files:
             raise ValueError(f"no images found in {root}")
@@ -922,6 +927,8 @@ class MageFlowDataset(Dataset):
         else:
             caption = build_caption(e.tags, e.nl, self.config.caption, rng, e.moss)
         sample = {"caption": caption, "bucket": e.bucket, "path": str(e.path)}
+        if e.keymasks:
+            sample["keymasks"] = e.keymasks
         if self.masked:
             # An entry from an unmasked subset still carries a uniform mask, so every sample of a
             # masked dataset has the key `collate` stacks.
@@ -988,6 +995,8 @@ def collate(batch: list[dict]) -> dict:
     }
     if "mask" in batch[0]:
         out["mask"] = torch.stack([b["mask"] for b in batch])
+    if any("keymasks" in b for b in batch):
+        out["keymasks"] = [b.get("keymasks", {}) for b in batch]
     return out
 
 

@@ -71,11 +71,17 @@ def _rotate(x, rope):
     return x * cos + torch.cat((-b, a), -1) * sin
 
 
-def _attention(q, k, v, rope, heads, packed):
+def _attention(q, k, v, rope, heads, packed, keymask=None):
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
     q = _rotate(q.reshape(shape), rope).transpose(1, 2)
     k = _rotate(k.reshape(shape), rope).transpose(1, 2)
     v = v.reshape(shape).transpose(1, 2)
+    # Score only requested image/phrase pairs before any backend repacks Q/K.
+    aux = keymask(q, k) if keymask is not None else None
+    return _attend_rotated(q, k, v, packed), aux
+
+
+def _attend_rotated(q, k, v, packed):
     lengths, cu, longest, backend = packed
     if cu is not None:
         q = q[0].transpose(0, 1).contiguous().to(v.dtype)
@@ -126,7 +132,7 @@ class _TextBlock(nn.Module):
         q, k, v = self.qkv(self.norm1(x)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj(_attention(q, k, v, rope, self.heads, packed))
+        x = x + self.proj(_attention(q, k, v, rope, self.heads, packed)[0])
         y = self.norm2(x)
         return x + self.ffn_down(_situ(self.ffn_up(y), self.ffn_gate(y)))
 
@@ -156,7 +162,7 @@ class _Block(nn.Module):
         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
 
-    def forward(self, x, rope, modulation, packed):
+    def forward(self, x, rope, modulation, packed, keymask=None):
         dtype = x.dtype
         if isinstance(modulation, tuple):
             mod_c, sid = modulation
@@ -176,7 +182,7 @@ class _Block(nn.Module):
                     q_raw, k_raw, v_raw = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
             q = self.q_norm(q_raw.unflatten(-1, (self.heads, -1))).flatten(2)
             k = self.k_norm(k_raw.unflatten(-1, (self.heads, -1))).flatten(2)
-            attn_out = _attention(q, k, v_raw, rope, self.heads, packed)
+            attn_out, aux = _attention(q, k, v_raw, rope, self.heads, packed, keymask)
             o_out = apply_sm89_frozen_linear(self.proj["o"], attn_out)
             if o_out is None:
                 o_out = self.proj["o"](attn_out)
@@ -186,7 +192,7 @@ class _Block(nn.Module):
                 x, o_out, mod_c, sid,
             )
             if x_out is not None:
-                return x_out
+                return x_out if aux is None else (x_out, aux)
             x = apply_sm89_res_gate(x, o_out, mod_c, sid, 2)
             y = apply_sm89_rmsnorm_adaln(x, self.norm2.weight, mod_c, sid, 3, 4)
             ug_out = apply_sm89_frozen_linear(self.proj["ffn_up_gate"], y)
@@ -197,7 +203,8 @@ class _Block(nn.Module):
             ffn_out = apply_sm89_frozen_linear(self.proj["ffn_down"], s_out)
             if ffn_out is None:
                 ffn_out = self.proj["ffn_down"](s_out)
-            return apply_sm89_res_gate(x, ffn_out, mod_c, sid, 5)
+            x = apply_sm89_res_gate(x, ffn_out, mod_c, sid, 5)
+            return x if aux is None else (x, aux)
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         y = self.norm1(x) * (1 + scale_a) + shift_a
         y = y.to(dtype)
@@ -208,7 +215,7 @@ class _Block(nn.Module):
             q_raw, k_raw, v_raw = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
         q = self.q_norm(q_raw.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k_raw.unflatten(-1, (self.heads, -1))).flatten(2)
-        attn_out = _attention(q, k, v_raw, rope, self.heads, packed)
+        attn_out, aux = _attention(q, k, v_raw, rope, self.heads, packed, keymask)
         o_out = apply_sm89_frozen_linear(self.proj["o"], attn_out)
         if o_out is None:
             o_out = self.proj["o"](attn_out)
@@ -226,7 +233,8 @@ class _Block(nn.Module):
             ffn_out = apply_sm89_frozen_linear(self.proj["ffn_down"], s_out)
             if ffn_out is None:
                 ffn_out = self.proj["ffn_down"](s_out)
-        return x + ffn_out * gate_f
+        x = x + ffn_out * gate_f
+        return x if aux is None else (x, aux)
 
 
 def _checkpointed_block_forward(block, *args):
@@ -405,6 +413,8 @@ class MOSSImage(nn.Module):
         timestep,
         encoder_hidden_states,
         return_dict=False,
+        keymask=None,
+        keymask_blocks=(),
         **kwargs,
     ):
         if kwargs:
@@ -491,14 +501,25 @@ class MOSSImage(nn.Module):
             )
         rope = torch.cat(ropes, 1)
         jp = packed(lengths)
+        auxiliary = []
         for i, block in enumerate(self.layers):
+            supervised = keymask is not None and i in keymask_blocks
             x = self._run(
                 self.block_forward, block, x, rope, modulation, jp,
+                *((keymask,) if supervised else ()),
                 use_checkpoint=(i in self.checkpoint_blocks),
             )
+            if supervised:
+                x, term = x
+                auxiliary.append(term)
         outputs = []
         for i, (part, ni, shape) in enumerate(zip(x.split(lengths, 1), ilens, shapes)):
             y = self.final_norm_video(part[:, :ni])
             y = y * (1 + head[i : i + 1, 1, None]) + head[i : i + 1, 0, None]
             outputs.append(self.final_linear_video(y).transpose(1, 2).reshape(shape))
-        return (outputs if isinstance(hidden_states, list) else torch.cat(outputs),)
+        prediction = outputs if isinstance(hidden_states, list) else torch.cat(outputs)
+        if keymask is not None:
+            if not auxiliary:
+                raise ValueError("No keymask block in this MOSS transformer")
+            return prediction, torch.stack(auxiliary).mean(0)
+        return (prediction,)

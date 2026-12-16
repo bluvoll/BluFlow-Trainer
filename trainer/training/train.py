@@ -465,7 +465,20 @@ class Trainer:
             from ..data.caption import CaptionConfig
             dataset_cfg = replace(dataset_cfg, allow_missing_captions=True, caption=CaptionConfig())
         from ..data.moss_captions import layout_options
-        self.dataset = MageFlowDataset(dataset_cfg, caption_seed=cfg.train.seed, **layout_options(cfg))
+        options = layout_options(cfg)
+        self.keymask_matcher = None
+        if cfg.keymask.enabled:
+            options["keymasks"] = True
+        self.dataset = MageFlowDataset(dataset_cfg, caption_seed=cfg.train.seed, **options)
+        if cfg.keymask.enabled:
+            from ..data.keymasks import PhraseMatcher
+            count = sum(bool(entry.keymasks) for entry in self.dataset.entries)
+            self.accelerator.print(
+                f"keymask  {cfg.keymask.mode}, blocks {cfg.keymask.selected_blocks}, "
+                f"{count}/{len(self.dataset.entries)} entries with spatial targets"
+            )
+            if count:
+                self.keymask_matcher = PhraseMatcher.from_train(cfg.train)
         from ..data.cache_provenance import validate_dataset_caches
         validate_dataset_caches(self.dataset, cfg.train, cfg.dataset.cache_validation)
         from ..data.packed import NativeResolutionBatchSampler, TokenBudgetBatchSampler, collate_native
@@ -586,6 +599,8 @@ class Trainer:
         self.sampling_identity = None
         if not cfg.resolution_schedule.enabled:
             self.sampling_identity = self._compute_sampling_identity()
+        elif cfg.keymask.enabled:
+            self.sampler.identity = self._with_keymask_identity(self.sampler.identity)
 
         # Progress display. The bar is main-process-only: under DDP every rank runs this loop, and
         # N ranks writing \r to the same terminal is unreadable.
@@ -645,7 +660,20 @@ class Trainer:
             max_text_tokens=cfg.train.max_text_tokens,
             curriculum=[asdict(p) for p in cfg.curriculum.phases] if getattr(cfg, "curriculum", None) else [],
         )
-        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=sorted).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps(payload, sort_keys=True, default=sorted).encode()).hexdigest()
+        if getattr(cfg, "keymask", None) and cfg.keymask.enabled:
+            return self._with_keymask_identity(identity)
+        return identity
+
+    def _with_keymask_identity(self, identity):
+        import hashlib
+        config = self.cfg.keymask
+        digest = hashlib.sha256(identity.encode())
+        digest.update(json.dumps((asdict(config), config.selected_blocks), sort_keys=True).encode())
+        for entry in self.dataset.entries:
+            targets = {name: self._mask_fingerprint(mask) for name, mask in (entry.keymasks or {}).items()}
+            digest.update(json.dumps(targets, sort_keys=True).encode())
+        return digest.hexdigest()
 
     def _hf_loss_kwargs(self, channels: int) -> dict:
         kwargs = dict(self.cfg.flow.hf_gate_kwargs())
@@ -1067,6 +1095,42 @@ class Trainer:
         ]
         return torch.cat(out).float()
 
+    def _keymask_forward(self, batch, context, **kwargs):
+        """Use the normal forward on inactive steps and captions without matches."""
+        self._keymask_stats = None
+        matcher = getattr(self, "keymask_matcher", None)
+        if matcher is None:
+            return self.transformer(encoder_hidden_states=context, **kwargs)[0], None
+        from .keymask import prepare_keymask
+        cfg = self.cfg.keymask
+        weight = cfg.weight(self.global_step / max(1, self.total_steps))
+        self._keymask_weight = weight
+        if not weight:
+            return self.transformer(encoder_hidden_states=context, **kwargs)[0], None
+        targets, indices, matched = prepare_keymask(batch, context, matcher, cfg)
+        skipped = sum(map(len, batch.get("keymasks", ()))) - matched
+        if targets is None:
+            self._keymask_stats = (0.0, 0, skipped, 0.0)
+            return self.transformer(encoder_hidden_states=context, **kwargs)[0], None
+        pred, terms = self.transformer(
+            encoder_hidden_states=context, keymask=targets, keymask_blocks=cfg.selected_blocks, **kwargs
+        )
+        # Unmatched examples still count in the batch denominator. Use
+        # the same per-example weight as the accumulator for variable-size packs.
+        if self.cfg.train.pack_resolutions and self.cfg.train.pack_mode == "tokens":
+            if "mask" in batch:
+                weights = torch.stack([m.sum() for m in batch["mask"]]).to(terms)
+            else:
+                weights = terms.new_tensor([x.shape[-2] * x.shape[-1] for x in pred])
+            total = weights.sum()
+            raw = (terms[:, 0] * weights[indices]).sum() / torch.where(total > 0, total, 1.0)
+        else:
+            raw = terms[:, 0].sum() / len(batch["captions"])
+        term = raw * weight
+        counts = terms.new_tensor([sample[-1].shape[1] for sample in targets.samples])
+        self._keymask_stats = (term.detach(), matched, skipped, (terms[:, 1].detach() * counts).sum())
+        return pred, term
+
     def _step(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor | None]:
         if getattr(self, "slider", None) is not None:
             return self._step_slider(batch)
@@ -1088,14 +1152,14 @@ class Trainer:
         self.last_stats = stats
         encoder_hidden_states = self._encode(batch["captions"])
 
-        pred = self.transformer(
+        pred, keymask_loss = self._keymask_forward(
+            batch, encoder_hidden_states,
             hidden_states=noisy.to(self.dtype),
             timestep=self._conditioning_timesteps(timesteps),
-            encoder_hidden_states=encoder_hidden_states,
             return_dict=False,
             **({"second_timestep": second_t.to(self.dtype), "timestep_mask": token_mask}
                if second_t is not None else {}),
-        )[0]
+        )
 
         # (B,1,h,w) -> (B,1,1,h,w) to broadcast over the latent's channel and time axes. Texture
         # batches supervise only a feathered sub-region, and painted dataset masks weight it per
@@ -1111,6 +1175,8 @@ class Trainer:
             )
 
         loss = flow_loss(pred, target, mask=mask)
+        if keymask_loss is not None:
+            loss = loss + keymask_loss
         if self.paired_texture is not None:
             if mask is not None:
                 raise ValueError('Paired texture loss does not support masked batches')
@@ -1120,7 +1186,7 @@ class Trainer:
         if self.hf_patch is None:
             return loss, None
 
-        # Reported separately and already scaled, so the log decomposes as total = mse + hf.
+        # Reported separately and already scaled, like the optional keymask term.
         # The mask goes through here too: weighting unsupervised context by its detail content
         # would put a target back on exactly the region the mask exists to exclude.
         hf = self.cfg.flow.hf_scale * hf_loss(
@@ -1261,11 +1327,12 @@ class Trainer:
             captions.append(sample['caption']); paths.append(sample['path'])
             self.eye_micro += 1
         context = self._encode(captions)
-        predictions = self.transformer(hidden_states=[x.to(self.dtype) for x in noisy],
-            timestep=self._conditioning_timesteps(torch.cat(times)), encoder_hidden_states=context,
+        predictions, keymask_loss = self._keymask_forward(batch, context,
+            hidden_states=[x.to(self.dtype) for x in noisy],
+            timestep=self._conditioning_timesteps(torch.cat(times)),
             **({"second_timestep": torch.cat(second_times).to(self.dtype),
                 "timestep_mask": token_masks} if self.cfg.flow.dual_timestep else {}),
-            **({"keep_fraction": self.keep_fraction} if self.rti_interface is not None else {}))[0]
+            **({"keep_fraction": self.keep_fraction} if self.rti_interface is not None else {}))
         # Painted loss masks, (1,1,h,w) per sample -> (1,1,1,h,w).
         masks = (
             [m.to(device, torch.float32, non_blocking=True).unsqueeze(2) for m in batch["mask"]]
@@ -1330,6 +1397,8 @@ class Trainer:
                 else self.cfg.train.batch_size
             )
             loss = loss + flow_loss(predictions[-1],targets[-1])/denom_batch
+        if keymask_loss is not None:
+            loss = loss + keymask_loss
         self.last_stats = {}
         if self.paired_texture is not None:
             if batch.get('mask') is not None:
@@ -1581,6 +1650,7 @@ class Trainer:
         finite_losses = torch.ones((), dtype=torch.bool, device=acc.device)
         loss_sum = torch.zeros((), device=acc.device, dtype=torch.float64)
         hf_sum = torch.zeros((), device=acc.device, dtype=torch.float64)
+        keymask_sums = hf_sum.new_zeros(4) if getattr(self, "keymask_matcher", None) else None
         hf_present = False
 
         if self.progress_mode == "bar":
@@ -1634,6 +1704,12 @@ class Trainer:
                         else float(step_weight)
                     )
                     loss_sum += loss.detach().to(dtype=torch.float64) * weight_f64
+                    if keymask_sums is not None and self._keymask_stats is not None:
+                        km, matched, skipped, gap_sum = self._keymask_stats
+                        keymask_sums[0] += km * weight_f64
+                        keymask_sums[1] += matched
+                        keymask_sums[2] += skipped
+                        keymask_sums[3] += gap_sum
                     if hf is not None:
                         hf_sum += hf.detach().to(dtype=torch.float64) * weight_f64
                         hf_present = True
@@ -1751,6 +1827,8 @@ class Trainer:
 
                 if zero_weight_update:
                     hf_sum.zero_()
+                    if keymask_sums is not None:
+                        keymask_sums.zero_()
                     hf_present = False
                     local_weight = 0
                     local_images = 0
@@ -1778,10 +1856,16 @@ class Trainer:
                     else loss_sum.new_tensor(float(local_tokens))
                 )
                 totals = torch.stack((loss_sum, weight_t, hf_sum, images_t, tokens_t))
+                if keymask_sums is not None:
+                    totals = torch.cat((totals, keymask_sums))
+                    keymask_sums.zero_()
                 if acc.num_processes > 1:
                     torch.distributed.all_reduce(totals)
                 loss = (totals[0] / totals[1]).float()
                 hf = (totals[2] / totals[1]).float() if hf_present else None
+                if keymask_sums is not None:
+                    self._keymask_totals = (totals[5] / totals[1], totals[6], totals[7],
+                                            totals[8] / totals[6].clamp_min(1))
                 if update_ok:
                     self.total_images_seen += int(round(totals[3].item()))
                     self.total_supervised_tokens += float(totals[4].item())
@@ -1916,8 +2000,13 @@ class Trainer:
             return "/".join(f"{row[column] / 2**30:.2f}" for row in memory) + "GiB"
         mem = (f"peak_alloc {memory_field(0)}  allocated {memory_field(1)}  "
                f"reserved {memory_field(2)}  device_used {memory_field(3)}")
-        # total = mse + hf, so the two printed numbers add up to the first.
+        # Keep the existing loss decomposition independent of keymask guidance.
         parts = f"loss {value:.4f}"
+        keymask_value = 0.0
+        if getattr(self, "_keymask_totals", None) is not None:
+            keymask_value, matched, skipped, gap = torch.stack(self._keymask_totals).tolist()
+            parts += (f"  keymask {keymask_value:.6g}  km_weight {self._keymask_weight:.6g}"
+                      f"  km_matched {matched:.0f}  km_skipped {skipped:.0f}  km_margin {gap:.4g}")
         if 'texture' in getattr(self, 'last_stats', {}):
             parts += f"  texture {self.last_stats['texture']:.5f}"
         if 'd_loss' in getattr(self, 'last_stats', {}):
@@ -1935,7 +2024,7 @@ class Trainer:
             if 'slider_anchor' in self.last_stats:
                 parts += f"  anchor {float(self.last_stats['slider_anchor']):.4f}"
         if hf_value is not None:
-            parts += f" (mse {value - hf_value:.4f} + hf {hf_value:.4f})"
+            parts += f" (mse {value - hf_value - keymask_value:.4f} + hf {hf_value:.4f})"
         if getattr(self, "last_grad_norm", None) is not None:
             grad_norm = self.last_grad_norm.item()
             clip_factor = (min(1.0, self.cfg.optimizer.max_grad_norm / (grad_norm + 1e-6))

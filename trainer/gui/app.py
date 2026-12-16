@@ -1124,7 +1124,7 @@ class TrainingGUI(QtWidgets.QWidget):
                 widget.setEnabled(not has_subsets)
         # Never hide an enabled experiment loaded from a TOML. Visibility is a UI
         # preference; it must not silently mutate or conceal the training config.
-        active_experiment = any(flat.get(k) for k in (
+        active_experiment = flat.get("keymask.mode") in ("positive", "competitive") or any(flat.get(k) for k in (
             "self_flow.enabled", "flow.dual_timestep", "rti.enabled",
             "perceptual.enabled", "adversarial.enabled",
             "train.moss_checkpoint_inside_compile",

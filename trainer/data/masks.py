@@ -33,6 +33,12 @@ MASK_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 LATENT_SCALE = 16
 
 
+def is_keymask(path: str | Path) -> bool:
+    """Reserve these sidecars even when the attention loss is switched off."""
+    name = Path(path).name.lower()
+    return ".keymask." in name and name.endswith(".png")
+
+
 def center_crop_box(resized: tuple[int, int], bucket: tuple[int, int]) -> tuple[int, int, int, int]:
     """The centre crop that takes a `resized` image onto its `bucket`, as (l, t, r, b)."""
     left = (resized[0] - bucket[0]) // 2
@@ -51,7 +57,7 @@ def find_masks(root: str | Path) -> dict[str, Path]:
         raise FileNotFoundError(f"mask folder not found: {root}")
     found: dict[str, Path] = {}
     for p in sorted(root.iterdir()):
-        if not p.is_file() or p.suffix.lower() not in MASK_EXTENSIONS:
+        if not p.is_file() or p.suffix.lower() not in MASK_EXTENSIONS or is_keymask(p):
             continue
         if p.stem in found:
             raise ValueError(f"{root}: two masks share the stem {p.stem!r} "
@@ -126,6 +132,7 @@ def load_mask(
     bucket: tuple[int, int],
     resized: tuple[int, int],
     *,
+    crop: tuple[int, int, int, int] | None = None,
     dilate_px: int = 0,
     feather_px: float = 0.0,
 ) -> torch.Tensor:
@@ -141,7 +148,12 @@ def load_mask(
             f"{path}: mask is {mask.width}x{mask.height} but its image is {w}x{h}. A mask must be "
             f"the image's own frame (same aspect ratio) to be cropped like it."
         )
-    mask = mask.resize(resized, Image.BILINEAR).crop(center_crop_box(resized, bucket))
+    if crop is None:
+        crop = center_crop_box(resized, bucket)
+    l, t, r, b = crop
+    if (r - l, b - t) != bucket or not (0 <= l < r <= resized[0] and 0 <= t < b <= resized[1]):
+        raise ValueError(f"{path}: invalid mask crop {crop} for {resized} and bucket {bucket}")
+    mask = mask.resize(resized, Image.BILINEAR).crop(crop)
     array = np.clip(np.asarray(mask, dtype=np.float32), 0.0, 1.0)
     array = feather_mask(grow_mask(array, dilate_px), feather_px)
     bw, bh = bucket

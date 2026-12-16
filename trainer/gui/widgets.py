@@ -932,6 +932,7 @@ class CustomFolderDialog(QtWidgets.QDialog):
         self.status_label.setText("Scanning...")
         QtWidgets.QApplication.processEvents()
 
+        from ..data.masks import is_keymask
         img_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff'}
         try:
             entries = [e for e in os.scandir(path) if e.is_dir()]
@@ -941,7 +942,8 @@ class CustomFolderDialog(QtWidgets.QDialog):
                 self.table.setItem(row, 0, QtWidgets.QTableWidgetItem(self.icon_provider.icon(info), entry.name))
                 try:
                     count = sum(1 for f in os.scandir(entry.path)
-                                if f.is_file() and os.path.splitext(f.name)[1].lower() in img_exts)
+                                if f.is_file() and os.path.splitext(f.name)[1].lower() in img_exts
+                                and not is_keymask(f.name))
                     ci = NumericTableWidgetItem(str(count))
                     ci.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                     ci.setForeground(QtGui.QColor(ACCENT2 if count > 0 else TEXT_SEC))

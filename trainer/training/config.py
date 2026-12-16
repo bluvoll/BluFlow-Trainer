@@ -24,6 +24,7 @@ from .slider import SliderConfig, validate_slider_options
 from .perceptual import PerceptualConfig
 from .eye_adversarial import EyeAdversarialConfig
 from .paired_texture import PairedTextureConfig
+from .keymask import KeymaskConfig
 from .quant import QuantConfig
 from ..modeling.region_tokens import BudgetSchedule
 from .optimizer_specs import OPTIMIZERS
@@ -433,6 +434,7 @@ class Config:
     perceptual: PerceptualConfig = field(default_factory=PerceptualConfig)
     adversarial: EyeAdversarialConfig = field(default_factory=EyeAdversarialConfig)
     paired_texture: PairedTextureConfig = field(default_factory=PairedTextureConfig)
+    keymask: KeymaskConfig = field(default_factory=KeymaskConfig)
     slider: SliderConfig = field(default_factory=SliderConfig)
     # `[[curriculum]]` -- an array of tables, so it is built by hand in `load_config` rather than
     # through `_SECTIONS`. Empty by default; an empty curriculum is exactly today's behaviour.
@@ -462,6 +464,7 @@ _SECTIONS = {
     "perceptual": PerceptualConfig,
     "adversarial": EyeAdversarialConfig,
     "paired_texture": PairedTextureConfig,
+    "keymask": KeymaskConfig,
     "slider": SliderConfig,
 }
 
@@ -509,6 +512,8 @@ def validate_model_options(cfg):
         raise ValueError('Eye adversarial experiment requires dedicated eye examples and perceptual.weight=0 (LPIPS off)')
     from ..modeling.loader import resolve_model_family
     cfg.train.model_family = resolve_model_family(cfg.train.model_path, cfg.train.model_family)
+    if cfg.keymask.enabled and (cfg.train.model_family != "moss_image" or cfg.slider.enabled):
+        raise ValueError("Keymask attention loss requires MOSS image training without sliders")
     if cfg.dataset.caption.uses_moss and cfg.train.model_family != "moss_image":
         raise ValueError("MOSS sidecar caption variants require a MOSS-Image model")
     if cfg.block_lr.enabled and (cfg.train.model_family != 'moss_image' or not (

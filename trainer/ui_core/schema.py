@@ -52,6 +52,32 @@ SPEC: dict[str, Spec] = {
         "Exponent on the high-noise SNR ratio. Leaves the ordinary flow loss unchanged.",
         lambda: F.FloatEditor(1e-6, 100, step=0.1, decimals=6),
     ),
+    "keymask.mode": _spec(
+        "Keymask attention loss",
+        "MOSS only. Put image.keymask.red hair.png beside image.jpg. Positive boosts the phrase "
+        "inside its mask. Competitive also discourages it outside. Both use the final caption.",
+        lambda: F.ChoiceEditor(["off", "positive", "competitive"]),
+    ),
+    "keymask.scale": _spec(
+        "Peak weight",
+        "Maximum multiplier for the auxiliary attention loss. Zero disables it.",
+        lambda: F.FloatEditor(0, 100, step=0.001, decimals=8),
+    ),
+    "keymask.margin": _spec(
+        "Attention margin",
+        "Stop guiding a phrase when its regional score exceeds the reference by this many spatial standard deviations.",
+        lambda: F.FloatEditor(0, 100, step=0.1, decimals=4),
+    ),
+    "keymask.blocks": _spec(
+        "Joint blocks",
+        "Zero-based MOSS block indices. Leave blank for the profiled blocks 21, 28 and 31.",
+        lambda: F.IntListEditor("21, 28, 31 (default)"),
+    ),
+    "keymask.fade_end": _spec(
+        "Fade end fraction",
+        "Fraction of optimizer steps when guidance reaches zero. 0.6 ends guidance at 60% of training.",
+        lambda: F.FloatEditor(0.0001, 1, step=0.05, decimals=4),
+    ),
     "paired_texture.scale": _spec(
         "Paired texture loss scale",
         "Experimental latent patch-distribution loss. Zero disables all work; no decoder or extra model forward.",
@@ -1827,6 +1853,10 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                     "flow.hf_high_noise_min_weight",
                     "flow.hf_high_noise_power",
                 ],
+            ),
+            (
+                "Experimental Keymask Attention Loss",
+                ["keymask.mode", "keymask.scale", "keymask.margin", "keymask.blocks", "keymask.fade_end"],
             ),
             (
                 "Experimental MOSS checkpointing",

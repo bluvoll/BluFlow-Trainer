@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from dataclasses import dataclass
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -183,15 +184,17 @@ def test_token_budget_sampler_packs_balances_and_preserves_every_sample():
 
 
 def test_moss_token_packing_config_roundtrip_rules_and_per_token_loss(tmp_path):
+    backend = "flash_attn_2" if sys.platform == "win32" else "torch_varlen"
     p = tmp_path / "moss_pack.toml"
     flat = bridge.defaults() | {
         "dataset.path": "/images",
         "dataset.resolutions": [512, 1024, 1280],
         "train.model_family": "moss_image",
-        "train.attention_backend": "torch_varlen",
+        "train.attention_backend": backend,
         "train.pack_resolutions": True,
         "train.pack_mode": "tokens",
         "train.pack_token_budget": 8576,
+        "keymask.mode": "positive",
         "flow.timestep_sample_method": "moss",
         "flow.shift": 1.0,
         "flow.res_shift": True,
@@ -201,6 +204,7 @@ def test_moss_token_packing_config_roundtrip_rules_and_per_token_loss(tmp_path):
     assert cfg.train.pack_resolutions is True
     assert cfg.train.pack_mode == "tokens"
     assert cfg.train.pack_token_budget == 8576
+    assert cfg.keymask.mode == "positive"
     assert cfg.flow.res_shift is True
 
     ev = evaluate(flat)
@@ -217,13 +221,13 @@ def test_moss_token_packing_config_roundtrip_rules_and_per_token_loss(tmp_path):
     # Staged resolution rejects pack_mode='tokens'.
     staged_bad = tmp_path / "staged_bad.toml"
     staged_bad.write_text(
-        """
+        f"""
 [train]
 model_family = "moss_image"
-attention_backend = "torch_varlen"
+attention_backend = "{backend}"
 pack_resolutions = true
 pack_mode = "tokens"
-batch_size = { 512 = 4, 1024 = 2 }
+batch_size = {{ 512 = 4, 1024 = 2 }}
 max_steps = 20
 [dataset]
 path = "/images"
