@@ -32,6 +32,7 @@ from ..data.cache import (
     check_duplicate_image_stems,
     read_image_size,
 )
+from ..data.caption import has_caption_file, nl_caption_path
 from ..data.dataset import IMAGE_EXTENSIONS, DatasetConfig
 from ..data.masks import is_keymask
 
@@ -81,6 +82,8 @@ def config_cache_commands(args):
                 command.append("--" + flag.replace("_", "-"))
         if args.allow_missing_captions or captions_optional(cfg):
             command.append("--allow-missing-captions")
+        if cfg.dataset.caption.allows_nl_only:
+            command.append("--allow-nl-only")
         commands.append(command)
     return commands
 
@@ -181,11 +184,15 @@ def cmd_cache(args) -> int:
     if len(counts) > 12:
         print(f"  ... {len(counts) - 12} more")
 
-    missing_caption = [p.name for p in files if not p.with_suffix(".txt").exists()]
+    allow_nl_only = getattr(args, "allow_nl_only", False)
+    missing_caption = [p.name for p in files if not has_caption_file(p, allow_nl_only=allow_nl_only)]
     if missing_caption and not args.allow_missing_captions:
         print(f"\n{len(missing_caption)} images have no .txt caption "
               f"(e.g. {missing_caption[:3]}). Stopping, since a missing caption is usually a "
               f"mistake.")
+        if not allow_nl_only and any(nl_caption_path(root / name) for name in missing_caption):
+            print("Found _nl.txt or .nl.txt prose. Select NL caption mode to train on prose alone. "
+                  "A tags-only draw needs a matching <stem>.txt file.")
         print("Re-run with --allow-missing-captions (GUI: Dataset > Allow missing captions, or "
               "dataset.allow_missing_captions = true) to cache them anyway; they then train with "
               "an empty caption.")
@@ -308,7 +315,7 @@ def _report_size_distribution(root: Path, steps: int) -> None:
 
 def cmd_audit(args) -> int:
     root = Path(args.path)
-    report = audit_cache(root, IMAGE_EXTENSIONS)
+    report = audit_cache(root, IMAGE_EXTENSIONS, allow_nl_only=args.allow_nl_only)
 
     print(f"\n{root}")
     print(f"  trainable (cache + caption)  {len(report.trainable)}")
@@ -406,6 +413,10 @@ def main() -> int:
     a.add_argument("path")
     a.add_argument("--bucket-reso-steps", type=int, default=64)
     a.set_defaults(func=cmd_audit)
+
+    for parser in (c, a):
+        parser.add_argument("--allow-nl-only", action="store_true",
+                            help="accept _nl.txt or .nl.txt alone for natural-language training")
 
     args = ap.parse_args()
     return args.func(args)

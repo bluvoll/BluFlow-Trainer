@@ -608,8 +608,15 @@ A single dataset folder or multiple subsets can supply images and captions.
 Adding subset rows in the GUI disables the main folder and repeat count;
 subsets replace that source. Each subset can have its own repeat count.
 
-For MOSS, choose the caption sources in **Dataset → Caption mode**. **Mixed
-(tags + NL)** uses the tag file and optional `_nl.txt`. **Tags + JSON captions**
+For `photo.png`, put tags in `photo.txt`. **NL** and **Mixed (tags + NL)** look for
+`photo_nl.txt` first, then `photo.nl.txt`. If neither exists, they use the tags.
+**NL** accepts either prose file on its own. The default **Mixed** weights draw
+tags alone 50% of the time, prose alone 10%, tags then prose 20%, and prose then
+tags 20%. Keep `photo.txt` whenever the tags-only weight is positive.
+The desktop apps and `cache-config` pick this up from **Dataset → Caption mode**.
+For standalone `cache` or `audit` commands, use `--allow-nl-only` to accept prose alone.
+
+For MOSS, **Tags + JSON captions**
 uses tags and the short, medium, or long prose in `<stem>_moss.json`. **Tags +
 JSON captions + bounding boxes** also offers two layout weights. Each layout
 draw supplies a complete JSON prompt with the chosen scene summary and the

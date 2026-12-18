@@ -567,6 +567,7 @@ class Session:
                     model_family=flat.get("train.model_family") or "auto",
                     cache_validation=flat.get("dataset.cache_validation") or "warn",
                     allow_missing_captions=captions_optional(flat),
+                    allow_nl_only=bridge.caption_config(flat).allows_nl_only,
                     dry_run=dry,
                 )
             )
@@ -586,18 +587,12 @@ class Session:
         if flat.get("dataset.source") != "encode" or captions_optional(flat):
             return
         from ..data.cache import CACHE_SUFFIX
-        from ..data.caption import CaptionConfig, LEGACY_VARIANTS
+        from ..data.caption import has_caption_file, nl_caption_path
         from ..data.dataset import IMAGE_EXTENSIONS
         from ..data.masks import is_keymask
 
-        restored = bridge._restore_imported_caption(flat)
-        caption_cfg = CaptionConfig(
-            caption_mode=restored.get("dataset.caption.caption_mode") or "tags",
-            mixed_weights=restored.get("dataset.caption.mixed_weights"),
-        )
-        uses_legacy_nl = any(
-            caption_cfg.uses(v) for v in LEGACY_VARIANTS if v != "tags"
-        )
+        caption_cfg = bridge.caption_config(flat)
+        allow_nl_only = caption_cfg.allows_nl_only
         missing_by_dir = []
         for path_str in self._paths(flat):
             root = Path(path_str)
@@ -613,19 +608,16 @@ class Session:
             )
             missing = []
             for p in images:
-                has_txt = p.with_suffix(".txt").is_file()
-                if has_txt:
+                if has_caption_file(p, allow_nl_only=allow_nl_only):
                     continue
-                has_nl = p.with_name(p.stem + "_nl.txt").is_file()
-                has_moss = p.with_name(p.stem + "_moss.json").is_file()
-                if caption_cfg.uses("tags"):
-                    ok = False
-                elif caption_cfg.uses_moss:
-                    ok = has_moss and (not uses_legacy_nl or has_nl)
-                else:
-                    ok = has_nl
-                if not ok:
-                    missing.append(p.name)
+                if (
+                    caption_cfg.uses_moss
+                    and not caption_cfg.uses("tags")
+                    and p.with_name(p.stem + "_moss.json").is_file()
+                    and (not caption_cfg.uses_nl or nl_caption_path(p) is not None)
+                ):
+                    continue
+                missing.append(p.name)
             if missing:
                 missing_by_dir.append((root, missing))
         if missing_by_dir:
@@ -698,7 +690,11 @@ class Session:
         elif action == "audit":
             jobs = [
                 Job(
-                    audit_launch(p, flat.get("dataset.bucket_reso_steps") or 64),
+                    audit_launch(
+                        p,
+                        flat.get("dataset.bucket_reso_steps") or 64,
+                        allow_nl_only=bridge.caption_config(flat).allows_nl_only,
+                    ),
                     on_failure="continue",
                 )
                 for p in self._paths(flat)

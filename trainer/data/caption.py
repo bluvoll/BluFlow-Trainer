@@ -1,8 +1,8 @@
 """Caption construction: tag shuffling, dropout, and tags/NL mixing.
 
 Ported from diffusion-pipe (models/trainer.py:72-520), which is the best-developed part of that
-trainer. Both target datasets use the same layout: `<stem>.txt` holds comma-separated tags and
-`<stem>_nl.txt` an optional natural-language description.
+trainer. `<stem>.txt` holds comma-separated tags. Natural-language descriptions use
+`<stem>_nl.txt` or `<stem>.nl.txt`.
 
 Live augmentation requires encoding each caption. Persistent caption-variation caching instead
 precomputes a finite sequence of augmented captions, preserving duplicate slots while sharing
@@ -109,6 +109,15 @@ class CaptionConfig:
     @property
     def uses_moss(self):
         return any(self.uses(k) for k in MOSS_FALLBACK)
+
+    @property
+    def uses_nl(self):
+        return any(self.uses(k) for k in LEGACY_VARIANTS if k != "tags")
+
+    @property
+    def allows_nl_only(self):
+        """Every active format can use prose alone, including tags+NL with no tags."""
+        return self.uses_nl and not self.uses("tags") and not self.uses_moss
 
     @property
     def layout_variants(self):
@@ -289,12 +298,29 @@ def build_caption(
     raise AssertionError(f"unreachable variant {variant}")
 
 
-def read_caption_files(image_path: str | Path, *, read_nl=True) -> tuple[str, str | None]:
-    """`<stem>.txt` -> tags, `<stem>_nl.txt` -> NL caption (None if absent)."""
+def nl_caption_path(image_path: Path, *, include_dotted: bool = True) -> Path | None:
+    """Prefer the original spelling when both NL sidecars exist."""
+    suffixes = ("_nl.txt", ".nl.txt") if include_dotted else ("_nl.txt",)
+    for suffix in suffixes:
+        path = image_path.with_name(image_path.stem + suffix)
+        if path.is_file():
+            return path
+    return None
+
+
+def has_caption_file(image_path: Path, *, allow_nl_only: bool = False) -> bool:
+    """Accept tags as the fallback for missing NL, but never draw tags from prose."""
+    return image_path.with_suffix(".txt").is_file() or (
+        allow_nl_only and nl_caption_path(image_path) is not None
+    )
+
+
+def read_caption_files(image_path: str | Path, *, read_nl=True, include_dotted=True) -> tuple[str, str | None]:
+    """Return tags and the first matching NL caption, if present."""
     p = Path(image_path)
     tags_path = p.with_suffix(".txt")
-    nl_path = p.with_name(p.stem + "_nl.txt")
+    nl_path = nl_caption_path(p, include_dotted=include_dotted) if read_nl else None
 
-    tags = tags_path.read_text(encoding="utf-8").strip() if tags_path.exists() else ""
-    nl = nl_path.read_text(encoding="utf-8").strip() if read_nl and nl_path.exists() else None
+    tags = tags_path.read_text(encoding="utf-8").strip() if tags_path.is_file() else ""
+    nl = nl_path.read_text(encoding="utf-8").strip() if nl_path else None
     return tags, nl

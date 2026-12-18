@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 from safetensors.torch import load_file
 
 from .bucket import BucketManager
+from .caption import has_caption_file
 from .masks import center_crop_box, is_keymask
 
 Image.MAX_IMAGE_PIXELS = None  # dataset images legitimately exceed the decompression-bomb guard
@@ -291,7 +292,7 @@ class CacheAudit:
         )
 
 
-def audit_cache(root: str | Path, image_extensions: tuple[str, ...]) -> CacheAudit:
+def audit_cache(root: str | Path, image_extensions: tuple[str, ...], *, allow_nl_only: bool = False) -> CacheAudit:
     """Check a directory before its images get deleted.
 
     Deleting source images is irreversible, so this verifies every cache file is non-empty,
@@ -369,7 +370,7 @@ def audit_cache(root: str | Path, image_extensions: tuple[str, ...]) -> CacheAud
 
         if stem_ok:
             valid_stems.add(stem)
-        if not (root / f"{stem}.txt").exists():
+        if not has_caption_file(root / f"{stem}.txt", allow_nl_only=allow_nl_only):
             missing_caption.append(stem)
         elif stem_ok:
             trainable.append(stem)

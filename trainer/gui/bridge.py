@@ -290,6 +290,12 @@ def _restore_imported_caption(flat: dict) -> dict:
     return flat
 
 
+def caption_config(flat: dict) -> CaptionConfig:
+    """Resolve the caption formats used by dataset checks, including imported recipes."""
+    restored = _restore_imported_caption(flat)
+    return CaptionConfig(caption_mode=restored.get(_MODE) or "tags", mixed_weights=restored.get(_WEIGHTS))
+
+
 def nest(flat: dict) -> dict:
     """{dotted key: value} -> nested TOML dict. Keys mapped to None are dropped, which is how the
     GUI spells "leave this unset" for the `int | None` and `float | None` fields."""

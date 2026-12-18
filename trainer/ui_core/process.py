@@ -168,6 +168,7 @@ def cache_launch(
     model_family: str = "auto",
     cache_validation: str = "warn",
     allow_missing_captions: bool = False,
+    allow_nl_only: bool = False,
 ) -> Launch:
     argv = [
         _python(),
@@ -208,6 +209,8 @@ def cache_launch(
         argv.append("--dry-run")
     if allow_missing_captions:
         argv.append("--allow-missing-captions")
+    if allow_nl_only:
+        argv.append("--allow-nl-only")
     tiers = "/".join(str(r) for r in resolutions)
     return Launch(
         argv,
@@ -229,7 +232,7 @@ def concat_launch(output: str | Path, parents: list[tuple[str, float]]) -> Launc
     return Launch(argv, f"concat {len(parents)} LoRA(s)", is_training=False)
 
 
-def audit_launch(dataset_path: str, bucket_reso_steps: int) -> Launch:
+def audit_launch(dataset_path: str, bucket_reso_steps: int, *, allow_nl_only: bool = False) -> Launch:
     """Reports the source-size distribution and proposes a resolution ladder. Reads nothing but
     image headers, so it needs no GPU and no model."""
     return Launch(
@@ -242,6 +245,7 @@ def audit_launch(dataset_path: str, bucket_reso_steps: int) -> Launch:
             dataset_path,
             "--bucket-reso-steps",
             str(bucket_reso_steps),
+            *(["--allow-nl-only"] if allow_nl_only else []),
         ],
         "audit dataset",
         is_training=False,

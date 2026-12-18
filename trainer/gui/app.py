@@ -1586,6 +1586,7 @@ class TrainingGUI(QtWidgets.QWidget):
             upscale=not flat.get("dataset.bucket_no_upscale", True),
             multires_training=bool(flat.get("dataset.multires_training")),
             allow_missing_captions=_captions_optional(flat),
+            allow_nl_only=bridge.caption_config(flat).allows_nl_only,
             gpus=self.gpu_arg(),
             devices=devices,
         )) for pth in self._dataset_paths(flat)]
@@ -1703,6 +1704,7 @@ class TrainingGUI(QtWidgets.QWidget):
             upscale=not c.get("dataset.bucket_no_upscale", True),
             multires_training=bool(c.get("dataset.multires_training")),
             allow_missing_captions=_captions_optional(c),
+            allow_nl_only=bridge.caption_config(c).allows_nl_only,
             dry_run=dry, gpus=self.gpu_arg(), devices=devices,
         ) for p in paths], "Caching")
 
@@ -1713,7 +1715,8 @@ class TrainingGUI(QtWidgets.QWidget):
             self.log("Nothing to audit -- choose an active dataset folder. Zero repeats or a zero target disables a folder.")
             return
         steps = c.get("dataset.bucket_reso_steps") or 64
-        self._run_each([audit_launch(p, steps) for p in paths], "Auditing")
+        allow_nl_only = bridge.caption_config(c).allows_nl_only
+        self._run_each([audit_launch(p, steps, allow_nl_only=allow_nl_only) for p in paths], "Auditing")
 
     def closeEvent(self, event):
         if self.runner is not None and self.runner.isRunning():

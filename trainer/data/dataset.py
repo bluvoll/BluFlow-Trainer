@@ -22,7 +22,7 @@ import torch
 from torch.utils.data import Dataset, Sampler
 
 from .bucket import BucketManager, verify_max_resolution
-from .caption import JSON_MIXES, CaptionConfig, build_caption, read_caption_files
+from .caption import JSON_MIXES, CaptionConfig, build_caption, has_caption_file, read_caption_files
 from .masks import LATENT_SCALE, find_masks, is_keymask, load_mask, loss_weights
 from .texture import TextureConfig, fitting_canvases
 from .cache import (
@@ -138,7 +138,7 @@ class DatasetConfig:
     mask_feather_px: float = 0.0
 
     # Train from cached latents alone, with the source images deleted. A sample is then
-    # `<stem>_WWWWxHHHH_trainer.safetensors` + `<stem>.txt` (+ optional `<stem>_nl.txt`); buckets
+    # `<stem>_WWWWxHHHH_trainer.safetensors` plus the same caption files as an image. Buckets
     # come from the cache filenames rather than from measuring images. "auto" uses latents-only
     # when the directory contains caches but no images, so a run keeps working after a cleanup.
     # "encode" is the odd one out: it buckets from images exactly like "images", but yields *pixels*
@@ -148,7 +148,7 @@ class DatasetConfig:
     # resident in VRAM, to reproduce a tensor that never changes.
     cache_validation: str = "warn"  # warn permits legacy caches; strict requires provenance; off bypasses
     source: str = "auto"  # "images" | "latents" | "encode" | "auto"
-    # Images without `<stem>.txt` train with an empty caption (the unconditional prompt). Off by
+    # Images without a usable caption train with an empty caption (the unconditional prompt). Off by
     # default because a missing caption is usually a mistake: latent caching then stops and lists
     # them, and latents-only mode refuses them. Slider training ignores captions, so it implies this.
     allow_missing_captions: bool = False
@@ -365,6 +365,7 @@ class MageFlowDataset(Dataset):
         self.entries: list[ImageEntry] = []
         self.require_cache = require_cache
         self._require_captions = bool(require_cache) and not config.allow_missing_captions
+        self._allow_nl_only = config.caption.allows_nl_only
         self.caption_seed = caption_seed
         self.texture_cfg = config.texture
         self.layout_tokenizer_path = layout_tokenizer_path
@@ -602,6 +603,12 @@ class MageFlowDataset(Dataset):
             raise ValueError(f"unknown source mode: {source!r}")
         return source
 
+    def _read_captions(self, path: Path) -> tuple[str, str | None]:
+        mode = self.config.caption.caption_mode
+        # Tags-only runs historically include _nl.txt in their cache and resume fingerprints.
+        # Keep those identities stable even if the folder also contains .nl.txt files.
+        return read_caption_files(path, read_nl=mode not in JSON_MIXES, include_dotted=mode != "tags")
+
     def _scan_latents(self, root: Path) -> None:
         """Build entries from cached latents; source images need not exist.
 
@@ -631,7 +638,9 @@ class MageFlowDataset(Dataset):
 
         for stem, variants in sorted(cached.items()):
             caption_path = root / f"{stem}.txt"
-            if not caption_path.exists() and not self.config.allow_missing_captions:
+            if not self.config.allow_missing_captions and not has_caption_file(
+                caption_path, allow_nl_only=self._allow_nl_only
+            ):
                 skipped.append(stem)
                 continue
 
@@ -692,7 +701,7 @@ class MageFlowDataset(Dataset):
                 for b in sorted(expected - set(by_bucket)):
                     missing.append(f"{stem} @ {b[0]}x{b[1]}")
 
-            tags, nl = read_caption_files(caption_path, read_nl=self.config.caption.caption_mode not in JSON_MIXES)
+            tags, nl = self._read_captions(caption_path)
             for tier, bucket in wanted_pairs:
                 p = by_bucket.get(bucket)
                 if p is None:
@@ -843,7 +852,9 @@ class MageFlowDataset(Dataset):
                 dropped.append(p.name)
                 continue
 
-            if not p.with_suffix(".txt").exists() and not self.config.allow_missing_captions:
+            if not self.config.allow_missing_captions and not has_caption_file(
+                p, allow_nl_only=self._allow_nl_only
+            ):
                 missing_captions.append(p.name)
 
             for t in self._collapsed_tiers(w, h):
@@ -855,7 +866,7 @@ class MageFlowDataset(Dataset):
                     missing_cache.append((p.name, bucket))
                     continue
                 if tags is None:
-                    tags, nl = read_caption_files(p, read_nl=self.config.caption.caption_mode not in JSON_MIXES)
+                    tags, nl = self._read_captions(p)
                 per_tier[tier] += 1
                 self.entries.append(
                     ImageEntry(

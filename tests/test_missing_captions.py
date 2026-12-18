@@ -11,7 +11,8 @@ import pytest
 import toml
 import torch
 
-from trainer.data.dataset import DatasetConfig, MageFlowDataset
+from trainer.data.caption import CaptionConfig, read_caption_files
+from trainer.data.dataset import IMAGE_EXTENSIONS, DatasetConfig, MageFlowDataset
 from trainer.training.config import load_config
 
 
@@ -55,6 +56,93 @@ def _cache_cli(monkeypatch, *argv):
 def test_config_default_is_off(tmp_path):
     assert load_config(_config(tmp_path)).dataset.allow_missing_captions is False
     assert load_config(_config(tmp_path, {"allow_missing_captions": True})).dataset.allow_missing_captions
+
+
+@pytest.mark.parametrize("suffix", ["_nl.txt", ".nl.txt"])
+@pytest.mark.parametrize("source", ["encode", "images", "latents"])
+def test_nl_sidecar_without_tags_is_a_training_caption(tmp_path, source, suffix):
+    from safetensors.torch import save_file
+
+    from trainer.data.cache import audit_cache
+
+    if source != "latents":
+        _images(tmp_path, captioned=(), uncaptioned=("photo.v2",))
+    if source != "encode":
+        save_file({"latents": torch.zeros(128, 1, 32, 32)}, str(tmp_path / "photo.v2_0512x0512_trainer.safetensors"),
+                  metadata={"original_size": "512x512"})
+    (tmp_path / f"photo.v2{suffix}").write_text("A red kite.", encoding="utf-8")
+    cfg = DatasetConfig(path=str(tmp_path), resolution=512, source=source, caption=CaptionConfig(caption_mode="nl"))
+    ds = MageFlowDataset(cfg)
+    assert ds[0]["caption"] == "A red kite."
+    assert ds.entries[0].tags == ""
+    if source == "latents":
+        assert audit_cache(tmp_path, IMAGE_EXTENSIONS).missing_caption == ["photo.v2"]
+        assert audit_cache(tmp_path, IMAGE_EXTENSIONS, allow_nl_only=True).trainable == ["photo.v2"]
+
+
+def test_mixed_caption_file_priority_and_fallback(tmp_path):
+    _images(tmp_path, captioned=("a",), uncaptioned=())
+    (tmp_path / "a.other.txt").write_text("Unrelated text.", encoding="utf-8")
+    cfg = DatasetConfig(path=str(tmp_path), resolution=512, source="encode",
+                        caption=CaptionConfig(caption_mode="mixed", mixed_weights={"tags_nl": 100}))
+    assert MageFlowDataset(cfg)[0]["caption"] == "a tag"
+    (tmp_path / "a.nl.txt").write_text("A red kite.", encoding="utf-8")
+    assert MageFlowDataset(cfg)[0]["caption"] == "a tag. A red kite."
+    cfg.caption = CaptionConfig(caption_mode="mixed", mixed_weights={"nl_tags": 100})
+    assert MageFlowDataset(cfg)[0]["caption"] == "A red kite. a tag"
+    (tmp_path / "a_nl.txt").write_text("Original.", encoding="utf-8")
+    assert MageFlowDataset(cfg)[0]["caption"] == "Original. a tag"
+    assert read_caption_files(tmp_path / "a.png", read_nl=False) == ("a tag", None)
+
+
+def test_tags_ignore_dotted_prose_and_keep_existing_cache_identity(tmp_path):
+    _images(tmp_path, captioned=("a",), uncaptioned=())
+    cfg = DatasetConfig(path=str(tmp_path), resolution=512, source="encode")
+    (tmp_path / "a.nl.txt").write_bytes(b"\xff")
+    assert MageFlowDataset(cfg).entries[0].nl is None
+    (tmp_path / "a_nl.txt").write_text("Original.", encoding="utf-8")
+    assert MageFlowDataset(cfg).entries[0].nl == "Original."
+
+
+@pytest.mark.parametrize("mode,weights,accepted", [
+    ("nl", None, True),
+    ("tags", None, False),
+    ("mixed", None, False),
+    ("mixed", {"tags_nl": 100}, True),
+    ("mixed_json", None, False),
+])
+def test_cache_and_encode_preflight_agree_on_nl_only(tmp_path, monkeypatch, mode, weights, accepted):
+    from trainer.gui import bridge
+    from trainer.tools.cache_latents import config_cache_commands
+    from trainer.ui_core.preferences import Preferences
+    from trainer.ui_core.session import Session
+
+    _images(tmp_path, captioned=(), uncaptioned=("a",))
+    (tmp_path / "a.nl.txt").write_text("A red kite.", encoding="utf-8")
+    flat = bridge.defaults() | {
+        "train.model_family": "moss_image", "dataset.path": str(tmp_path), "dataset.source": "encode",
+        "dataset.caption.caption_mode": mode, "dataset.caption.mixed_weights": CaptionConfig(mode, weights).mixed_weights,
+    }
+    path = tmp_path / "recipe.toml"
+    bridge.write_toml(path, flat)
+    args = SimpleNamespace(config=str(path), resolution=None, batch_size=1, devices="", overwrite=False,
+                           dry_run=True, allow_missing_captions=False)
+    (command,) = config_cache_commands(args)
+    assert _cache_cli(monkeypatch, *command[4:]) == (0 if accepted else 1)
+    session = Session(root=tmp_path, preferences=Preferences(tmp_path / "prefs.json"),
+                      config_dir=tmp_path, gpus=[{"index": 0, "name": "test"}])
+    try:
+        assert ("--allow-nl-only" in session.cache_jobs(flat)[0].launch.argv) is accepted
+        if accepted:
+            session._check_encode_captions(flat)
+            assert MageFlowDataset(load_config(path).dataset)[0]["caption"] == "A red kite."
+        else:
+            with pytest.raises(ValueError, match="allow_missing_captions"):
+                session._check_encode_captions(flat)
+            with pytest.raises(RuntimeError, match="allow_missing_captions"):
+                MageFlowDataset(load_config(path).dataset)
+    finally:
+        session.close()
 
 
 def test_cache_stops_on_uncaptioned_images_unless_allowed(tmp_path, monkeypatch, capsys):

@@ -686,7 +686,7 @@ SPEC: dict[str, Spec] = {
     # ------------------------------------------------------------------ dataset
     "dataset.path": _spec(
         "Dataset directory",
-        "Images with .txt (tags) and optional _nl.txt (natural language) sidecars, or cached "
+        "Images with .txt tags or _nl.txt / .nl.txt prose, or cached "
         "latents named <stem>_WWWWxHHHH_trainer.safetensors.\n\nDisabled once Dataset subsets below has "
         "any rows -- the two forms are mutually exclusive and the subset list wins.",
         lambda: F.PathEditor("folder"),
@@ -935,7 +935,9 @@ SPEC: dict[str, Spec] = {
     ),
     "dataset.caption.caption_mode": _spec(
         "Caption mode",
-        "Mixed uses .txt tags and _nl.txt prose. The two JSON mixes use .txt tags and "
+        "NL and Mixed look for _nl.txt first, then .nl.txt, and fall back to .txt tags. "
+        "NL alone needs no tag file. Mixed needs .txt if the tags-only weight is positive. "
+        "The two JSON mixes use .txt tags and "
         "_moss.json prose. Choose the bounding-box mix to include crop-adjusted layouts. "
         "Long layouts fall back to medium layouts when needed. If no layout fits, the JSON "
         "mixes use medium prose. Images without JSON use their tags.",
@@ -990,7 +992,7 @@ SPEC: dict[str, Spec] = {
     ),
     "dataset.caption.nl_shuffle_sentences": _spec(
         "Shuffle prose sentences",
-        "Shuffle sentences in _nl.txt and in short, medium and long JSON prose, including prose "
+        "Shuffle sentences in _nl.txt, .nl.txt and short, medium and long JSON prose, including prose "
         "paired with tags. Structured layouts keep their original wording and box order.",
         lambda: F.BoolEditor("Shuffle prose sentences"),
         inline_label=True,

@@ -8,7 +8,7 @@ const RANK_PRESETS = [8, 16, 32, 64] as const;
 const RESOLUTION_SUGGESTIONS = [512, 768, 1024, 1280, 1536, 2048] as const;
 const CAPTION_MODE_OPTIONS: { value: CaptionMode; label: string; shortLabel: string }[] = [
   { value: 'tags', label: 'Tags (.txt)', shortLabel: 'Tags' },
-  { value: 'nl', label: 'Natural Language (_nl.txt)', shortLabel: 'Natural Language' },
+  { value: 'nl', label: 'Natural Language (_nl.txt or .nl.txt)', shortLabel: 'Natural Language' },
   { value: 'mixed', label: 'Mixed (tags + NL)', shortLabel: 'Mixed' },
   { value: 'mixed_json', label: 'Tags + JSON captions', shortLabel: 'Tags + JSON' },
   {
