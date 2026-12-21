@@ -11,6 +11,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .unlocked_fp32_linear import unlocked_mm_nn
+
 _ADALN_ALL = ["img_mod", "txt_mod", "adaln_modulation"]
 _ADALN_FIRST_BLOCK = [
     "transformer_blocks.0.img_mod.1.weight",
@@ -270,7 +272,7 @@ class _FrozenSDNQLinearFn(torch.autograd.Function):
             weight = ctx.dequantizer(**params, skip_compile=torch.compiler.is_compiling())
             if weight.dtype != grad_2d.dtype:
                 weight = weight.to(grad_2d.dtype)
-            grad_input = torch.mm(grad_2d, weight).view(ctx.input_shape)
+            grad_input = unlocked_mm_nn(grad_2d, weight).view(ctx.input_shape)
         grad_bias = None
         if need_db:
             grad_bias = grad_2d.sum(dim=0)

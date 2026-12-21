@@ -326,6 +326,17 @@ class Trainer:
         configure_moss_checkpoint_ddp(cfg.train, self.accelerator.num_processes)
         from .attention_check import check_attention_backend
         check_attention_backend(cfg.train.attention_backend, self.accelerator.device, self.dtype)
+        if self.dtype in (torch.bfloat16, torch.float16) and self.accelerator.device.type == "cuda":
+            from .unlocked_fp32_linear import install_unlocked_fp32_linear
+            for rank in range(self.accelerator.num_processes):
+                if self.accelerator.process_index == rank:
+                    install_unlocked_fp32_linear(
+                        self.accelerator.device,
+                        dtypes=(self.dtype,),
+                        printer=self.accelerator.print,
+                    )
+                if self.accelerator.num_processes > 1:
+                    self.accelerator.wait_for_everyone()
         from .int8_calibration import prepare as prepare_int8, prepare_training
         if cfg.quant.frozen_matmul and cfg.train.model_family == "anima":
             from sdnq.kernel_wrappers import use_contiguous_int8_mm
