@@ -1393,10 +1393,11 @@ SPEC: dict[str, Spec] = {
         "ReREX segments", "Number of recursive segments.", lambda: F.IntEditor(1, 64)
     ),
     "block_lr.enabled": _spec(
-        "MOSS block learning rates",
-        "Experimental MOSS full finetuning / PEFT LoRA or LoKr / LyCORIS LoCon, LoKr, or DoRA multipliers for joint blocks 0–41. "
+        "Block LR tuning",
+        "Experimental per-block LR multipliers for MOSS-Image (blocks 0–41) and Anima (blocks 0–27) — "
+        "full finetuning, PEFT LoRA/LoKr, or LyCORIS LoCon/LoKr/DoRA. "
         "Does not change rank, alpha, or inference strength. Disabled preserves the usual LR.",
-        lambda: F.BoolEditor("Enable MOSS block LR multipliers"),
+        lambda: F.BoolEditor("Enable block LR multipliers"),
         inline_label=True,
     ),
     "block_lr.min_lr_mul": _spec(
@@ -1406,9 +1407,9 @@ SPEC: dict[str, Spec] = {
     ),
     "block_lr.ranges": _spec(
         "Block ranges",
-        "Inclusive zero-based ranges. Scale LR by depth ramps from the previous range's target to the LR target. "
+        "Inclusive zero-based ranges (MOSS-Image 0–41, Anima 0–27). Scale LR by depth ramps from the previous range's target to the LR target. "
         "Unlisted blocks inherit 1×. Multiplies component LR and stage LR. A block with zero effective LR freezes. "
-        "Full finetuning includes block norms/biases. Text refiners and projections outside joint blocks are unaffected. "
+        "Full finetuning includes block norms/biases. Auxiliary modules outside transformer blocks (MOSS text refiner, Anima LLM adapter, embedders, head) are unaffected. "
         "Changing multipliers requires a fresh optimizer: for finetuning, load the saved checkpoint as the model for a new run.",
         F.BlockLRRangesEditor,
     ),
@@ -1509,7 +1510,7 @@ SPEC: dict[str, Spec] = {
         "LoRA+ B LR ratio",
         "Multiplies PEFT lora_B learning rate relative to lora_A (1.0 = standard LoRA). "
         "Because PEFT Gaussian init starts lora_A large while lora_B starts at zero, 2–4x helps lora_B grow faster "
-        "without destabilizing lora_A. Composes with component LRs and MOSS block LRs. PEFT LoRA only.",
+        "without destabilizing lora_A. Composes with component LRs and block LRs. PEFT LoRA only.",
         lambda: F.FloatEditor(1e-6, float_info.max, step=0.5, decimals=6),
     ),
     "adapter.lokr_factor": _spec(
@@ -1923,7 +1924,7 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                 ],
             ),
             (
-                "Experimental MOSS block learning rates",
+                "Experimental Block LR Tuning",
                 ["block_lr.enabled", "block_lr.min_lr_mul", "block_lr.ranges"],
             ),
         ],

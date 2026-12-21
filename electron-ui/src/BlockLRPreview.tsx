@@ -65,7 +65,7 @@ function BlockLRPlot({ multipliers }: { multipliers: number[] }) {
     for (const index of xTicks) {
       context.fillText(String(index), x(index), height - BOTTOM + 15);
     }
-    context.fillText('Joint block', LEFT + plotWidth / 2, height - 5);
+    context.fillText('Transformer block', LEFT + plotWidth / 2, height - 5);
 
     context.strokeStyle = accent;
     context.lineWidth = 1.6;

@@ -853,7 +853,7 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   }
   assert.deepEqual(renderedFields, new Set(fields), 'Every Python field has a rendered editor');
   await openFixture('block-lr.toml');
-  const blockLR = page.getByRole('checkbox', { name: 'MOSS block learning rates', exact: true });
+  const blockLR = page.getByRole('checkbox', { name: 'Block LR tuning', exact: true });
   const minimumLR = page.getByLabel('Minimum LR (×)', { exact: true });
   const ranges = page.locator('[data-field="block_lr.ranges"]');
   const addRange = ranges.getByRole('button', { name: 'Add range', exact: true });

@@ -1099,7 +1099,7 @@ class SubsetEditor(_Blockable):
 
 
 class BlockLRRangesEditor(_Blockable):
-    """Inclusive MOSS block ranges with optional depth scaling."""
+    """Inclusive transformer block ranges with optional depth scaling."""
     def __init__(self):
         box = QtWidgets.QWidget()
         super().__init__(box)

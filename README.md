@@ -819,12 +819,12 @@ continuation starts a fresh plan and schedule. Texture/timestep curricula, OT,
 Self-Flow, gradient release, preservation, and decoded perceptual/adversarial
 experiments cannot be combined with staged resolutions in this first version.
 
-### MOSS block learning rates (experimental)
+### Block LR tuning (experimental)
 
 Under **Preferences → Enable advanced experimental settings**, open
-**Experimental → Experimental MOSS block learning rates**. The range table sets
-training LR multipliers for MOSS full finetuning, PEFT LoRA/LoKr or LyCORIS LoCon/LoKr
-joint blocks **0–41**;
+**Experimental → Experimental Block LR Tuning**. The range table sets
+training LR multipliers for MOSS-Image (blocks **0–41**) and Anima (blocks **0–27**)
+across full finetuning, PEFT LoRA/LoKr, or LyCORIS LoCon/LoKr/DoRA;
 both ends are inclusive. Defaults are disabled and ×1.0 throughout.
 
 ```toml
