@@ -1,4 +1,4 @@
-"""Update shares, whole-epoch shares, and explicit epochs for staged MOSS training."""
+"""Update shares, whole-epoch shares, and explicit epochs for staged MOSS/Anima training."""
 from dataclasses import dataclass, field
 import math
 
@@ -86,8 +86,10 @@ class ResolutionSchedule:
         if cfg.train.pack_mode == "tokens":
             raise ValueError("Staged resolution training uses per-tier batch sizes; set train.pack_mode='samples'")
         from ..modeling.loader import resolve_model_family
-        if resolve_model_family(cfg.train.model_path, cfg.train.model_family) != 'moss_image':
-            raise ValueError('Staged resolution training currently supports MOSS only')
+        if resolve_model_family(
+            cfg.train.model_path, cfg.train.model_family, transformer_path=cfg.train.transformer_path
+        ) not in ('moss_image', 'anima'):
+            raise ValueError('Staged resolution training currently supports MOSS and Anima only')
         if cfg.adapter.kind not in ('none', 'lora', 'lokr', 'lycoris_lora') or (cfg.adapter.kind == 'lycoris_lora' and cfg.adapter.lycoris_algo not in ('locon', 'lokr')):
             raise ValueError('Staged resolution training requires full finetuning, PEFT LoRA/LoKr or LyCORIS LoCon/LoKr')
         self.budgets(cfg.train.epochs if self.unit == 'epochs' else cfg.train.max_steps)

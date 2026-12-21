@@ -11,12 +11,51 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-_ADALN_ALL = ["img_mod", "txt_mod"]
+_ADALN_ALL = ["img_mod", "txt_mod", "adaln_modulation"]
 _ADALN_FIRST_BLOCK = [
     "transformer_blocks.0.img_mod.1.weight",
     "transformer_blocks.0.txt_mod.1.weight",
+    ".blocks.0.adaln_modulation",
 ]
-_MLP_DOWN_ALL = ["*.img_mlp.net.2.weight", "*.txt_mlp.net.2.weight", "ffn_down"]
+_MLP_DOWN_ALL = ["*.img_mlp.net.2.weight", "*.txt_mlp.net.2.weight", "ffn_down", "*.mlp.layer2.weight"]
+# Supplied by SDNQ's author for Anima specifically (33 layers, ~377M params / 19.3% of the trunk)
+# to keep activation-outlier MLP down-projections and early/final attention/MLP layers in BF16.
+# Mapped to native AnimaTransformer module names (`blocks.{i}.*`).
+_ANIMA_INT8_MM = [
+    "blocks.0.self_attn.k_proj.weight",
+    "blocks.0.self_attn.output_proj.weight",
+    "blocks.0.self_attn.q_proj.weight",
+    "blocks.0.cross_attn.q_proj.weight",
+    "blocks.0.mlp.layer1.weight",
+    "blocks.1.self_attn.k_proj.weight",
+    "blocks.1.self_attn.v_proj.weight",
+    "blocks.1.cross_attn.q_proj.weight",
+    "blocks.1.mlp.layer1.weight",
+    "blocks.2.self_attn.k_proj.weight",
+    "blocks.2.self_attn.q_proj.weight",
+    "blocks.2.self_attn.v_proj.weight",
+    "blocks.2.cross_attn.q_proj.weight",
+    "blocks.2.mlp.layer1.weight",
+    "blocks.2.mlp.layer2.weight",
+    "blocks.3.self_attn.v_proj.weight",
+    "blocks.3.mlp.layer2.weight",
+    "blocks.5.mlp.layer2.weight",
+    "blocks.7.mlp.layer2.weight",
+    "blocks.9.mlp.layer2.weight",
+    "blocks.10.mlp.layer2.weight",
+    "blocks.11.mlp.layer2.weight",
+    "blocks.12.mlp.layer2.weight",
+    "blocks.13.mlp.layer2.weight",
+    "blocks.21.mlp.layer2.weight",
+    "blocks.22.mlp.layer2.weight",
+    "blocks.23.mlp.layer2.weight",
+    "blocks.24.mlp.layer2.weight",
+    "blocks.25.mlp.layer2.weight",
+    "blocks.26.mlp.layer2.weight",
+    "blocks.27.self_attn.k_proj.weight",
+    "blocks.27.self_attn.q_proj.weight",
+    "blocks.27.mlp.layer2.weight",
+]
 _HIGH_PRECISION = [
     "region_interface",
     "time_text_embed",
@@ -27,7 +66,7 @@ _HIGH_PRECISION = [
     "proj_out",
     "pos_embed",
 ]
-SKIP_POLICIES = ("default", "first_block_adaln", "all_adaln", "mlp_down")
+SKIP_POLICIES = ("default", "first_block_adaln", "all_adaln", "anima_int8_mm", "mlp_down")
 QUANT_PRESETS = {
     "standard": dict(mode="frozen", backend="sdnq", weights_dtype="uint8",
                      use_quantized_matmul=False, use_hadamard=False, group_size=0,
@@ -119,6 +158,8 @@ class QuantConfig:
             keys += _ADALN_ALL
         elif self.skip_policy == "first_block_adaln":
             keys += _ADALN_FIRST_BLOCK
+        elif self.skip_policy == "anima_int8_mm":
+            keys += _ANIMA_INT8_MM
         elif self.skip_policy == "mlp_down":
             keys += _MLP_DOWN_ALL
         return keys
@@ -293,6 +334,13 @@ def quantize_module(
                      'final_norm_video', 'final_linear_video', 'layers.0']
         protected += [f'layers.{i}' for i in range(max(0, module.params.num_layers-2), module.params.num_layers)]
         cfg = replace(cfg, extra_skip=cfg.extra_skip + ['.'+name+'.' for name in protected])
+    if getattr(module, 'model_family', None) == 'anima':
+        # Protect patch/time/final projections, llm_adapter, and boundary DiT blocks.
+        n_blocks = len(module.blocks) if hasattr(module, 'blocks') else module.params.num_blocks
+        protected = ['x_embedder', 't_embedder', 't_embedding_norm',
+                     'final_layer', 'llm_adapter', 'blocks.0']
+        protected += [f'blocks.{i}' for i in range(max(0, n_blocks - 2), n_blocks)]
+        cfg = replace(cfg, extra_skip=cfg.extra_skip + ['.' + name + '.' for name in protected])
     is_training = cfg.mode == "training"
     if is_training and (resolve_quantized_matmul(cfg) if use_qmm is None else use_qmm):
         from .sdnq_compat import fix_training_tensor_detach
@@ -301,12 +349,12 @@ def quantize_module(
         warmup_sm89_cache(torch.device(device))
         install_sm89_training_matmul()
     if cfg.frozen_matmul:
-        if (getattr(module, "model_family", None) != "moss_image"
+        if (getattr(module, "model_family", None) not in ("moss_image", "anima")
                 or torch.device(device).type != "cuda" or dtype != torch.bfloat16
                 or cfg.weights_dtype != "int8" or cfg.group_size != -1
                 or cfg.use_stochastic_rounding or cfg.dynamic_loss_threshold is not None
                 or use_qmm is False):
-            raise ValueError("Frozen INT8 matmul requires MOSS CUDA/BF16, INT8 row-wise weights "
+            raise ValueError("Frozen INT8 matmul requires MOSS or Anima CUDA/BF16, INT8 row-wise weights "
                              "(group_size=-1), stochastic rounding off and no dynamic loss threshold")
         module.requires_grad_(False)
     if is_training and cfg.use_stochastic_rounding:

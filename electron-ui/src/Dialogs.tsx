@@ -88,6 +88,10 @@ export function WelcomeModeDialog({
   onChoose: (mode: UIMode) => void;
   busy?: boolean;
 }) {
+  const fieldCount = useStore((value) =>
+    value.data ? Object.keys(value.data.fields).length : 0,
+  );
+  const countLabel = fieldCount > 0 ? String(fieldCount) : 'Expert';
   return (
     <Dialog
       title="Welcome to BluFlow-Trainer"
@@ -114,7 +118,7 @@ export function WelcomeModeDialog({
             <span className="welcome-badge">Recommended</span>
           </div>
           <p className="welcome-card-lead">
-            Guided MOSS-Image LoRA setup with proven defaults.
+            Guided MOSS-Image &amp; Anima LoRA setup with proven defaults.
           </p>
           <ul className="welcome-card-list">
             <li>Single-page setup for model, datasets, resolutions, batch size, rank, and LR</li>
@@ -134,10 +138,10 @@ export function WelcomeModeDialog({
         <section className="welcome-mode-card">
           <div className="welcome-card-header">
             <strong>Expert Mode</strong>
-            <span className="welcome-badge subtle">All 224 settings</span>
+            <span className="welcome-badge subtle">All {countLabel} settings</span>
           </div>
           <p className="welcome-card-lead">
-            Full access to all 224 knobs, Full FT, Block LR, and custom recipes.
+            Full access to all {countLabel} knobs, Full FT, Block LR, and custom recipes.
           </p>
           <ul className="welcome-card-list">
             <li>Full Finetuning, LyCORIS (LoCon, LoKr, DoRA), and non-MOSS families</li>
@@ -276,7 +280,7 @@ export function Preferences({
           value={uiMode}
           onChange={(e) => setUiMode(e.target.value as UIMode)}
         >
-          <option value="simple">Simple · Guided MOSS-Image LoRA</option>
+          <option value="simple">Simple · Guided MOSS-Image / Anima LoRA</option>
           <option value="expert">Expert · All training settings</option>
         </select>
       </div>

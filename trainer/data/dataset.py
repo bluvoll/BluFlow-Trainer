@@ -26,11 +26,14 @@ from .caption import JSON_MIXES, CaptionConfig, build_caption, has_caption_file,
 from .masks import LATENT_SCALE, find_masks, is_keymask, load_mask, loss_weights
 from .texture import TextureConfig, fitting_canvases
 from .cache import (
+    ANIMA_CACHE_SUFFIX,
     CACHE_SUFFIX,
     cache_path,
+    cache_suffix_for,
     check_duplicate_image_stems,
     find_cached_latents,
     image_to_tensor,
+    latent_spec,
     load_and_crop,
     load_cached_latent,
     open_rgb_image,
@@ -357,8 +360,12 @@ class MageFlowDataset(Dataset):
     """
 
     def __init__(self, config: DatasetConfig, require_cache: bool = True, caption_seed: int = 0,
-                 *, layout_tokenizer_path=None, max_text_tokens=512, keymasks=False):
+                 *, layout_tokenizer_path=None, max_text_tokens=512, keymasks=False,
+                 model_family: str | None = None):
         self.config = config
+        self.model_family = model_family
+        self.cache_suffix = cache_suffix_for(model_family)
+        self.latent_channels, self.latent_scale = latent_spec(model_family)
         self.bucket_managers = config.build_bucket_managers()
         # Back-compat alias: single-tier callers (the cache CLI, older tests) want one manager.
         self.bucket_mgr = self.bucket_managers[config.tiers[0]]
@@ -500,7 +507,7 @@ class MageFlowDataset(Dataset):
                 stem, size = e.path.stem, e.source_size
             else:
                 # Latents-only: the entry is the cache file, whose metadata carries the source size.
-                stem = parse_cache_filename(e.latent_path)[0]
+                stem = parse_cache_filename(e.latent_path, model_family=self.model_family)[0]
                 size = parse_original_size(read_cache_metadata(e.latent_path))
                 if size is None:
                     raise RuntimeError(
@@ -524,6 +531,9 @@ class MageFlowDataset(Dataset):
                 empty.append(stem)
             elif total_coverage < 1.0:
                 tiny.append(stem)
+            if self.latent_scale != LATENT_SCALE:
+                factor = LATENT_SCALE // self.latent_scale
+                coverage = coverage.repeat_interleave(factor, dim=1).repeat_interleave(factor, dim=2)
             e.mask = loss_weights(coverage, cfg.mask_outside_weight)
 
         if missing:
@@ -619,10 +629,10 @@ class MageFlowDataset(Dataset):
         chosen at every declared tier. A file matching no tier is stale; a tier with no file is
         missing. Exact either way, and it works on caches already on disk.
         """
-        cached = find_cached_latents(root)
+        cached = find_cached_latents(root, model_family=self.model_family)
         if not cached:
             raise ValueError(
-                f"no cached latents in {root} (looked for *{CACHE_SUFFIX}). "
+                f"no cached latents in {root} (looked for *{self.cache_suffix}). "
                 f"Cache with source='images' first."
             )
 
@@ -862,7 +872,8 @@ class MageFlowDataset(Dataset):
 
             tags = nl = None
             for tier, bucket in self._tier_buckets(w, h):
-                if self.require_cache and not cache_path(p, bucket).exists():
+                cpath = cache_path(p, bucket, model_family=self.model_family)
+                if self.require_cache and not cpath.exists():
                     missing_cache.append((p.name, bucket))
                     continue
                 if tags is None:
@@ -870,7 +881,7 @@ class MageFlowDataset(Dataset):
                 per_tier[tier] += 1
                 self.entries.append(
                     ImageEntry(
-                        path=p, latent_path=cache_path(p, bucket), bucket=bucket,
+                        path=p, latent_path=cpath, bucket=bucket,
                         tags=tags, nl=nl, resolution=tier, source_size=(w, h),
                         source_key=p.stem,
                     )
@@ -878,9 +889,10 @@ class MageFlowDataset(Dataset):
 
         if missing_cache:
             shown = ", ".join(f"{n} @ {b[0]}x{b[1]}" for n, b in missing_cache[:4])
+            family_hint = " with --model-family anima" if self.model_family == "anima" else ""
             raise RuntimeError(
                 f"{len(missing_cache)} (image, bucket) pair(s) have no cached latent (e.g. "
-                f"{shown}). Run latent caching for every tier "
+                f"{shown}). Run latent caching{family_hint} for every tier "
                 f"({' '.join(str(t) for t in tiers)}) first."
             )
         if missing_captions:
@@ -944,7 +956,7 @@ class MageFlowDataset(Dataset):
             # An entry from an unmasked subset still carries a uniform mask, so every sample of a
             # masked dataset has the key `collate` stacks.
             sample["mask"] = (e.mask if e.mask is not None else
-                              torch.ones(1, e.bucket[1] // LATENT_SCALE, e.bucket[0] // LATENT_SCALE))
+                              torch.ones(1, e.bucket[1] // self.latent_scale, e.bucket[0] // self.latent_scale))
 
         if self.encode_on_the_fly:
             # Crop through the same helper the cacher uses, and against this entry's *own* tier's
@@ -953,7 +965,7 @@ class MageFlowDataset(Dataset):
             img, _ = load_and_crop(e.path, self.bucket_managers[e.resolution])
             sample["pixels"] = image_to_tensor(img).squeeze(0)  # (3, 1, H, W) in [-1, 1]
         else:
-            sample["latents"] = load_cached_latent(e.latent_path)
+            sample["latents"] = load_cached_latent(e.latent_path, model_family=self.model_family)
         return sample
 
 
@@ -974,13 +986,14 @@ class MageFlowDataset(Dataset):
             )
 
         cw, ch = canvas
-        mask = feather_mask(ch // 16, cw // 16, self.texture_cfg, rng)
+        scale = self.latent_scale
+        mask = feather_mask(ch // scale, cw // scale, self.texture_cfg, rng)
         if valid is not None and self.texture_cfg.mask_padding:
             # Invented pixels stay in the forward pass as context but carry no target. Reduced to
-            # latent resolution by AREA (mean over each 8x8 block), not by sampling, so a latent
+            # latent resolution by AREA (mean over each cell block), not by sampling, so a latent
             # cell that is half padding is weighted 0.5 rather than being all-or-nothing on
             # whichever pixel a nearest-neighbour resize happened to land on.
-            v = torch.from_numpy(valid).view(ch // 16, 16, cw // 16, 16).mean(dim=(1, 3))
+            v = torch.from_numpy(valid).view(ch // scale, scale, cw // scale, scale).mean(dim=(1, 3))
             mask = mask * v
         return {
             # Trigger only, never the image's tags -- see TextureConfig.trigger for why this is

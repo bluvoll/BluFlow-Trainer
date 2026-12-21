@@ -162,3 +162,35 @@ test('editMany sends multiple keys in a single atomic config.edit patch', async 
     'train.batch_size': { 512: 8, 1024: 4 },
   });
 });
+
+test('editSimple optimistically switches modelFamily and flushes simple.edit immediately', async () => {
+  const patches = [];
+  const store = loadStore(async (method, params) => {
+    if (method === 'simple.edit') {
+      patches.push(params.patch);
+      return {
+        flat: { 'train.model_family': params.patch.modelFamily },
+        simple: {
+          modelFamily: params.patch.modelFamily,
+          liveTextEncoder: params.patch.modelFamily === 'anima',
+          defaultLr: params.patch.modelFamily === 'anima' ? 2e-5 : 4e-4,
+        },
+        validation: { enabled: {} },
+      };
+    }
+    return true;
+  });
+  store.accept({
+    flat: { 'train.model_family': 'moss_image' },
+    simple: { modelFamily: 'moss_image', liveTextEncoder: false, defaultLr: 4e-4 },
+    validation: { enabled: {} },
+  });
+  const req = store.editSimple({ modelFamily: 'anima' }, true);
+  assert.equal(store.state().state.simple.modelFamily, 'anima');
+  await req;
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0], { modelFamily: 'anima' });
+  assert.equal(store.state().state.simple.modelFamily, 'anima');
+  assert.equal(store.state().state.simple.liveTextEncoder, true);
+  assert.equal(store.state().state.simple.defaultLr, 2e-5);
+});

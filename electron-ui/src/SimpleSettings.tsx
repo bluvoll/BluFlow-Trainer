@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CloseIcon, FolderIcon, PathInput } from './Fields';
 import { StageExposure } from './StageExposure';
 import { command, editSimple, error, useStore } from './store';
-import type { CaptionMode, SimpleDataset, SimpleResolutionRow } from './types';
+import type { CaptionMode, SimpleDataset, SimpleModelFamily, SimpleResolutionRow } from './types';
 
 const RANK_PRESETS = [8, 16, 32, 64] as const;
 const RESOLUTION_SUGGESTIONS = [512, 768, 1024, 1280, 1536, 2048] as const;
@@ -267,6 +267,15 @@ export default function SimpleSettings() {
     void editSimple({ resolutionRows: next }, true);
   };
 
+  const modelFamily: SimpleModelFamily = simple.modelFamily === 'anima' ? 'anima' : 'moss_image';
+  const isAnima = modelFamily === 'anima';
+  const liveTextEncoder = Boolean(simple.liveTextEncoder);
+  const defaultLr =
+    typeof simple.defaultLr === 'number' && Number.isFinite(simple.defaultLr)
+      ? simple.defaultLr
+      : isAnima
+        ? 2e-5
+        : 4e-4;
   const isStaged = simple.resolutionMode === 'staged';
   const isMultiRes = simple.resolutionMode === 'multires';
   const isStageEpochs = isStaged && simple.stageUnit === 'stage_epochs';
@@ -278,6 +287,13 @@ export default function SimpleSettings() {
   const alphaSynced = Math.abs(simple.alpha - simple.rank) < 1e-6;
   const isMixedCaption = MIXED_CAPTION_MODES.has(simple.captionMode);
   const mixedWeightEntries = Object.entries(simple.mixedWeights || {});
+  const captionModeOptions = isAnima
+    ? CAPTION_MODE_OPTIONS.filter(
+        (opt) =>
+          opt.value === simple.captionMode ||
+          (opt.value !== 'mixed_json' && opt.value !== 'mixed_json_layout'),
+      )
+    : CAPTION_MODE_OPTIONS;
   const captionModeShortLabel =
     CAPTION_MODE_OPTIONS.find((opt) => opt.value === simple.captionMode)?.shortLabel ??
     simple.captionMode;
@@ -286,7 +302,9 @@ export default function SimpleSettings() {
     <div className="settings-panel simple-settings-panel" ref={panelRef} data-testid="simple-settings">
       <div className="content-heading simple-header">
         <div>
-          <span className="eyebrow">SIMPLE TRAINING — MOSS-IMAGE LoRA</span>
+          <span className="eyebrow">
+            SIMPLE TRAINING — {isAnima ? 'ANIMA LoRA' : 'MOSS-IMAGE LoRA'}
+          </span>
           <h2>Quick Training Setup</h2>
         </div>
         <div className="button-row">
@@ -366,13 +384,44 @@ export default function SimpleSettings() {
 
       <div className="simple-columns" data-testid="simple-columns">
         <div className="simple-col simple-col-left">
-          {/* Card 1 — Model (MOSS-Image) */}
+          {/* Card 1 — Model */}
         <section className="settings-group simple-card" id="simple-card-model">
           <div className="simple-card-heading">
-            <span>1. Model (MOSS-Image)</span>
-            <span className="simple-pill">BF16 / FP16 unquantized</span>
+            <span>1. Model ({isAnima ? 'Anima' : 'MOSS-Image'})</span>
+            <span className={'simple-pill' + (isAnima ? ' simple-pill-anima' : '')}>
+              {isAnima ? 'Native BF16 · Live frozen Qwen3-0.6B' : 'BF16 / FP16 unquantized'}
+            </span>
           </div>
           <div className="simple-card-body">
+            <div className="simple-field">
+              <span className="simple-label">Model type</span>
+              <div className="segmented-control" role="group" aria-label="Model type">
+                <button
+                  type="button"
+                  className={!isAnima ? 'selected' : ''}
+                  aria-pressed={!isAnima}
+                  onClick={() => void editSimple({ modelFamily: 'moss_image' }, true)}
+                >
+                  MOSS-Image
+                </button>
+                <button
+                  type="button"
+                  className={isAnima ? 'selected' : ''}
+                  aria-pressed={isAnima}
+                  onClick={() => void editSimple({ modelFamily: 'anima' }, true)}
+                >
+                  Anima
+                </button>
+              </div>
+              {isAnima && (
+                <div className="simple-badge-row" data-testid="simple-anima-badges">
+                  <span className="simple-spec-badge">Live frozen Qwen3-0.6B</span>
+                  <span className="simple-spec-badge">Sigmoid 1.2 · shift 1.0</span>
+                  <span className="simple-spec-badge">bucket step 16</span>
+                </div>
+              )}
+            </div>
+
             <div className="simple-field">
               <span className="simple-label">Model source</span>
               <div className="segmented-control" role="group" aria-label="Model source">
@@ -402,7 +451,11 @@ export default function SimpleSettings() {
                   value={simple.modelPath}
                   kind="folder"
                   label="Model directory"
-                  placeholder="Select MOSS-Image diffusers folder or repo ID…"
+                  placeholder={
+                    isAnima
+                      ? 'Select Anima diffusers folder or repo ID…'
+                      : 'Select MOSS-Image diffusers folder or repo ID…'
+                  }
                   onChange={(next) => void editSimple({ modelPath: String(next ?? '') })}
                 />
                 {simple.fieldErrors.transformer_path && (
@@ -416,19 +469,26 @@ export default function SimpleSettings() {
                   </div>
                 )}
                 <p className="hint">
-                  Point to a diffusers-style MOSS-Image directory (or Hugging Face repo ID).
-                  Pre-quantized and ConvRot checkpoints are blocked automatically.
+                  {isAnima
+                    ? 'Point to an Anima diffusers directory (AnimaPipeline), or switch to Single Files for anima-base-v1.0.safetensors + qwen_3_06b_base.safetensors + qwen_image_vae.safetensors.'
+                    : 'Point to a diffusers-style MOSS-Image directory (or Hugging Face repo ID). Pre-quantized and ConvRot checkpoints are blocked automatically.'}
                 </p>
               </div>
             ) : (
               <div className="simple-stack">
                 <div className="simple-field">
-                  <span className="simple-label">Transformer (.safetensors)</span>
+                  <span className="simple-label">
+                    {isAnima ? 'Anima Transformer (.safetensors)' : 'Transformer (.safetensors)'}
+                  </span>
                   <PathInput
                     value={simple.transformerPath}
                     kind="file"
                     label="Transformer safetensors"
-                    placeholder="Select unquantized BF16/FP16 MOSS transformer…"
+                    placeholder={
+                      isAnima
+                        ? 'Select anima-base-v1.0.safetensors…'
+                        : 'Select unquantized BF16/FP16 MOSS transformer…'
+                    }
                     onChange={(next) => void editSimple({ transformerPath: String(next ?? '') })}
                   />
                   {simple.fieldErrors.transformer_path && (
@@ -439,13 +499,21 @@ export default function SimpleSettings() {
                 </div>
 
                 <div className="simple-field">
-                  <span className="simple-label">Text Encoder — Qwen3.5 (.safetensors or folder)</span>
+                  <span className="simple-label">
+                    {isAnima
+                      ? 'Text Encoder — Qwen3-0.6B (.safetensors or folder)'
+                      : 'Text Encoder — Qwen3.5 (.safetensors or folder)'}
+                  </span>
                   <div className="simple-dual-path">
                     <PathInput
                       value={simple.textEncoderPath}
                       kind="file"
                       label="Text Encoder path"
-                      placeholder="Select unquantized BF16/FP16 Qwen3.5 safetensors file or sharded folder…"
+                      placeholder={
+                        isAnima
+                          ? 'Select qwen_3_06b_base.safetensors or Qwen3-0.6B folder…'
+                          : 'Select unquantized BF16/FP16 Qwen3.5 safetensors file or sharded folder…'
+                      }
                       onChange={(next) => void editSimple({ textEncoderPath: String(next ?? '') })}
                     />
                     <button
@@ -476,19 +544,33 @@ export default function SimpleSettings() {
                 </div>
 
                 <div className="simple-field">
-                  <span className="simple-label">VAE (.safetensors)</span>
+                  <span className="simple-label">
+                    {isAnima ? 'VAE — Wan2.1 / Qwen-Image (.safetensors)' : 'VAE (.safetensors)'}
+                  </span>
                   <PathInput
                     value={simple.vaePath}
                     kind="file"
                     label="VAE safetensors"
-                    placeholder="Select MOSS VAE .safetensors…"
+                    placeholder={
+                      isAnima ? 'Select qwen_image_vae.safetensors…' : 'Select MOSS VAE .safetensors…'
+                    }
                     onChange={(next) => void editSimple({ vaePath: String(next ?? '') })}
                   />
                 </div>
 
                 <p className="hint">
-                  Model configs and the Qwen3.5 tokenizer load from bundled assets automatically
-                  (<code>model_path</code> syncs from the Transformer folder).
+                  {isAnima ? (
+                    <>
+                      Qwen3 &amp; T5XXL tokenizers load from bundled offline assets automatically.
+                      Latents cache to non-colliding <code>*_anima_trainer.safetensors</code>{' '}
+                      (bucket step 16).
+                    </>
+                  ) : (
+                    <>
+                      Model configs and the Qwen3.5 tokenizer load from bundled assets automatically
+                      (<code>model_path</code> syncs from the Transformer folder).
+                    </>
+                  )}
                 </p>
               </div>
             )}
@@ -513,7 +595,7 @@ export default function SimpleSettings() {
                   aria-label="Run name"
                   value={simple.runName}
                   revision={configRevision}
-                  placeholder="moss-lora"
+                  placeholder={isAnima ? 'anima-lora' : 'moss-lora'}
                   onCommit={(next) => void editSimple({ runName: next })}
                 />
               </label>
@@ -604,9 +686,9 @@ export default function SimpleSettings() {
                 </div>
               </div>
               <p className="hint">
-                Latents and UINT8 cached Qwen3.5 text embeddings are prepared automatically before
-                training. Use Repeats (including decimals like 0.5 or 2.5) to balance multiple
-                folders.
+                {isAnima
+                  ? 'Anima caches Wan2.1 latents to *_anima_trainer.safetensors (bucket step 16, coexisting cleanly with MOSS caches) and runs live frozen Qwen3-0.6B on GPU for on-the-fly caption augmentations.'
+                  : 'Latents and UINT8 cached Qwen3.5 text embeddings are prepared automatically before training. Use Repeats (including decimals like 0.5 or 2.5) to balance multiple folders.'}
               </p>
             </div>
           </div>
@@ -617,8 +699,9 @@ export default function SimpleSettings() {
           <div className="simple-card-heading">
             <span>5. Captions &amp; Augmentations</span>
             <span className="simple-pill">
-              {simple.captionVariations} variant{simple.captionVariations === 1 ? '' : 's'} ·{' '}
-              {captionModeShortLabel}
+              {liveTextEncoder
+                ? `Live frozen Qwen3-0.6B · ${captionModeShortLabel}`
+                : `${simple.captionVariations} variant${simple.captionVariations === 1 ? '' : 's'} · ${captionModeShortLabel}`}
             </span>
           </div>
           <div className="simple-card-body">
@@ -637,7 +720,9 @@ export default function SimpleSettings() {
                   onCommit={(captionVariations) => void editSimple({ captionVariations })}
                 />
                 <span className="simple-subhint">
-                  0 = static caption · 15 = default cached variants
+                  {liveTextEncoder
+                    ? 'Live frozen Qwen3-0.6B applies augmentations on the fly every step (set >0 only to cache)'
+                    : '0 = static caption · 15 = default cached variants'}
                 </span>
               </label>
 
@@ -650,7 +735,7 @@ export default function SimpleSettings() {
                     void editSimple({ captionMode: event.target.value as CaptionMode }, true)
                   }
                 >
-                  {CAPTION_MODE_OPTIONS.map((opt) => (
+                  {captionModeOptions.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
@@ -820,7 +905,10 @@ export default function SimpleSettings() {
         <section className="settings-group simple-card" id="simple-card-resolution">
           <div className="simple-card-heading">
             <span>3. Resolution &amp; Batching</span>
-            <span className="simple-pill">Attention: {simple.attentionBackend}</span>
+            <div className="simple-pill-group">
+              {isAnima && <span className="simple-pill simple-pill-anima">bucket step 16</span>}
+              <span className="simple-pill">Attention: {simple.attentionBackend}</span>
+            </div>
           </div>
           <div className="simple-card-body">
             <div className="simple-controls-bar">
@@ -920,7 +1008,7 @@ export default function SimpleSettings() {
                             type="number"
                             integer
                             min={64}
-                            step={32}
+                            step={isAnima ? 16 : 32}
                             value={row.resolution}
                             revision={configRevision}
                             onCommit={(resolution) => updateResolutionRow(index, { resolution })}
@@ -1051,7 +1139,9 @@ export default function SimpleSettings() {
         <section className="settings-group simple-card" id="simple-card-lora">
           <div className="simple-card-heading">
             <span>4. Training Length &amp; LoRA</span>
-            <span className="simple-pill">MOSS LoRA · rank {simple.rank}</span>
+            <span className="simple-pill">
+              {isAnima ? 'Anima' : 'MOSS'} LoRA · rank {simple.rank}
+            </span>
           </div>
           <div className="simple-card-body">
             <div className="simple-grid-2">
@@ -1114,7 +1204,11 @@ export default function SimpleSettings() {
                   }}
                   onCommit={(lr) => void editSimple({ lr })}
                 />
-                <span className="simple-subhint">Default: 4e-4 (AdamW8bit + ReREX)</span>
+                <span className="simple-subhint">
+                  {isAnima
+                    ? `Default: ${formatSci(defaultLr)} (Sigmoid 1.2 · shift 1.0 · AdamW8bit + Kahan + ReREX)`
+                    : `Default: ${formatSci(defaultLr)} (AdamW8bit + ReREX)`}
+                </span>
               </label>
             </div>
 

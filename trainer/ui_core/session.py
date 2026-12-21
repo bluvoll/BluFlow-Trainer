@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,16 @@ from .queue import QueueEntry, snapshot_file
 from .console import CompressedLogBuffer
 
 
+def _visible_gpu_indices() -> list[int] | None:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None or not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return [int(p) for p in parts]
+
+
 def detect_gpus():
     try:
         result = subprocess.run(
@@ -51,11 +62,18 @@ def detect_gpus():
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return [
+        gpus = [
             dict(index=int(line.partition(",")[0]), name=line.partition(",")[2].strip())
             for line in result.stdout.splitlines()
             if "," in line
-        ] or [dict(index=0, name="GPU 0")]
+        ]
+        visible = _visible_gpu_indices()
+        if visible is not None and gpus:
+            by_idx = {g["index"]: g for g in gpus}
+            filtered = [by_idx[i] for i in visible if i in by_idx]
+            if filtered:
+                gpus = filtered
+        return gpus or [dict(index=0, name="GPU 0")]
     except (OSError, ValueError, subprocess.SubprocessError):
         return [dict(index=0, name="GPU 0")]
 
@@ -297,11 +315,13 @@ class Session:
                 )
             ):
                 self._simple_model_source_mode = "single_files"
+            elif "modelFamily" in patch or "model_family" in patch:
+                self._simple_model_source_mode = None
         return self.state()
 
-    def new_simple_config(self):
+    def new_simple_config(self, model_family="moss_image"):
         with self.lock:
-            self.flat = normalize(simple_defaults())
+            self.flat = normalize(simple_defaults(model_family=model_family))
             self.path = None
             self._saved_single_path = None
             self._saved_single_mask_path = None
@@ -546,8 +566,33 @@ class Session:
             else ",".join(map(str, self.selected))
         )
 
+    def _audit_job_launch(self, flat, dataset_path):
+        family = flat.get("train.model_family") or "auto"
+        default_step = 16 if family == "anima" else 64
+        launch = audit_launch(
+            dataset_path,
+            flat.get("dataset.bucket_reso_steps") or default_step,
+            allow_nl_only=bridge.caption_config(flat).allows_nl_only,
+        )
+        argv = list(launch.argv)
+        extra = []
+        if family != "auto":
+            extra.extend(["--model-family", family])
+        model_path = str(flat.get("train.model_path") or "").strip()
+        if model_path:
+            extra.extend(["--model-path", model_path])
+        vae_path = str(flat.get("train.vae_path") or "").strip()
+        if vae_path:
+            extra.extend(["--vae-path", vae_path])
+        if extra:
+            idx = argv.index("audit") + 1
+            argv[idx:idx] = extra
+        return replace(launch, argv=argv)
+
     def cache_jobs(self, flat, dry=False):
         devices = ",".join(map(str, self.selected)) if len(self.selected) > 1 else ""
+        family = flat.get("train.model_family") or "auto"
+        default_step = 16 if family == "anima" else 64
         return [
             Job(
                 cache_launch(
@@ -557,14 +602,14 @@ class Session:
                     or [flat.get("dataset.resolution") or 1024],
                     min_bucket_reso=flat.get("dataset.min_bucket_reso") or 256,
                     max_bucket_reso=flat.get("dataset.max_bucket_reso") or 4096,
-                    bucket_reso_steps=flat.get("dataset.bucket_reso_steps") or 64,
+                    bucket_reso_steps=flat.get("dataset.bucket_reso_steps") or default_step,
                     upscale=not flat.get("dataset.bucket_no_upscale", True),
                     multires_training=bool(flat.get("dataset.multires_training")),
                     gpus=self.gpu_arg(),
                     devices=devices,
                     vae_path=flat.get("train.vae_path"),
                     flux2_vae=bool(flat.get("train.flux2_vae")),
-                    model_family=flat.get("train.model_family") or "auto",
+                    model_family=family,
                     cache_validation=flat.get("dataset.cache_validation") or "warn",
                     allow_missing_captions=captions_optional(flat),
                     allow_nl_only=bridge.caption_config(flat).allows_nl_only,
@@ -586,7 +631,7 @@ class Session:
     def _check_encode_captions(self, flat):
         if flat.get("dataset.source") != "encode" or captions_optional(flat):
             return
-        from ..data.cache import CACHE_SUFFIX
+        from ..data.cache import ANIMA_CACHE_SUFFIX, CACHE_SUFFIX
         from ..data.caption import has_caption_file, nl_caption_path
         from ..data.dataset import IMAGE_EXTENSIONS
         from ..data.masks import is_keymask
@@ -604,7 +649,7 @@ class Session:
                 if p.is_file()
                 and p.suffix.lower() in IMAGE_EXTENSIONS
                 and not is_keymask(p)
-                and not p.name.endswith(CACHE_SUFFIX)
+                and not p.name.endswith((CACHE_SUFFIX, ANIMA_CACHE_SUFFIX))
             )
             missing = []
             for p in images:
@@ -690,11 +735,7 @@ class Session:
         elif action == "audit":
             jobs = [
                 Job(
-                    audit_launch(
-                        p,
-                        flat.get("dataset.bucket_reso_steps") or 64,
-                        allow_nl_only=bridge.caption_config(flat).allows_nl_only,
-                    ),
+                    self._audit_job_launch(flat, p),
                     on_failure="continue",
                 )
                 for p in self._paths(flat)

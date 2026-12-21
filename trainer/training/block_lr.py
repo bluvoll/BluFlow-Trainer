@@ -1,9 +1,14 @@
-"""Experimental MOSS learning-rate multipliers, indexed by joint block."""
+"""Experimental MOSS/Anima learning-rate multipliers, indexed by transformer block."""
 from dataclasses import dataclass, field
 import math
 
 
 BLOCK_COUNT = 42
+ANIMA_BLOCK_COUNT = 28
+
+
+def block_count_for_family(model_family: str | None) -> int:
+    return ANIMA_BLOCK_COUNT if model_family == "anima" else BLOCK_COUNT
 
 
 def default_ranges():
@@ -50,11 +55,23 @@ class BlockLRConfig:
             pass
         raise ValueError(f'block_lr.{name} must be finite and nonnegative')
 
-    def expanded(self):
+    def validate_for_model(self, block_count: int = BLOCK_COUNT) -> None:
+        if not self.enabled:
+            return
+        for row in self.ranges:
+            start, end = row['start'], row['end']
+            if not 0 <= start <= end < block_count:
+                raise ValueError(
+                    f'block_lr ranges must have inclusive integer indices 0 <= start <= end <= {block_count - 1} '
+                    f'for this {block_count}-block model'
+                )
+
+    def expanded(self, block_count: int = BLOCK_COUNT):
         """Unlisted blocks, and all blocks while disabled, retain multiplier 1."""
-        values = [1.0] * BLOCK_COUNT
+        values = [1.0] * block_count
         if not self.enabled:
             return values
+        self.validate_for_model(block_count)
         previous_target = float(self.min_lr_mul)
         for row in sorted(self.ranges, key=lambda row: row['start']):
             start, end, target = row['start'], row['end'], float(row['lr_mul'])
@@ -69,18 +86,18 @@ class BlockLRConfig:
             previous_target = target
         return values
 
-    def check_resume(self, saved_multipliers):
+    def check_resume(self, saved_multipliers, block_count: int = BLOCK_COUNT):
         # Old states predate this option and used multiplier 1 everywhere.
-        expected = [1.0] * BLOCK_COUNT if saved_multipliers is None else saved_multipliers
-        if expected != self.expanded():
+        expected = [1.0] * block_count if saved_multipliers is None else saved_multipliers
+        if expected != self.expanded(block_count):
             raise ValueError('Full-state resume block LR multipliers changed; use weights-only adapter resume or load the finetuned checkpoint as train.transformer_path (keeping the original train.model_path) in a fresh run to start a new LR plan')
 
-    def summary(self):
-        values = self.expanded()
+    def summary(self, block_count: int = BLOCK_COUNT, *, aux_label: str = 'text refiner'):
+        values = self.expanded(block_count)
         spans = []
         start = 0
-        for end in range(BLOCK_COUNT):
-            if end == BLOCK_COUNT - 1 or values[end + 1] != values[start]:
+        for end in range(block_count):
+            if end == block_count - 1 or values[end + 1] != values[start]:
                 spans.append(f'{start}-{end}: x{values[start]:g}')
                 start = end + 1
-        return 'block LR ' + ', '.join(spans) + ' (text refiner unchanged)'
+        return 'block LR ' + ', '.join(spans) + f' ({aux_label} unchanged)'

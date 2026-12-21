@@ -138,6 +138,8 @@ def export_checkpoint(model, dest, stem, cfg, dtype, step, *, runtime=None):
             config['fused_qkv'] = qkv_format == 'fused'
         metadata["model_config"] = json.dumps(config)
         if cfg.train.save_native:
+            if family == "anima":
+                state = {"net." + k: v for k, v in state.items()}
             out = dest / f"{stem}.safetensors"
             (dest / f"{stem}.json").write_text(json.dumps(config, indent=2))
         else:

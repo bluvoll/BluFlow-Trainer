@@ -772,12 +772,23 @@ def test_qt_numeric_display_does_not_rewrite_untouched_config_values():
 
 def test_all_gpu_selection_respects_inherited_device_environment(session, monkeypatch):
     from trainer.ui_core.process import training_env
+    from trainer.ui_core import session as session_mod
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
     assert session.gpu_arg() == ""
     assert training_env(session.gpu_arg())["CUDA_VISIBLE_DEVICES"] == "3"
     session.gpus.append(dict(index=1, name="Another GPU"))
     assert session.gpu_arg() == "0"
+
+    # detect_gpus() must also filter nvidia-smi output by inherited CUDA_VISIBLE_DEVICES
+    # so launching the GUI with CUDA_VISIBLE_DEVICES=1 never spawns 2 DDP ranks on 1 GPU.
+    class _FakeCompleted:
+        stdout = "0, NVIDIA GeForce RTX 4090\n1, NVIDIA GeForce RTX 4090\n"
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr(session_mod.subprocess, "run", lambda *a, **kw: _FakeCompleted())
+    detected = session_mod.detect_gpus()
+    assert [g["index"] for g in detected] == [1]
 
 
 def test_cache_paths_ignore_empty_and_whitespace_rows(session):

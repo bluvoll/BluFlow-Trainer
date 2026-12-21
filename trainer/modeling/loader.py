@@ -16,20 +16,77 @@ ASSETS = Path(__file__).with_name("assets")
 
 def model_load_kwargs(train):
     return {name: getattr(train, name, "float32" if name == "compressed_adaln_dtype" else None) for name in
-            ("transformer_path", "text_encoder_path", "vae_path", "tokenizer_path", "compressed_adaln_dtype", "flux2_vae", "model_family")}
+            ("transformer_path", "text_encoder_path", "vae_path", "tokenizer_path", "tokenizer_2_path",
+             "compressed_adaln_dtype", "flux2_vae", "model_family")}
 
 
-def resolve_model_family(path, model_family="auto"):
-    if model_family not in (None, "auto", "mage_flow", "flux3", "moss_image"):
+_ANIMA_VAE_CLASSES = ("AutoencoderKLQwenImage", "AutoencoderKLWan")
+
+
+def _read_json_dict(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _looks_like_anima(path: Path) -> bool:
+    if path.is_dir():
+        index = _read_json_dict(path / "model_index.json")
+        if index is not None:
+            if index.get("_class_name") == "AnimaPipeline":
+                return True
+            vae_spec = index.get("vae")
+            if isinstance(vae_spec, list) and len(vae_spec) >= 2 and vae_spec[1] in _ANIMA_VAE_CLASSES:
+                return True
+        t_cfg = _read_json_dict(path / "transformer" / "config.json")
+        if t_cfg is not None and t_cfg.get("_class_name") == "CosmosTransformer3DModel":
+            return True
+        v_cfg = _read_json_dict(path / "vae" / "config.json")
+        if v_cfg is not None and (
+            v_cfg.get("_class_name") in _ANIMA_VAE_CLASSES
+            or (v_cfg.get("z_dim") == 16 and isinstance(v_cfg.get("latents_mean"), list))
+        ):
+            return True
+        return False
+    if path.suffix.lower() == ".safetensors":
+        if "anima" in path.name.lower():
+            return True
+        if path.is_file():
+            try:
+                with safe_open(str(path), framework="pt") as f:
+                    for key in f.keys():
+                        if key.startswith((
+                            "net.llm_adapter.",
+                            "llm_adapter.",
+                            "model.diffusion_model.llm_adapter.",
+                            "diffusion_model.llm_adapter.",
+                        )):
+                            return True
+            except Exception:
+                return False
+    return False
+
+
+def resolve_model_family(path, model_family="auto", *, transformer_path=None):
+    if model_family not in (None, "auto", "mage_flow", "flux3", "moss_image", "anima"):
         raise ValueError(f"Unsupported model family: {model_family}")
     if model_family not in (None, "auto"):
         return model_family
-    config = Path(path) / 'config.json'
+    root = Path(path)
+    config = root / 'config.json'
     if config.is_file() and json.loads(config.read_text()).get('model') == 'flux-3-image-klein':
         return 'flux3'
-    index = Path(path) / 'model_index.json'
+    index = root / 'model_index.json'
     if index.is_file() and json.loads(index.read_text()).get('_class_name') == 'MOSSImagePipeline':
         return 'moss_image'
+    if _looks_like_anima(root):
+        return "anima"
+    if transformer_path and _looks_like_anima(Path(transformer_path)):
+        return "anima"
     return "mage_flow"
 
 
@@ -64,6 +121,8 @@ class MageFlowComponents:
     vae: torch.nn.Module | None
     tokenizer: object | None
     model_family: str = "mage_flow"
+    tokenizer_2: object | None = None
+    llm_adapter: torch.nn.Module | None = None
 
 
 def load_components(
@@ -77,12 +136,38 @@ def load_components(
     text_encoder_path=None,
     vae_path=None,
     tokenizer_path=None,
+    tokenizer_2_path=None,
     compressed_adaln_dtype="float32",
     flux2_vae=False,
     model_family="auto",
 ):
     path = Path(path)
-    family = resolve_model_family(path, model_family)
+    family = resolve_model_family(path, model_family, transformer_path=transformer_path)
+    if family == "anima":
+        from .anima_loader import load_anima_components
+
+        comp = load_anima_components(
+            path,
+            dtype=dtype,
+            load_text_encoder_flag=load_text_encoder,
+            load_vae=load_vae,
+            load_tokenizers_flag=load_tokenizers,
+            load_transformer_flag=load_transformer,
+            transformer_path=transformer_path,
+            text_encoder_path=text_encoder_path,
+            vae_path=vae_path,
+            tokenizer_path=tokenizer_path,
+            tokenizer_2_path=tokenizer_2_path,
+        )
+        return MageFlowComponents(
+            transformer=comp.transformer,
+            text_encoder=comp.text_encoder,
+            vae=comp.vae,
+            tokenizer=comp.tokenizer,
+            model_family="anima",
+            tokenizer_2=comp.tokenizer_2,
+            llm_adapter=comp.llm_adapter,
+        )
     transformer = None
     if family == 'flux3' and load_transformer:
         from .flux3_loader import load_transformer as load_flux3
@@ -179,7 +264,26 @@ def load_components(
 
 
 @torch.no_grad()
-def encode_prompts(components, prompts, device, max_length=512, *, embedding_only=False):
+def encode_prompts(
+    components,
+    prompts,
+    device,
+    max_length=512,
+    *,
+    embedding_only=False,
+    run_llm_adapter=True,
+    pad_to_512=False,
+):
+    if components.model_family == 'anima':
+        from .anima_loader import encode_prompts as encode_anima
+        return encode_anima(
+            components,
+            prompts,
+            device,
+            max_length=max_length,
+            run_llm_adapter=run_llm_adapter,
+            pad_to_512=pad_to_512,
+        )
     if components.model_family == 'moss_image':
         from .moss_loader import encode_prompts as encode_moss
         return encode_moss(components, prompts, device, max_length)

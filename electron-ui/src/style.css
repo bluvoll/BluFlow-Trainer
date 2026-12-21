@@ -1922,6 +1922,33 @@ tr:last-child > td {
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--ui-border);
 }
+.simple-pill-anima {
+  color: var(--ui-focus);
+  background: rgba(184, 158, 240, 0.14);
+  border-color: rgba(184, 158, 240, 0.36);
+}
+.simple-pill-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.simple-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+}
+.simple-spec-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--ui-accent);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(184, 158, 240, 0.1);
+  border: 1px solid rgba(184, 158, 240, 0.28);
+}
 .simple-card-body {
   padding: 12px;
   display: flex;

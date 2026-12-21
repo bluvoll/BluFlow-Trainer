@@ -1,4 +1,4 @@
-"""Mage-VAE latent caches: 128 channels, 16x downsampling, no latent normalization."""
+"""Latent caches: Mage/FLUX.2 (128ch, 16x) and Anima Wan2.1 (16ch, 8x)."""
 
 from __future__ import annotations
 
@@ -21,24 +21,60 @@ from .masks import center_crop_box, is_keymask
 Image.MAX_IMAGE_PIXELS = None  # dataset images legitimately exceed the decompression-bomb guard
 
 CACHE_SUFFIX = "_trainer.safetensors"
+ANIMA_CACHE_SUFFIX = "_anima_trainer.safetensors"
 CACHE_VERSION = "mageflow-1"
+ANIMA_CACHE_VERSION = "anima-1"
 
-# `<stem>_WWWWxHHHH_trainer.safetensors` -- the bucket is recoverable from the name alone, which is
-# what lets a dataset run from latents after its source images have been deleted.
+_VALID_MODEL_FAMILIES = (None, "auto", "mage_flow", "flux3", "moss_image", "anima")
+
+# `<stem>_WWWWxHHHH_trainer.safetensors` (Mage/FLUX.2/MOSS) and
+# `<stem>_WWWWxHHHH_anima_trainer.safetensors` (Anima Wan2.1) -- the bucket is recoverable from
+# the name alone, which is what lets a dataset run from latents after its source images have been
+# deleted. The two patterns are disjoint (`\d{4,}_trainer` vs `_anima_trainer`), so MOSS and Anima
+# caches coexist cleanly in the exact same dataset directory.
 _CACHE_RE = re.compile(rf"^(?P<stem>.+)_(?P<w>\d{{4,}})x(?P<h>\d{{4,}}){re.escape(CACHE_SUFFIX)}$")
+_ANIMA_CACHE_RE = re.compile(
+    rf"^(?P<stem>.+)_(?P<w>\d{{4,}})x(?P<h>\d{{4,}}){re.escape(ANIMA_CACHE_SUFFIX)}$"
+)
+
+
+def _validate_model_family(model_family: str | None) -> None:
+    if model_family not in _VALID_MODEL_FAMILIES:
+        raise ValueError(f"Unsupported model family: {model_family!r}")
+
+
+def cache_suffix_for(model_family: str | None = None) -> str:
+    """Return the non-colliding latent cache filename suffix for `model_family`."""
+    _validate_model_family(model_family)
+    return ANIMA_CACHE_SUFFIX if model_family == "anima" else CACHE_SUFFIX
+
+
+def is_anima_cache_path(path: str | Path) -> bool:
+    return Path(path).name.endswith(ANIMA_CACHE_SUFFIX)
+
+
+def latent_spec(model_family: str | None = None) -> tuple[int, int]:
+    """Return `(channels, spatial_downsample)` for `model_family`."""
+    _validate_model_family(model_family)
+    return (16, 8) if model_family == "anima" else (128, 16)
 
 
 @dataclass
 class CachedLatent:
-    latents: torch.Tensor          # (128, 1, H/16, W/16)
+    latents: torch.Tensor          # (128, 1, H/16, W/16) or (16, 1, H/8, W/8) for Anima
     bucket: tuple[int, int]
     original_size: tuple[int, int]
     crop_ltrb: tuple[int, int, int, int]
 
 
-def cache_path(image_path: str | Path, bucket: tuple[int, int]) -> Path:
+def cache_path(
+    image_path: str | Path,
+    bucket: tuple[int, int],
+    model_family: str | None = None,
+) -> Path:
     p = Path(image_path)
-    return p.with_name(f"{p.stem}_{bucket[0]:04d}x{bucket[1]:04d}{CACHE_SUFFIX}")
+    suffix = cache_suffix_for(model_family)
+    return p.with_name(f"{p.stem}_{bucket[0]:04d}x{bucket[1]:04d}{suffix}")
 
 
 def check_duplicate_image_stems(paths: Iterable[str | Path], root: Path | None = None) -> None:
@@ -129,37 +165,95 @@ def image_to_tensor(img: Image.Image) -> torch.Tensor:
 
 
 class LatentCacher:
-    """Encode Mage-VAE posterior means without additional scaling or normalization."""
+    """Encode VAE posterior means for Mage-VAE, FLUX.2, or Anima Wan2.1/Qwen-Image."""
 
-    def __init__(self, vae, device: torch.device | str = "cuda", dtype: torch.dtype = torch.bfloat16, flux2_vae: bool = False, provenance: dict | None = None, cache_validation: str = "warn"):
+    def __init__(
+        self,
+        vae,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        flux2_vae: bool = False,
+        provenance: dict | None = None,
+        cache_validation: str = "warn",
+        model_family: str | None = None,
+        anima_vae: bool = False,
+    ):
+        _validate_model_family(model_family)
+        is_anima = bool(
+            anima_vae
+            or model_family == "anima"
+            or (
+                provenance is not None
+                and (
+                    provenance.get("normalization") == "wan21-zdim16"
+                    or provenance.get("layout") == "16x1xh8xw8"
+                )
+            )
+        )
+        if is_anima and flux2_vae:
+            raise ValueError("Cannot combine flux2_vae with Anima Wan2.1 VAE")
         self.vae = vae.to(device).eval()
         self.device = torch.device(device)
         self.dtype = dtype
         self.flux2_vae = flux2_vae
-        self.provenance = (dict(provenance, encode_dtype=str(next(self.vae.parameters()).dtype).removeprefix("torch."))
-                           if provenance is not None else None)
+        self.is_anima = is_anima
+        self.model_family = "anima" if is_anima else model_family
+        self.provenance = (
+            dict(provenance, encode_dtype=self._encode_dtype_name())
+            if provenance is not None
+            else None
+        )
         self.cache_validation = cache_validation
+
+    def _encode_dtype_name(self) -> str:
+        param = next(self.vae.parameters(), None)
+        dt = param.dtype if param is not None else self.dtype
+        return str(dt).removeprefix("torch.")
+
     @torch.no_grad()
     def encode_tensor(self, x: torch.Tensor) -> torch.Tensor:
-        """[B,3,1,H,W] pixels -> [B,128,1,H/16,W/16], without rescaling."""
+        """[B,3,1,H,W] pixels -> [B,128,1,H/16,W/16] (Mage/FLUX.2) or [B,16,1,H/8,W/8] (Anima)."""
         if x.ndim != 5 or x.shape[2] != 1:
-            raise ValueError("Mage-VAE only supports image batches")
+            raise ValueError(
+                "Anima Wan2.1 VAE only supports image batches"
+                if self.is_anima
+                else "Mage-VAE only supports image batches"
+            )
+        if self.is_anima:
+            if x.shape[-2] % 16 != 0 or x.shape[-1] % 16 != 0:
+                raise ValueError(
+                    f"Anima latent caching requires 16px-aligned dimensions (8x VAE * 2x DiT patch), "
+                    f"got {tuple(x.shape[-2:])}"
+                )
+            from ..modeling.wan_vae_loader import encode_wan_vae
+
+            latents = encode_wan_vae(self.vae, x.to(self.device))
+            if latents.ndim == 4:
+                latents = latents.unsqueeze(2)
+            expected_hw = (x.shape[-2] // 8, x.shape[-1] // 8)
+            if latents.ndim != 5 or latents.shape[1:3] != (16, 1) or tuple(latents.shape[-2:]) != expected_hw:
+                raise ValueError(
+                    f"Anima Wan2.1 VAE returned unexpected latent shape {tuple(latents.shape)}; "
+                    f"expected [B, 16, 1, {expected_hw[0]}, {expected_hw[1]}]"
+                )
+            return latents.float()
         encoded = self.vae.encode(x.squeeze(2).to(self.device, next(self.vae.parameters()).dtype))
         latents = encoded.latent_dist.mean if hasattr(encoded, "latent_dist") else encoded
         if self.flux2_vae and not getattr(self.vae, "outputs_packed_flux2", False):
             latents = torch.nn.functional.pixel_unshuffle(latents, 2)
             bn = getattr(self.vae, "bn", None)
-            if bn is None: raise ValueError("FLUX.2 VAE must expose bn running statistics")
+            if bn is None:
+                raise ValueError("FLUX.2 VAE must expose bn running statistics")
             latents = (latents - bn.running_mean[None, :, None, None].to(latents)) / (bn.running_var[None, :, None, None].to(latents) + bn.eps).sqrt()
         return latents.float().unsqueeze(2)
 
     def encode(self, img: Image.Image) -> torch.Tensor:
-        return self.encode_tensor(image_to_tensor(img)).squeeze(0).to(torch.float32)  # (128, 1, h, w)
+        return self.encode_tensor(image_to_tensor(img)).squeeze(0).to(torch.float32)
 
     def _metadata(self, image_path, meta):
         from .cache_provenance import file_sha256
         result = {
-            "version": CACHE_VERSION,
+            "version": ANIMA_CACHE_VERSION if self.is_anima else CACHE_VERSION,
             "bucket": f"{meta['bucket'][0]}x{meta['bucket'][1]}",
             "original_size": f"{meta['original_size'][0]}x{meta['original_size'][1]}",
             "crop_ltrb": ",".join(str(v) for v in meta["crop_ltrb"]),
@@ -167,14 +261,16 @@ class LatentCacher:
             "source_sha256": file_sha256(image_path),
         }
         if self.provenance is not None:
-            result["cache_provenance"] = json.dumps(dict(self.provenance,
-                encode_dtype=str(next(self.vae.parameters()).dtype).removeprefix('torch.')), sort_keys=True)
+            result["cache_provenance"] = json.dumps(
+                dict(self.provenance, encode_dtype=self._encode_dtype_name()),
+                sort_keys=True,
+            )
         return result
 
     def cache_image(self, image_path, bucket_mgr, overwrite=False):
         _, meta = load_and_crop(image_path, bucket_mgr)
         self.cache_batch([image_path], bucket_mgr, overwrite)
-        return cache_path(image_path, meta["bucket"]), meta
+        return cache_path(image_path, meta["bucket"], model_family=self.model_family), meta
 
     def cache_batch(self, image_paths, bucket_mgr, overwrite=False):
         """Cache same-bucket images; validate provenance before reusing any file."""
@@ -183,7 +279,7 @@ class LatentCacher:
         prepared = []
         for image_path in image_paths:
             img, meta = load_and_crop(image_path, bucket_mgr)
-            out = cache_path(image_path, meta["bucket"])
+            out = cache_path(image_path, meta["bucket"], model_family=self.model_family)
             if not overwrite and out.exists():
                 validate_cache(out, self.provenance, self.cache_validation, source=image_path)
             else:
@@ -198,19 +294,32 @@ class LatentCacher:
         return written
 
 
-def load_cached_latent(path: str | Path) -> torch.Tensor:
+def load_cached_latent(path: str | Path, model_family: str | None = None) -> torch.Tensor:
+    _validate_model_family(model_family)
     tensors = load_file(path)
     if "latents" not in tensors:
         raise ValueError(f"{path}: missing 'latents' tensor; rebuild cache")
     tensor = tensors["latents"]
-    parsed = parse_cache_filename(path)
-    if tensor.ndim != 4 or tensor.shape[:2] != (128, 1):
-        raise ValueError(f"{path}: expected Mage-VAE latents [128,1,h,w]; rebuild cache")
+    anima = (model_family == "anima") or (
+        model_family in (None, "auto") and is_anima_cache_path(path)
+    )
+    expected_ch, scale = (16, 8) if anima else (128, 16)
+    parsed = parse_cache_filename(path, model_family="anima" if anima else "mage_flow")
+    if tensor.ndim != 4 or tensor.shape[:2] != (expected_ch, 1):
+        label = "Anima Wan2.1 VAE" if anima else "Mage-VAE"
+        raise ValueError(
+            f"{path}: expected {label} latents [{expected_ch},1,h,w]; rebuild cache"
+        )
     if tensor.dtype != torch.float32:
         raise ValueError(
             f"{path}: expected float32 cached latents, got {tensor.dtype}; rebuild cache"
         )
-    if parsed and tensor.shape[-2:] != (parsed[1][1] // 16, parsed[1][0] // 16):
+    if anima and (tensor.shape[-2] % 2 != 0 or tensor.shape[-1] % 2 != 0):
+        raise ValueError(
+            f"{path}: Anima latent spatial dimensions {tuple(tensor.shape[-2:])} must be even "
+            f"(patch_spatial=2 requires 16px pixel bucket alignment); rebuild cache"
+        )
+    if parsed and tensor.shape[-2:] != (parsed[1][1] // scale, parsed[1][0] // scale):
         raise ValueError(f"{path}: latent dimensions do not match the cache bucket")
     if not bool(torch.isfinite(tensor).all()):
         raise ValueError(f"{path}: cached latents contain NaN or Inf; rebuild cache")
@@ -241,23 +350,59 @@ def parse_original_size(meta: dict[str, str]) -> tuple[int, int] | None:
         return None
 
 
-def is_cached(image_path: str | Path, bucket: tuple[int, int]) -> bool:
-    return cache_path(image_path, bucket).exists()
+def is_cached(
+    image_path: str | Path,
+    bucket: tuple[int, int],
+    model_family: str | None = None,
+) -> bool:
+    return cache_path(image_path, bucket, model_family=model_family).exists()
 
 
-def parse_cache_filename(path: str | Path) -> tuple[str, tuple[int, int]] | None:
-    """`<stem>_1024x0576_trainer.safetensors` -> ("<stem>", (1024, 576)). None if it doesn't match."""
-    m = _CACHE_RE.match(Path(path).name)
+def parse_cache_filename(
+    path: str | Path,
+    model_family: str | None = None,
+) -> tuple[str, tuple[int, int]] | None:
+    """`<stem>_1024x0576[_anima]_trainer.safetensors` -> ("<stem>", (1024, 576)).
+
+    When `model_family` is explicitly `"anima"` only `_anima_trainer.safetensors` matches;
+    when explicitly non-Anima (`"mage_flow"`, `"flux3"`, `"moss_image"`) only
+    `_trainer.safetensors` (excluding `_anima_trainer.safetensors`) matches;
+    when `None` or `"auto"`, either format is parsed.
+    """
+    _validate_model_family(model_family)
+    name = Path(path).name
+    if model_family == "anima":
+        m = _ANIMA_CACHE_RE.match(name)
+    elif model_family in ("mage_flow", "flux3", "moss_image"):
+        if name.endswith(ANIMA_CACHE_SUFFIX):
+            return None
+        m = _CACHE_RE.match(name)
+    else:
+        m = _ANIMA_CACHE_RE.match(name) or _CACHE_RE.match(name)
     if not m:
         return None
     return m.group("stem"), (int(m.group("w")), int(m.group("h")))
 
 
-def find_cached_latents(root: str | Path) -> dict[str, list[tuple[Path, tuple[int, int]]]]:
-    """Map stem -> [(cache_path, bucket)]. A stem can have several if bucket config changed."""
+def find_cached_latents(
+    root: str | Path,
+    model_family: str | None = None,
+) -> dict[str, list[tuple[Path, tuple[int, int]]]]:
+    """Map stem -> [(cache_path, bucket)] for the selected model family only.
+
+    Non-Anima calls (`model_family=None` / `"auto"` / `"mage_flow"` / `"flux3"` / `"moss_image"`)
+    strictly ignore `*_anima_trainer.safetensors`, and `model_family="anima"` strictly ignores
+    non-Anima `*_trainer.safetensors`.
+    """
+    _validate_model_family(model_family)
+    is_anima = model_family == "anima"
+    suffix = ANIMA_CACHE_SUFFIX if is_anima else CACHE_SUFFIX
+    match_family = "anima" if is_anima else "mage_flow"
     out: dict[str, list[tuple[Path, tuple[int, int]]]] = {}
-    for p in sorted(Path(root).glob(f"*{CACHE_SUFFIX}")):
-        parsed = parse_cache_filename(p)
+    for p in sorted(Path(root).glob(f"*{suffix}")):
+        if not is_anima and p.name.endswith(ANIMA_CACHE_SUFFIX):
+            continue
+        parsed = parse_cache_filename(p, model_family=match_family)
         if parsed and not is_keymask(parsed[0] + ".png"):
             stem, bucket = parsed
             out.setdefault(stem, []).append((p, bucket))
@@ -292,7 +437,14 @@ class CacheAudit:
         )
 
 
-def audit_cache(root: str | Path, image_extensions: tuple[str, ...], *, allow_nl_only: bool = False) -> CacheAudit:
+def audit_cache(
+    root: str | Path,
+    image_extensions: tuple[str, ...],
+    model_family: str | None = None,
+    expected_provenance: dict | None = None,
+    *,
+    allow_nl_only: bool = False,
+) -> CacheAudit:
     """Check a directory before its images get deleted.
 
     Deleting source images is irreversible, so this verifies every cache file is non-empty,
@@ -301,12 +453,26 @@ def audit_cache(root: str | Path, image_extensions: tuple[str, ...], *, allow_nl
     """
     from .cache_provenance import file_sha256
 
+    _validate_model_family(model_family)
     root = Path(root)
-    cached = find_cached_latents(root)
+    cached = find_cached_latents(root, model_family=model_family)
+
+    required_prov: dict[str, object] = dict(expected_provenance) if expected_provenance else {}
+    if model_family == "anima":
+        required_prov.setdefault("layout", "16x1xh8xw8")
+        required_prov.setdefault("normalization", "wan21-zdim16")
+        required_prov.setdefault("encode_dtype", "float32")
+        required_prov.setdefault("storage_dtype", "float32")
 
     images_by_stem: dict[str, list[Path]] = {}
     for p in sorted(root.iterdir()):
-        if p.is_file() and p.suffix.lower() in image_extensions and not is_keymask(p) and not p.name.endswith(CACHE_SUFFIX):
+        if (
+            p.is_file()
+            and p.suffix.lower() in image_extensions
+            and not is_keymask(p)
+            and not p.name.endswith(CACHE_SUFFIX)
+            and not p.name.endswith(ANIMA_CACHE_SUFFIX)
+        ):
             images_by_stem.setdefault(p.stem, []).append(p)
     duplicate_stems = {
         stem: [p.name for p in ps] for stem, ps in sorted(images_by_stem.items()) if len(ps) > 1
@@ -331,7 +497,7 @@ def audit_cache(root: str | Path, image_extensions: tuple[str, ...], *, allow_nl
             try:
                 if p.stat().st_size == 0:
                     raise ValueError("empty cache file")
-                load_cached_latent(p)
+                load_cached_latent(p, model_family=model_family)
                 meta = read_cache_metadata(p)
             except Exception as exc:
                 corrupt_caches.append(f"{p.name}: {exc}")
@@ -349,6 +515,17 @@ def audit_cache(root: str | Path, image_extensions: tuple[str, ...], *, allow_nl
                     prov = None
             if prov is None or not prov.get("vae_sha256"):
                 unverified_provenance.append(p.name)
+            elif required_prov:
+                for key, expected_val in required_prov.items():
+                    if key == "vae_sha256" and not expected_val:
+                        continue
+                    if prov.get(key) != expected_val:
+                        corrupt_caches.append(
+                            f"{p.name}: provenance {key} mismatch "
+                            f"(got {prov.get(key)!r}, expected {expected_val!r})"
+                        )
+                        stem_ok = False
+                        break
 
             sizes.add(parse_original_size(meta))
             src_sha = meta.get("source_sha256")

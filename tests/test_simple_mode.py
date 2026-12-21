@@ -1545,6 +1545,394 @@ class TestQtSimpleMode(unittest.TestCase):
             finally:
                 self._close_gui(gui)
 
+    def test_qt_simple_mode_model_family_toggle_anima_and_moss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            gui, _, _ = self._make_gui(root, ui_mode="simple")
+            try:
+                gui._on_simple_patch({"datasets": [{"path": str(images), "num_repeats": 1}]})
+                self.app.processEvents()
+                sw = gui.simple_widget
+
+                # Default starts on MOSS-Image.
+                self.assertTrue(sw.model_family_moss_btn.isChecked())
+                self.assertFalse(sw.model_family_anima_btn.isChecked())
+                self.assertIn("MOSS-IMAGE", sw.header_title_label.text())
+                self.assertIn("4e-4", sw.lr_hint_label.text())
+                self.assertTrue(sw.caption_variations_spin.isEnabled())
+
+                # Click Anima -> switches to Anima LoRA defaults & live Qwen3-0.6B UI state.
+                sw.model_family_anima_btn.click()
+                self.app.processEvents()
+                self.assertTrue(sw.model_family_anima_btn.isChecked())
+                self.assertFalse(sw.model_family_moss_btn.isChecked())
+                self.assertIn("ANIMA", sw.header_title_label.text())
+                self.assertIn("Anima", sw.model_card_box.title())
+                self.assertIn("2e-5", sw.lr_hint_label.text())
+                self.assertFalse(sw.caption_variations_spin.isEnabled())
+                self.assertIn("Qwen3-0.6B", sw.vars_hint_label.text())
+
+                flat_anima = gui.collect()
+                self.assertEqual(flat_anima["train.model_family"], "anima")
+                self.assertAlmostEqual(float(flat_anima["optimizer.lr"]), 2e-5)
+                self.assertEqual(flat_anima["train.batch_size"], 10)
+                self.assertEqual(flat_anima["train.epochs"], 20)
+                self.assertFalse(flat_anima["train.cache_text_embeddings"])
+                self.assertEqual(flat_anima["dataset.bucket_reso_steps"], 16)
+                self.assertEqual(flat_anima["quant.mode"], "none")
+                self.assertEqual(flat_anima["dataset.path"], str(images))
+                self.assertEqual(detect_expert_settings(flat_anima), [])
+                self.assertTrue(gui.start_btn.isEnabled())
+
+                # Click MOSS-Image -> cleanly restores MOSS Simple Mode defaults while keeping datasets.
+                sw.model_family_moss_btn.click()
+                self.app.processEvents()
+                self.assertTrue(sw.model_family_moss_btn.isChecked())
+                self.assertIn("MOSS-IMAGE", sw.header_title_label.text())
+                self.assertIn("4e-4", sw.lr_hint_label.text())
+                self.assertTrue(sw.caption_variations_spin.isEnabled())
+                flat_moss = gui.collect()
+                self.assertEqual(flat_moss["train.model_family"], "moss_image")
+                self.assertAlmostEqual(float(flat_moss["optimizer.lr"]), 4e-4)
+                self.assertEqual(flat_moss["train.batch_size"], 4)
+                self.assertEqual(flat_moss["train.epochs"], 10)
+                self.assertTrue(flat_moss["train.cache_text_embeddings"])
+                self.assertEqual(flat_moss["dataset.bucket_reso_steps"], 32)
+                self.assertEqual(flat_moss["quant.preset"], "standard")
+                self.assertEqual(flat_moss["dataset.path"], str(images))
+                self.assertEqual(detect_expert_settings(flat_moss), [])
+            finally:
+                self._close_gui(gui)
+
+
+class TestAnimaSimpleModeAndExpertRules(unittest.TestCase):
+    def setUp(self):
+        clear_checkpoint_compat_cache()
+
+    def test_anima_simple_defaults_linux_and_windows_load_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+
+            for platform, expected_attn in (("linux", "torch_varlen"), ("win32", "flash_attn_2")):
+                flat = simple_defaults(platform, model_family="anima")
+                self.assertEqual(detect_expert_settings(flat), [])
+                view = derive_simple_view(flat, platform=platform)
+                self.assertEqual(view["modelFamily"], "anima")
+                self.assertTrue(view["liveTextEncoder"])
+                self.assertAlmostEqual(view["defaultLr"], 2e-5)
+                self.assertAlmostEqual(view["lr"], 2e-5)
+                self.assertEqual(view["rank"], 16)
+                self.assertAlmostEqual(view["alpha"], 16.0)
+                self.assertEqual(view["lengthUnit"], "epochs")
+                self.assertEqual(view["lengthValue"], 20)
+                self.assertEqual(view["resolutionRows"][0]["batch_size"], 10)
+                self.assertEqual(view["captionVariations"], 0)
+                self.assertIn("Qwen3-0.6B", view["defaultsSummary"])
+                self.assertIn("BF16", view["defaultsSummary"])
+
+                cfg, saved_path = _roundtrip_load_config(
+                    flat | {"dataset.path": str(images)},
+                    root,
+                    f"anima-defaults-{platform}.toml",
+                )
+                reloaded_raw = bridge.flatten(bridge.read_toml(saved_path))
+                reloaded = normalize(
+                    bridge.defaults(reloaded_raw.get("optimizer.kind", "adamw")) | reloaded_raw
+                )
+                self.assertEqual(detect_expert_settings(reloaded), [])
+
+                self.assertEqual(cfg.train.model_family, "anima")
+                self.assertEqual(cfg.train.dtype, "bfloat16")
+                self.assertEqual(cfg.train.compile, "default")
+                self.assertFalse(cfg.train.cache_text_embeddings)
+                self.assertEqual(cfg.train.caption_variations, 0)
+                self.assertEqual(cfg.train.attention_backend, expected_attn)
+                self.assertEqual(cfg.train.batch_size, 10)
+                self.assertEqual(cfg.train.epochs, 20)
+                self.assertIsNone(cfg.train.max_steps)
+
+                self.assertEqual(cfg.adapter.kind, "lora")
+                self.assertEqual(cfg.adapter.rank, 16)
+                self.assertEqual(cfg.adapter.alpha, 16.0)
+                self.assertFalse(cfg.adapter.anima_train_llm_adapter)
+
+                self.assertEqual(cfg.quant.mode, "none")
+                self.assertFalse(cfg.quant.quantize_text_encoder)
+
+                self.assertEqual(cfg.flow.timestep_sample_method, "logit_normal")
+                self.assertAlmostEqual(cfg.flow.sigmoid_scale, 1.2)
+                self.assertAlmostEqual(cfg.flow.shift, 1.0)
+                self.assertFalse(cfg.flow.res_shift)
+                self.assertFalse(cfg.flow.flux_shift)
+                self.assertFalse(cfg.flow.cabal_shift)
+
+                self.assertEqual(cfg.dataset.source, "latents")
+                self.assertEqual(cfg.dataset.resolution, 1024)
+                self.assertEqual(cfg.dataset.bucket_reso_steps, 16)
+
+                self.assertEqual(cfg.optimizer.kind, "adamw8bit")
+                self.assertAlmostEqual(cfg.optimizer.lr, 2e-5)
+                self.assertTrue(cfg.optimizer.quantize_state)
+                self.assertTrue(cfg.optimizer.use_kahan)
+
+    def test_anima_expert_detection_flags_non_default_settings(self):
+        base = simple_defaults("linux", model_family="anima")
+        self.assertEqual(detect_expert_settings(base), [])
+
+        flagged_cases = (
+            ({"adapter.anima_train_llm_adapter": True}, "anima_train_llm_adapter"),
+            ({"adapter.init": "riemann_loi"}, "riemann_loi"),
+            ({"train.grad_align": "t3"}, "grad_align"),
+            ({"quant.mode": "frozen"}, "quantized anima"),
+            ({"quant.quantize_text_encoder": True}, "quantize_text_encoder"),
+            ({"flow.timestep_sample_method": "moss"}, "moss"),
+            ({"optimizer.kind": "mnd"}, "mnd"),
+            ({"optimizer.kind": "riemannion"}, "riemannion"),
+        )
+        for override, expected in flagged_cases:
+            joined = "\n".join(detect_expert_settings(base | override)).lower()
+            self.assertIn(expected, joined, f"Expected {expected!r} for {override!r}, got {joined!r}")
+
+    def test_anima_family_switch_preserves_user_data_single_files_and_staged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            models = root / "anima_models"
+            models.mkdir()
+            tf = models / "anima-base-v1.0.safetensors"
+            te = models / "qwen_3_06b_base.safetensors"
+            vae = models / "qwen_image_vae.safetensors"
+            for p in (tf, te, vae):
+                save_file({"w.weight": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(p))
+
+            moss = simple_defaults("linux") | {
+                "dataset.path": str(images),
+                "train.output_dir": str(root / "out"),
+                "train.run_name": "my-custom-lora",
+                "dataset.caption.caption_mode": "mixed",
+                "dataset.caption.shuffle_tags": True,
+            }
+            anima, notes = apply_simple_patch(moss, {"modelFamily": "anima"}, platform="linux")
+            self.assertTrue(notes)
+            self.assertEqual(anima["train.model_family"], "anima")
+            self.assertEqual(anima["dataset.path"], str(images))
+            self.assertEqual(anima["train.output_dir"], str(root / "out"))
+            self.assertEqual(anima["train.run_name"], "my-custom-lora")
+            self.assertEqual(anima["dataset.caption.caption_mode"], "mixed")
+            self.assertTrue(anima["dataset.caption.shuffle_tags"])
+            self.assertFalse(anima["train.cache_text_embeddings"])
+            self.assertEqual(anima["train.caption_variations"], 0)
+            self.assertAlmostEqual(float(anima["optimizer.lr"]), 2e-5)
+            self.assertEqual(anima["train.batch_size"], 10)
+            self.assertEqual(anima["train.epochs"], 20)
+            self.assertEqual(anima["dataset.bucket_reso_steps"], 16)
+            self.assertEqual(detect_expert_settings(anima), [])
+
+            # Editing caption augmentations on live-Qwen3 Anima does NOT auto-enable text caching.
+            anima_aug, _ = apply_simple_patch(anima, {"tagDropout": 0.1}, platform="linux")
+            self.assertFalse(anima_aug["train.cache_text_embeddings"])
+            self.assertEqual(anima_aug["train.caption_variations"], 0)
+
+            # Single Files and Staged modes preserve model_family == 'anima'.
+            anima_sf, _ = apply_simple_patch(
+                anima_aug,
+                {
+                    "modelSourceMode": "single_files",
+                    "transformerPath": str(tf),
+                    "textEncoderPath": str(te),
+                    "vaePath": str(vae),
+                },
+                platform="linux",
+            )
+            self.assertEqual(anima_sf["train.model_family"], "anima")
+            cfg_sf, _ = _roundtrip_load_config(anima_sf, root, "anima_single_files.toml")
+            self.assertEqual(cfg_sf.train.model_family, "anima")
+            self.assertEqual(cfg_sf.train.transformer_path, str(tf))
+            self.assertEqual(cfg_sf.train.text_encoder_path, str(te))
+            self.assertEqual(cfg_sf.train.vae_path, str(vae))
+
+            anima_staged, _ = apply_simple_patch(
+                anima_sf, {"resolutionMode": "staged"}, platform="linux"
+            )
+            self.assertEqual(anima_staged["train.model_family"], "anima")
+            self.assertTrue(anima_staged["resolution_schedule.enabled"])
+            cfg_st, _ = _roundtrip_load_config(anima_staged, root, "anima_staged.toml")
+            self.assertEqual(cfg_st.train.model_family, "anima")
+            self.assertTrue(cfg_st.resolution_schedule.enabled)
+
+            # Switch back to MOSS-Image restores MOSS defaults while preserving user data.
+            back_moss, _ = apply_simple_patch(
+                anima_staged, {"modelFamily": "moss_image"}, platform="linux"
+            )
+            self.assertEqual(back_moss["train.model_family"], "moss_image")
+            self.assertEqual(back_moss["dataset.path"], str(images))
+            self.assertEqual(back_moss["train.output_dir"], str(root / "out"))
+            self.assertEqual(back_moss["train.run_name"], "my-custom-lora")
+            self.assertTrue(back_moss["train.cache_text_embeddings"])
+            self.assertEqual(back_moss["train.caption_variations"], 15)
+            self.assertAlmostEqual(float(back_moss["optimizer.lr"]), 4e-4)
+            self.assertEqual(back_moss["dataset.bucket_reso_steps"], 32)
+            self.assertEqual(detect_expert_settings(back_moss), [])
+
+    def test_anima_session_rpc_cache_audit_and_suffix_exclusion(self):
+        from trainer.data.cache import ANIMA_CACHE_SUFFIX
+        from trainer.electron_backend.__main__ import wire_value
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            # Presence of an Anima latent cache file must not trip encode-caption checks.
+            (images / f"sample{ANIMA_CACHE_SUFFIX}").write_bytes(b"")
+
+            session = Session(
+                root=root,
+                config_dir=root / "configs",
+                preferences=Preferences(root / "prefs" / "gui.json"),
+                gpus=[dict(index=0, name="Test GPU")],
+            )
+            try:
+                server = Server(session, lambda msg: None)
+                server.methods["mode.set"]({"mode": "simple", "resetToSimple": True})
+                state = server.methods["simple.edit"](
+                    {
+                        "patch": {
+                            "modelFamily": "anima",
+                            "datasets": [{"path": str(images), "num_repeats": 1}],
+                        }
+                    }
+                )
+                # Simple view must be strictly JSON-serializable, and full state serializes via wire_value.
+                json.dumps(state["simple"])
+                roundtripped = json.loads(json.dumps(wire_value(state)))
+                self.assertEqual(roundtripped["simple"]["modelFamily"], "anima")
+                self.assertTrue(roundtripped["simple"]["liveTextEncoder"])
+                self.assertAlmostEqual(roundtripped["simple"]["defaultLr"], 2e-5)
+                self.assertTrue(roundtripped["validation"]["valid"], roundtripped["validation"]["error"])
+
+                cache_argv = session.cache_jobs(session.flat)[0].launch.argv
+                self.assertIn("--model-family", cache_argv)
+                self.assertEqual(cache_argv[cache_argv.index("--model-family") + 1], "anima")
+                self.assertIn("--bucket-reso-steps", cache_argv)
+                self.assertEqual(cache_argv[cache_argv.index("--bucket-reso-steps") + 1], "16")
+
+                vae_path = str(root / "qwen_image_vae.safetensors")
+                audit_argv = session._audit_job_launch(
+                    session.flat | {"train.vae_path": vae_path}, str(images)
+                ).argv
+                self.assertIn("--model-family", audit_argv)
+                self.assertEqual(audit_argv[audit_argv.index("--model-family") + 1], "anima")
+                self.assertIn("--vae-path", audit_argv)
+                self.assertEqual(audit_argv[audit_argv.index("--vae-path") + 1], vae_path)
+
+                # _check_encode_captions should pass cleanly when only cache files exist.
+                session._check_encode_captions(session.flat | {"dataset.source": "encode"})
+            finally:
+                session.close()
+
+    def test_expert_rules_for_anima_mnd_riemannion_and_grad_align(self):
+        base = normalize(
+            bridge.defaults()
+            | {
+                "dataset.path": "/tmp/images",
+                "train.model_family": "anima",
+                "adapter.kind": "lora",
+            }
+        )
+        ev_anima = evaluate(base)
+        self.assertTrue(ev_anima["enabled"]["train.tokenizer_2_path"])
+        self.assertTrue(ev_anima["enabled"]["adapter.anima_train_llm_adapter"])
+        self.assertTrue(ev_anima["enabled"]["adapter.init"])
+        self.assertTrue(ev_anima["enabled"]["block_lr.enabled"])
+        self.assertFalse(ev_anima["enabled"]["train.flux2_vae"])
+        self.assertFalse(ev_anima["enabled"]["train.compile_text_encoder"])
+        self.assertFalse(ev_anima["enabled"]["optimizer.mnd_beta2"])
+        self.assertFalse(ev_anima["enabled"]["optimizer.riemann_loi_batches"])
+        self.assertFalse(ev_anima["enabled"]["train.grad_align_eta"])
+        self.assertFalse(ev_anima["enabled"]["train.grad_align_steps"])
+
+        # MOSS disables Anima-specific controls.
+        ev_moss = evaluate(normalize(base | {"train.model_family": "moss_image"}, base))
+        self.assertFalse(ev_moss["enabled"]["train.tokenizer_2_path"])
+        self.assertFalse(ev_moss["enabled"]["adapter.anima_train_llm_adapter"])
+
+        # MND enables mnd_* and gates angular_ball_clip on mnd_angular_ball.
+        mnd_flat = normalize(base | {"optimizer.kind": "mnd"}, base)
+        ev_mnd = evaluate(mnd_flat)
+        self.assertTrue(ev_mnd["enabled"]["optimizer.mnd_beta2"])
+        self.assertTrue(ev_mnd["enabled"]["optimizer.mnd_angular_ball"])
+        self.assertFalse(ev_mnd["enabled"]["optimizer.mnd_angular_ball_clip"])
+        ev_mnd_ball = evaluate(mnd_flat | {"optimizer.mnd_angular_ball": True})
+        self.assertTrue(ev_mnd_ball["enabled"]["optimizer.mnd_angular_ball_clip"])
+
+        # Riemannion disables fused_optimizer_groups and resets it to 0.
+        riem_flat = normalize(
+            base | {"optimizer.kind": "riemannion", "optimizer.fused_optimizer_groups": 4},
+            base,
+        )
+        self.assertEqual(riem_flat["optimizer.fused_optimizer_groups"], 0)
+        ev_riem = evaluate(riem_flat)
+        self.assertFalse(ev_riem["enabled"]["optimizer.fused_optimizer_groups"])
+        self.assertFalse(ev_riem["enabled"]["optimizer.mnd_beta2"])
+
+        # Riemann LOI fields activate only for adapter.kind == 'lora' and adapter.init == 'riemann_loi'.
+        ev_loi = evaluate(base | {"adapter.init": "riemann_loi"})
+        self.assertTrue(ev_loi["enabled"]["optimizer.riemann_loi_batches"])
+        self.assertTrue(ev_loi["enabled"]["optimizer.riemann_loi_scale"])
+        self.assertTrue(ev_loi["enabled"]["optimizer.riemann_loi_zero_offset"])
+        ev_loi_fft = evaluate(
+            normalize(base | {"adapter.kind": "none", "adapter.init": "riemann_loi"}, base)
+        )
+        self.assertFalse(ev_loi_fft["enabled"]["optimizer.riemann_loi_batches"])
+
+        # Gradient alignment T³ vs Nexus rules & fused/gradient_release lockouts.
+        t3_flat = normalize(
+            base
+            | {
+                "train.grad_align": "t3",
+                "optimizer.fused_optimizer_groups": 2,
+                "optimizer.gradient_release": True,
+            },
+            base,
+        )
+        self.assertEqual(t3_flat["optimizer.fused_optimizer_groups"], 0)
+        self.assertFalse(t3_flat["optimizer.gradient_release"])
+        ev_t3 = evaluate(t3_flat)
+        self.assertTrue(ev_t3["enabled"]["train.grad_align_eta"])
+        self.assertTrue(ev_t3["enabled"]["train.grad_align_targets"])
+        self.assertFalse(ev_t3["enabled"]["train.grad_align_steps"])
+        self.assertFalse(ev_t3["enabled"]["optimizer.fused_optimizer_groups"])
+        self.assertFalse(ev_t3["enabled"]["optimizer.gradient_release"])
+
+        ev_nexus = evaluate(normalize(base | {"train.grad_align": "nexus"}, base))
+        self.assertTrue(ev_nexus["enabled"]["train.grad_align_steps"])
+
+        # Block LR preview uses 28 blocks for Anima and auto-shapes default MOSS ranges to 0..27.
+        self.assertEqual(len(ev_anima["blockLRPreview"]["multipliers"]), 28)
+        self.assertEqual(len(ev_moss["blockLRPreview"]["multipliers"]), 42)
+        anima_blr = normalize(base | {"block_lr.enabled": True}, base)
+        self.assertEqual(max(r["end"] for r in anima_blr["block_lr.ranges"]), 27)
+        ev_anima_blr = evaluate(anima_blr)
+        self.assertEqual(ev_anima_blr["blockLRPreview"]["error"], "")
+        self.assertEqual(len(ev_anima_blr["blockLRPreview"]["multipliers"]), 28)
+
+        # Switching MOSS mixed_json -> Anima auto-converts caption mode to 'mixed'.
+        moss_json = simple_defaults("linux") | {
+            "dataset.path": "/tmp/images",
+            "dataset.caption.caption_mode": "mixed_json",
+        }
+        anima_from_json, json_notes = apply_simple_patch(
+            moss_json, {"modelFamily": "anima"}, platform="linux"
+        )
+        self.assertEqual(anima_from_json["dataset.caption.caption_mode"], "mixed")
+        self.assertTrue(any("MOSS JSON" in n for n in json_notes))
+        self.assertTrue(evaluate(anima_from_json, ui_mode="simple")["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()

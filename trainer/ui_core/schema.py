@@ -425,15 +425,16 @@ SPEC: dict[str, Spec] = {
     ),
     "train.model_family": _spec(
         "Model family",
-        "MOSS-Image: Tier 1 (primary support). Mage-Flow and FLUX.3: Tier 3 (may be removed). Tier 2 is reserved for future integrations.",
+        "MOSS-Image and Anima: Tier 1 (primary support). Mage-Flow and FLUX.3: Tier 3 (may be removed).",
         lambda: F.ChoiceEditor(
             [
                 "Auto-detect",
                 "MOSS-Image (Tier 1)",
+                "Anima (Tier 1)",
                 "Mage-Flow (Tier 3)",
                 "FLUX.3 (Tier 3)",
             ],
-            ["auto", "moss_image", "mage_flow", "flux3"],
+            ["auto", "moss_image", "anima", "mage_flow", "flux3"],
         ),
     ),
     "train.model_path": _spec(
@@ -469,8 +470,39 @@ SPEC: dict[str, Spec] = {
     ),
     "train.tokenizer_path": _spec(
         "Tokenizer directory (optional)",
-        "Override tokenizer assets. Blank uses the bundled Qwen3-VL tokenizer for a separate encoder file, or the Diffusers text_encoder directory.",
+        "Override tokenizer assets. Blank uses the bundled Qwen3-VL / Qwen3 tokenizer for a separate encoder file, or the Diffusers text_encoder directory.",
         lambda: F.PathEditor("folder"),
+    ),
+    "train.tokenizer_2_path": _spec(
+        "T5XXL tokenizer directory (Anima)",
+        "Optional override for Anima's secondary T5XXL tokenizer (used by Anima's LLM adapter). Blank falls back to <model_path>/tokenizer_2 or the bundled offline Anima assets.",
+        lambda: F.PathEditor("folder"),
+    ),
+    "train.grad_align": _spec(
+        "Gradient alignment",
+        "Optimizer-agnostic cross-batch gradient alignment. T³ (First-Order Training-Time Testing) takes a normalized trial step on half A and evaluates half Q. Nexus runs K inner normalized-SGD micro-steps to seek common minima. Off is standard training.",
+        lambda: F.ChoiceEditor(
+            ["Off", "T³ (Training-Time Testing)", "Nexus (Common Minima)"],
+            ["none", "t3", "nexus"],
+        ),
+    ),
+    "train.grad_align_eta": _spec(
+        "Alignment step radius (η / γ)",
+        "Normalized trial shift L2 radius η for T³ (default 0.3) or inner normalized-SGD step size γ for Nexus.",
+        lambda: F.FloatEditor(1e-6, 100.0, 0.05, 4),
+    ),
+    "train.grad_align_steps": _spec(
+        "Nexus inner steps (K)",
+        "Number of inner normalized-SGD micro-steps per outer update for Nexus (requires K >= 2).",
+        lambda: F.IntEditor(2, 32),
+    ),
+    "train.grad_align_targets": _spec(
+        "Alignment target parameters",
+        "Subset of trainable parameters shifted during T³ trial / Nexus inner steps (non-selected trainable parameters still receive averaged gradients).",
+        lambda: F.ChoiceEditor(
+            ["All trainable", "LoRA adapters", "MLP / FFN", "Attention"],
+            ["all", "lora", "mlp", "attn"],
+        ),
     ),
     "train.run_name": _spec(
         "Run name",
@@ -1253,6 +1285,66 @@ SPEC: dict[str, Spec] = {
         "Only used by Optimi SGD.",
         lambda: F.FloatEditor(0.0, 0.9999, 0.01, 4),
     ),
+    "optimizer.mnd_beta2": _spec(
+        "MND beta2 (optional)",
+        "Optional separate Kronecker factor discount in (0, 1) for MND (beta_2). Empty uses Algorithm 1's shared beta rule.",
+        lambda: F.SciEditor("shared beta", optional=True),
+    ),
+    "optimizer.mnd_centered": _spec(
+        "MND centered residuals",
+        "Use centered gradient residuals (G_t - M_{t-1}) for Kronecker covariance updates.",
+        lambda: F.BoolEditor("Centered residuals (G_t - M_{t-1})"),
+        inline_label=True,
+    ),
+    "optimizer.mnd_num_sweeps": _spec(
+        "MND KL sweeps",
+        "Alternating row-then-column KL-projection sweeps per step (default 1).",
+        lambda: F.IntEditor(1, 16),
+    ),
+    "optimizer.mnd_angular_ball": _spec(
+        "MND angular ball",
+        "Apply pre-ball RMS-clipped, SNR-damped geodesic updates on 2D+ parameters (weight_decay sets radial ceiling).",
+        lambda: F.BoolEditor("Angular ball geodesic step"),
+        inline_label=True,
+    ),
+    "optimizer.mnd_angular_ball_clip": _spec(
+        "MND angular ball clip",
+        "Pre-ball RMS clip threshold and SNR damping reference when angular ball is enabled (default 1.0; empty disables clipping).",
+        lambda: F.SciEditor("1.0 (empty = unclipped)", optional=True),
+    ),
+    "optimizer.mnd_cautious": _spec(
+        "MND cautious update",
+        "Mask update coordinates that disagree in sign with the current gradient.",
+        lambda: F.BoolEditor("Cautious sign-agreement masking"),
+        inline_label=True,
+    ),
+    "optimizer.mnd_lr_1d": _spec(
+        "MND 1D/0D LR (optional)",
+        "Optional separate learning rate for 0D/1D parameters (scales proportionally with LR schedule). Empty uses main LR.",
+        lambda: F.SciEditor("same as lr", optional=True),
+    ),
+    "optimizer.mnd_compile_step": _spec(
+        "MND compile step",
+        "Wrap MND's per-parameter update pipeline in torch.compile.",
+        lambda: F.BoolEditor("Compile MND step (torch.compile)"),
+        inline_label=True,
+    ),
+    "optimizer.riemann_loi_batches": _spec(
+        "LOI calibration batches",
+        "Number of calibration batches used to estimate the initial gradient for RiemannLoRA Locally Optimal Initialization (adapter.init='riemann_loi').",
+        lambda: F.IntEditor(1, 128),
+    ),
+    "optimizer.riemann_loi_scale": _spec(
+        "LOI initial scale",
+        "Initial singular value scale ε for Locally Optimal Initialization ΔW_0.",
+        lambda: F.SciEditor("1e-3"),
+    ),
+    "optimizer.riemann_loi_zero_offset": _spec(
+        "LOI zero-offset mode",
+        "Initialize lora_B = 0 and align lora_A with top-r gradient singular vectors without modifying base weights (required for frozen quantized bases).",
+        lambda: F.BoolEditor("Zero-offset LOI (safe for frozen quantized bases)"),
+        inline_label=True,
+    ),
     # ------------------------------------------------------------------ schedule
     "schedule.kind": _spec(
         "Schedule",
@@ -1374,6 +1466,28 @@ SPEC: dict[str, Spec] = {
         lambda: F.BoolEditor("Train MOSS text-refinement adapters"),
         inline_label=True,
     ),
+    "adapter.anima_train_llm_adapter": _spec(
+        "Train Anima LLM adapter",
+        "Anima adapters only. Off (default) freezes Anima's 6-layer LLM adapter and trains only the 28 DiT blocks. "
+        "On injects adapter layers into llm_adapter as well (runs llm_adapter under autograd).",
+        lambda: F.BoolEditor("Train Anima LLM adapter"),
+        inline_label=True,
+    ),
+    "adapter.init": _spec(
+        "LoRA initialization",
+        "PEFT LoRA initialization strategy. 'Random' is standard Kaiming A + zero B. 'Riemannion LOI' uses Section 5 "
+        "Locally Optimal Initialization (top-2r calibration gradient singular subspaces). Spectrum bands initialize A from base weight SVD.",
+        lambda: F.ChoiceEditor(
+            [
+                "Random (PEFT default)",
+                "Riemannion LOI (gradient top-2r)",
+                "Spectrum Top",
+                "Spectrum Mid",
+                "Spectrum Bottom",
+            ],
+            ["random", "riemann_loi", "top", "mid", "bottom"],
+        ),
+    ),
     "adapter.rank": _spec(
         "Rank / dimension",
         "LoRA rank / LoKr decomposition dimension. LoKr factor and rank jointly determine size; factor 1 alone is not dense. "
@@ -1421,11 +1535,11 @@ SPEC: dict[str, Spec] = {
     ),
     # ------------------------------------------------------------------ quant
     "quant.preset": _spec(
-        "MOSS adapter preset",
+        "MOSS / Anima adapter preset",
         "Standard: UINT8 storage with BF16 matmul. Balanced: Hadamard rotation + INT8 matmul. "
         "Fast: INT8 matmul without rotation. Presets override the locked quantization fields; "
         "Custom preserves manual settings. Balanced/Fast support BF16 PEFT LoRA/LoKr, bypass LyCORIS LoCon/LoKr, or LyCORIS DoRA. "
-        "These presets are for MOSS adapters, not full finetuning.",
+        "These presets are for MOSS-Image and Anima BF16 adapters, not full finetuning.",
         lambda: F.ChoiceEditor(
             [
                 "Custom",
@@ -1483,9 +1597,9 @@ SPEC: dict[str, Spec] = {
     ),
     "quant.skip_policy": _spec(
         "Skip policy",
-        "Input/output and timestep projections stay in high precision. Optional policies also protect modulation or MLP down projections.",
+        "Input/output and timestep projections stay in high precision. Optional policies also protect modulation, Anima INT8 matmul outlier layers (anima_int8_mm), or MLP down projections.",
         lambda: F.ChoiceEditor(
-            ["default", "first_block_adaln", "all_adaln", "mlp_down"]
+            ["default", "first_block_adaln", "all_adaln", "anima_int8_mm", "mlp_down"]
         ),
     ),
     "quant.extra_skip": _spec(
@@ -1641,6 +1755,7 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                     "train.vae_path",
                     "train.flux2_vae",
                     "train.tokenizer_path",
+                    "train.tokenizer_2_path",
                     "train.output_dir",
                     "train.run_name",
                 ],
@@ -1765,6 +1880,31 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                 ],
             ),
             (
+                "MND / Riemannion",
+                [
+                    "optimizer.mnd_beta2",
+                    "optimizer.mnd_centered",
+                    "optimizer.mnd_num_sweeps",
+                    "optimizer.mnd_angular_ball",
+                    "optimizer.mnd_angular_ball_clip",
+                    "optimizer.mnd_cautious",
+                    "optimizer.mnd_lr_1d",
+                    "optimizer.mnd_compile_step",
+                    "optimizer.riemann_loi_batches",
+                    "optimizer.riemann_loi_scale",
+                    "optimizer.riemann_loi_zero_offset",
+                ],
+            ),
+            (
+                "Gradient Alignment (T³ / Nexus)",
+                [
+                    "train.grad_align",
+                    "train.grad_align_eta",
+                    "train.grad_align_steps",
+                    "train.grad_align_targets",
+                ],
+            ),
+            (
                 "Learning Rate Schedule",
                 [
                     "schedule.kind",
@@ -1804,9 +1944,11 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                     "adapter.rank",
                     "adapter.dtype",
                     "adapter.alpha",
+                    "adapter.init",
                     "adapter.dropout",
                     "adapter.loraplus_lr_ratio",
                     "adapter.moss_train_text_refiner",
+                    "adapter.anima_train_llm_adapter",
                 ],
             ),
             ("Full Finetuning", ["component_lr.adaln"]),
@@ -1988,5 +2130,7 @@ TRANSFORMED_GROUP_TITLES.update(
         "REX / ReREX",
         "Per-Component Learning Rates",
         "Optimizer State",
+        "MND / Riemannion",
+        "Gradient Alignment (T³ / Nexus)",
     }
 )

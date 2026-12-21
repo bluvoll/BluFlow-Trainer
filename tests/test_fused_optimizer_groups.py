@@ -52,7 +52,7 @@ def test_fused_optimizer_groups_config_guards(tmp_path: Path):
 
     for kind in OPTIMIZERS:
         assert optimizer_defaults(kind)["fused_optimizer_groups"] == 0
-        assert supports(kind, "fused_optimizer_groups") is True
+        assert supports(kind, "fused_optimizer_groups") is (kind != "riemannion")
 
 
 def test_fused_partition_balances_numel_and_respects_param_order():

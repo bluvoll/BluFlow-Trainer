@@ -38,6 +38,7 @@ from .simple_mode import (
 from .process import (Job, Launch, ProcessRunner, audit_launch, cache_launch, concat_launch,
                       train_launch, training_env, toolchain_jobs, calibration_launch)
 from .schema import LAYOUT, SPEC
+from ..ui_core import config as _ui_core_config  # noqa: F401 - registers shared _RULES extensions
 from ..ui_core.rules import captions_optional as _captions_optional
 from ..ui_core.simple_mode import (
     apply_simple_patch,
@@ -81,6 +82,7 @@ def detect_gpus() -> list[tuple[int, str]]:
     VRAM than every measurement in this repo assumes.
     """
     try:
+        import os
         import subprocess
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
@@ -92,6 +94,14 @@ def detect_gpus() -> list[tuple[int, str]]:
                 continue
             idx, _, name = line.partition(",")
             gpus.append((int(idx.strip()), name.strip()))
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if cvd is not None and cvd.strip() and gpus:
+            parts = [p.strip() for p in cvd.split(",") if p.strip()]
+            if parts and all(p.isdigit() for p in parts):
+                by_idx = {i: n for i, n in gpus}
+                filtered = [(int(p), by_idx[int(p)]) for p in parts if int(p) in by_idx]
+                if filtered:
+                    gpus = filtered
         return gpus or [(0, "GPU 0")]
     except Exception:
         return [(0, "GPU 0")]
@@ -380,6 +390,8 @@ class TrainingGUI(QtWidgets.QWidget):
             )
         ):
             self._simple_model_source_mode = "single_files"
+        elif "modelFamily" in patch or "model_family" in patch:
+            self._simple_model_source_mode = None
         flat = self.collect()
         try:
             updated, notes = apply_simple_patch(flat, patch, platform=sys.platform)
@@ -872,6 +884,7 @@ class TrainingGUI(QtWidgets.QWidget):
         self._last_caption_mode = flat.get("dataset.caption.caption_mode")
         self._last_resolution_unit = flat.get('resolution_schedule.unit', 'steps')
         self._last_optimizer_kind = flat.get("optimizer.kind")
+        self._last_model_family = flat.get("train.model_family")
         self._last_adapter_selection = (flat.get("adapter.kind"), flat.get("adapter.lycoris_algo"))
         self._last_quant_selection = (flat.get("quant.preset"), flat.get("quant.mode"))
         self._last_pack_resolutions = bool(flat.get("train.pack_resolutions"))
@@ -1039,6 +1052,7 @@ class TrainingGUI(QtWidgets.QWidget):
         previous['resolution_schedule.enabled'] = getattr(self, '_last_resolution_enabled', False)
         previous['resolution_schedule.unit'] = getattr(self, '_last_resolution_unit', 'steps')
         previous['optimizer.kind'] = getattr(self, '_last_optimizer_kind', flat.get('optimizer.kind'))
+        previous['train.model_family'] = getattr(self, '_last_model_family', flat.get('train.model_family'))
         previous['adapter.kind'], previous['adapter.lycoris_algo'] = getattr(self, '_last_adapter_selection', (None, None))
         previous['quant.preset'], previous['quant.mode'] = getattr(
             self, '_last_quant_selection', (flat.get('quant.preset'), flat.get('quant.mode'))
@@ -1063,6 +1077,7 @@ class TrainingGUI(QtWidgets.QWidget):
         self._last_caption_mode = normalized.get("dataset.caption.caption_mode")
         self._last_resolution_unit = normalized.get('resolution_schedule.unit', 'steps')
         self._last_optimizer_kind = normalized.get('optimizer.kind')
+        self._last_model_family = normalized.get('train.model_family')
         self._last_adapter_selection = (normalized.get('adapter.kind'), normalized.get('adapter.lycoris_algo'))
         self._last_quant_selection = (normalized.get('quant.preset'), normalized.get('quant.mode'))
         self._last_pack_resolutions = bool(normalized.get('train.pack_resolutions'))
@@ -1574,15 +1589,17 @@ class TrainingGUI(QtWidgets.QWidget):
         tiers = flat.get("dataset.resolutions") or [flat.get("dataset.resolution") or 1024]
         chosen = self.selected_gpus()
         devices = ",".join(str(i) for i in chosen) if len(chosen) > 1 else ""
+        family = flat.get("train.model_family") or "auto"
+        default_step = 16 if family == "anima" else 64
         return [Job(cache_launch(
             pth, flat.get("train.model_path") or "", tiers,
             vae_path=flat.get("train.vae_path"),
             flux2_vae=bool(flat.get("train.flux2_vae")),
-            model_family=flat.get("train.model_family") or "auto",
+            model_family=family,
             cache_validation=flat.get("dataset.cache_validation") or "warn",
             min_bucket_reso=flat.get("dataset.min_bucket_reso") or 256,
             max_bucket_reso=flat.get("dataset.max_bucket_reso") or 4096,
-            bucket_reso_steps=flat.get("dataset.bucket_reso_steps") or 64,
+            bucket_reso_steps=flat.get("dataset.bucket_reso_steps") or default_step,
             upscale=not flat.get("dataset.bucket_no_upscale", True),
             multires_training=bool(flat.get("dataset.multires_training")),
             allow_missing_captions=_captions_optional(flat),
@@ -1692,15 +1709,17 @@ class TrainingGUI(QtWidgets.QWidget):
         tiers = c.get("dataset.resolutions") or [c.get("dataset.resolution") or 1024]
         chosen = self.selected_gpus()
         devices = ",".join(str(i) for i in chosen) if len(chosen) > 1 else ""
+        family = c.get("train.model_family") or "auto"
+        default_step = 16 if family == "anima" else 64
         self._run_each([cache_launch(
             p, c.get("train.model_path") or "", tiers,
             vae_path=c.get("train.vae_path"),
             flux2_vae=bool(c.get("train.flux2_vae")),
-            model_family=c.get("train.model_family") or "auto",
+            model_family=family,
             cache_validation=c.get("dataset.cache_validation") or "warn",
             min_bucket_reso=c.get("dataset.min_bucket_reso") or 256,
             max_bucket_reso=c.get("dataset.max_bucket_reso") or 4096,
-            bucket_reso_steps=c.get("dataset.bucket_reso_steps") or 64,
+            bucket_reso_steps=c.get("dataset.bucket_reso_steps") or default_step,
             upscale=not c.get("dataset.bucket_no_upscale", True),
             multires_training=bool(c.get("dataset.multires_training")),
             allow_missing_captions=_captions_optional(c),
@@ -1714,9 +1733,27 @@ class TrainingGUI(QtWidgets.QWidget):
         if not paths:
             self.log("Nothing to audit -- choose an active dataset folder. Zero repeats or a zero target disables a folder.")
             return
-        steps = c.get("dataset.bucket_reso_steps") or 64
+        family = c.get("train.model_family") or "auto"
+        steps = c.get("dataset.bucket_reso_steps") or (16 if family == "anima" else 64)
         allow_nl_only = bridge.caption_config(c).allows_nl_only
-        self._run_each([audit_launch(p, steps, allow_nl_only=allow_nl_only) for p in paths], "Auditing")
+        model_path = str(c.get("train.model_path") or "").strip()
+        vae_path = str(c.get("train.vae_path") or "").strip()
+        launches = []
+        for p in paths:
+            launch = audit_launch(p, steps, allow_nl_only=allow_nl_only)
+            argv = list(launch.argv)
+            extra = []
+            if family != "auto":
+                extra.extend(["--model-family", family])
+            if model_path:
+                extra.extend(["--model-path", model_path])
+            if vae_path:
+                extra.extend(["--vae-path", vae_path])
+            if extra:
+                idx = argv.index("audit") + 1
+                argv[idx:idx] = extra
+            launches.append(replace(launch, argv=argv))
+        self._run_each(launches, "Auditing")
 
     def closeEvent(self, event):
         if self.runner is not None and self.runner.isRunning():

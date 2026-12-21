@@ -36,6 +36,16 @@ DEFAULT_STAGED_TIERS = (512, 768, 1024)
 DEFAULT_STAGED_SHARES = (0.2, 0.2, 0.6)
 DEFAULT_STAGED_LR_MULS = {512: 0.8, 768: 0.9}
 
+ANIMA_DEFAULT_MODEL_PATH = "anima"
+ANIMA_DEFAULT_RUN_NAME = "anima-lora"
+ANIMA_DEFAULT_BATCH_SIZE = 10
+ANIMA_DEFAULT_EPOCHS = 20
+ANIMA_DEFAULT_RANK = 16
+ANIMA_DEFAULT_LR = 2e-5
+ANIMA_DEFAULT_BUCKET_RESO_STEPS = 16
+
+SIMPLE_MODEL_FAMILIES: tuple[str, ...] = ("moss_image", "anima")
+
 SIMPLE_CAPTION_MODES: tuple[str, ...] = (
     "tags",
     "nl",
@@ -62,6 +72,10 @@ SIMPLE_DEFAULT_SUMMARY = (
     "Standard UINT8/BF16 · MOSS timesteps · AdamW8bit + Kahan + ReREX · "
     "UINT8 cached Qwen3.5 · bucket step 32 · dedup · compile default"
 )
+ANIMA_DEFAULT_SUMMARY = (
+    "Native BF16 · Sigmoid 1.2 · shift 1.0 · AdamW8bit + Kahan + ReREX · "
+    "Live frozen Qwen3-0.6B · bucket step 16 · dedup · compile default"
+)
 
 _ALLOWED_WEIGHT_DTYPES = frozenset({"BF16", "F16", "F32"})
 
@@ -82,6 +96,7 @@ _ROLE_ADVICE = {
 }
 
 _PATCH_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "model_family": ("modelFamily", "model_family"),
     "model_source_mode": ("modelSourceMode", "model_source_mode"),
     "model_path": ("modelPath", "model_path"),
     "transformer_path": ("transformerPath", "transformer_path"),
@@ -185,11 +200,91 @@ def windows_flash_attn_error(
     return None
 
 
-def simple_defaults(platform: str | None = None) -> dict[str, Any]:
-    """Return a fresh, normalized Simple Mode flat config for MOSS-Image LoRA."""
+def simple_defaults(
+    platform: str | None = None,
+    model_family: str = "moss_image",
+) -> dict[str, Any]:
+    """Return a fresh, normalized Simple Mode flat config for MOSS-Image or Anima LoRA."""
     from .config import normalize
 
+    family = str(model_family or "moss_image").strip().lower()
+    if family not in SIMPLE_MODEL_FAMILIES:
+        raise ValueError(
+            f"Unsupported Simple Mode model_family: {model_family!r} "
+            f"(expected one of {SIMPLE_MODEL_FAMILIES})"
+        )
+
     flat = bridge.defaults("adamw8bit")
+    if family == "anima":
+        flat.update(
+            {
+                "train.model_family": "anima",
+                "train.model_path": ANIMA_DEFAULT_MODEL_PATH,
+                "train.transformer_path": None,
+                "train.text_encoder_path": None,
+                "train.vae_path": None,
+                "train.tokenizer_path": None,
+                "train.tokenizer_2_path": None,
+                "train.dtype": "bfloat16",
+                "train.compile": "default",
+                "train.compile_regional": True,
+                "train.moss_qkv_format": "auto",
+                "train.cache_text_embeddings": False,
+                "train.offload_text_encoder": False,
+                "train.caption_variations": 0,
+                "train.pack_resolutions": True,
+                "train.pack_mode": "samples",
+                "train.attention_backend": default_packed_attention(platform),
+                "train.epochs": ANIMA_DEFAULT_EPOCHS,
+                "train.max_steps": None,
+                "train.batch_size": ANIMA_DEFAULT_BATCH_SIZE,
+                "train.run_name": ANIMA_DEFAULT_RUN_NAME,
+                "train.output_dir": DEFAULT_OUTPUT_DIR,
+                "adapter.kind": "lora",
+                "adapter.rank": ANIMA_DEFAULT_RANK,
+                "adapter.alpha": float(ANIMA_DEFAULT_RANK),
+                "adapter.dtype": "bfloat16",
+                "adapter.loraplus_lr_ratio": 1.0,
+                "adapter.init": "random",
+                "adapter.moss_train_text_refiner": False,
+                "adapter.anima_train_llm_adapter": False,
+                "quant.preset": "custom",
+                "quant.backend": "sdnq",
+                "quant.mode": "none",
+                "quant.quantize_text_encoder": False,
+                "quant.text_encoder_weights_dtype": None,
+                "quant.skip_policy": "default",
+                "quant.extra_skip": [],
+                "flow.timestep_sample_method": "logit_normal",
+                "flow.sigmoid_scale": 1.2,
+                "flow.shift": 1.0,
+                "flow.res_shift": False,
+                "flow.flux_shift": False,
+                "flow.cabal_shift": False,
+                "flow.hf_scale": 0.0,
+                "optimizer.kind": "adamw8bit",
+                "optimizer.lr": ANIMA_DEFAULT_LR,
+                "optimizer.quantize_state": True,
+                "optimizer.use_kahan": True,
+                "schedule.kind": "rerex",
+                "schedule.warmup_steps": 5,
+                "dataset.source": "latents",
+                "dataset.path": None,
+                "dataset.subsets": [],
+                "dataset.resolution": DEFAULT_RESOLUTION,
+                "dataset.resolutions": None,
+                "dataset.bucket_reso_steps": ANIMA_DEFAULT_BUCKET_RESO_STEPS,
+                "dataset.tier_collapse": "dedup",
+                "dataset.cache_validation": "warn",
+                "resolution_schedule.enabled": False,
+                "resolution_schedule.save_stage_end": True,
+                "resolution_schedule.restart_lr_each_stage": True,
+                "resolution_schedule.unit": "steps",
+                "resolution_schedule.stages": [],
+            }
+        )
+        return normalize(flat)
+
     flat.update(
         {
             "train.model_family": "moss_image",
@@ -499,8 +594,9 @@ def detect_expert_settings(flat: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
 
     family = flat.get("train.model_family") or "auto"
-    if family not in ("auto", "moss_image"):
-        reasons.append(f"Non-MOSS model family ({family})")
+    is_anima = family == "anima"
+    if family not in ("auto", "moss_image", "anima"):
+        reasons.append(f"Non-MOSS/Anima model family ({family})")
 
     adapter_kind = flat.get("adapter.kind", "none")
     if adapter_kind in (None, "", "none"):
@@ -529,33 +625,55 @@ def detect_expert_settings(flat: dict[str, Any]) -> list[str]:
             and not math.isclose(float(rank), float(alpha), abs_tol=1e-9)
         ):
             reasons.append(f"Custom LoRA alpha ({float(alpha):g} != rank {rank})")
+        adapter_init = flat.get("adapter.init") or "random"
+        if adapter_init != "random":
+            reasons.append(f"Custom LoRA initialization (adapter.init = {adapter_init!r})")
 
-    if adapter_kind not in (None, "", "none") and bool(
-        flat.get("adapter.moss_train_text_refiner", False)
-    ):
-        reasons.append("MOSS text refiner adapter training")
+    if is_anima:
+        if adapter_kind not in (None, "", "none") and bool(
+            flat.get("adapter.anima_train_llm_adapter", False)
+        ):
+            reasons.append("Anima LLM adapter training (adapter.anima_train_llm_adapter)")
+    else:
+        if adapter_kind not in (None, "", "none") and bool(
+            flat.get("adapter.moss_train_text_refiner", False)
+        ):
+            reasons.append("MOSS text refiner adapter training")
 
     quant_backend = flat.get("quant.backend", "sdnq")
     quant_mode = flat.get("quant.mode", "none")
     quant_preset = flat.get("quant.preset", "custom")
-    if quant_backend == "convrot":
-        reasons.append("ConvRot quantization backend")
-    elif quant_mode == "training":
-        reasons.append("Quantized full-finetuning mode (quant.mode = 'training')")
-    elif quant_preset in ("balanced", "fast"):
-        reasons.append(f"Quantization preset '{quant_preset}'")
-    elif quant_preset != "standard":
-        reasons.append(
-            f"Custom quantization (mode={quant_mode}, "
-            f"dtype={flat.get('quant.weights_dtype', 'int8')})"
-        )
+    if is_anima:
+        if quant_backend == "convrot":
+            reasons.append("ConvRot quantization backend")
+        elif quant_mode == "training":
+            reasons.append("Quantized full-finetuning mode (quant.mode = 'training')")
+        elif quant_mode != "none":
+            reasons.append(
+                f"Quantized Anima base (mode={quant_mode}, "
+                f"dtype={flat.get('quant.weights_dtype', 'int8')})"
+            )
+        if bool(flat.get("quant.quantize_text_encoder", False)):
+            reasons.append("Quantized Qwen3-0.6B text encoder (quant.quantize_text_encoder)")
+    else:
+        if quant_backend == "convrot":
+            reasons.append("ConvRot quantization backend")
+        elif quant_mode == "training":
+            reasons.append("Quantized full-finetuning mode (quant.mode = 'training')")
+        elif quant_preset in ("balanced", "fast"):
+            reasons.append(f"Quantization preset '{quant_preset}'")
+        elif quant_preset != "standard":
+            reasons.append(
+                f"Custom quantization (mode={quant_mode}, "
+                f"dtype={flat.get('quant.weights_dtype', 'int8')})"
+            )
 
-    quantize_te = bool(flat.get("quant.quantize_text_encoder", False))
-    te_dtype = flat.get("quant.text_encoder_weights_dtype")
-    if not quantize_te:
-        reasons.append("Unquantized text encoder (quant.quantize_text_encoder = false)")
-    elif te_dtype not in (None, "uint8", "int8"):
-        reasons.append(f"Custom text encoder quantization dtype ({te_dtype})")
+        quantize_te = bool(flat.get("quant.quantize_text_encoder", False))
+        te_dtype = flat.get("quant.text_encoder_weights_dtype")
+        if not quantize_te:
+            reasons.append("Unquantized text encoder (quant.quantize_text_encoder = false)")
+        elif te_dtype not in (None, "uint8", "int8"):
+            reasons.append(f"Custom text encoder quantization dtype ({te_dtype})")
 
     skip_policy = flat.get("quant.skip_policy") or "default"
     if skip_policy != "default":
@@ -591,8 +709,16 @@ def detect_expert_settings(flat: dict[str, Any]) -> list[str]:
         reasons.append("Optimal transport batch coupling (flow.use_ot)")
 
     ts_method = flat.get("flow.timestep_sample_method") or "logit_normal"
-    if ts_method != "moss":
-        reasons.append(f"Custom timestep sampler ({ts_method})")
+    if is_anima:
+        if ts_method != "logit_normal":
+            reasons.append(f"Custom timestep sampler ({ts_method})")
+    else:
+        if ts_method != "moss":
+            reasons.append(f"Custom timestep sampler ({ts_method})")
+
+    grad_align = flat.get("train.grad_align") or "none"
+    if grad_align != "none":
+        reasons.append(f"Gradient alignment (train.grad_align = {grad_align!r})")
 
     curriculum = flat.get("curriculum") or []
     if curriculum:
@@ -809,6 +935,15 @@ def derive_simple_view(
     model_source_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build the JSON-serializable Simple Mode view model shared by Qt and Electron."""
+    raw_family = str(flat.get("train.model_family") or "auto").strip().lower()
+    model_family = "anima" if raw_family == "anima" else "moss_image"
+    is_anima = model_family == "anima"
+    default_lr = ANIMA_DEFAULT_LR if is_anima else DEFAULT_LR
+    default_bs = ANIMA_DEFAULT_BATCH_SIZE if is_anima else DEFAULT_BATCH_SIZE
+    default_epochs = ANIMA_DEFAULT_EPOCHS if is_anima else DEFAULT_EPOCHS
+    defaults_summary = ANIMA_DEFAULT_SUMMARY if is_anima else SIMPLE_DEFAULT_SUMMARY
+    live_text_encoder = not bool(flat.get("train.cache_text_embeddings"))
+
     transformer_path = str(flat.get("train.transformer_path") or "").strip()
     text_encoder_path = str(flat.get("train.text_encoder_path") or "").strip()
     vae_path = str(flat.get("train.vae_path") or "").strip()
@@ -885,7 +1020,7 @@ def derive_simple_view(
             stage_by_res[_coerce_positive_int(stage["resolution"], DEFAULT_RESOLUTION)] = stage
 
     default_shares = _balanced_shares(len(tiers))
-    raw_bs = flat.get("train.batch_size", DEFAULT_BATCH_SIZE)
+    raw_bs = flat.get("train.batch_size", default_bs)
     resolution_rows: list[dict[str, Any]] = []
     for idx, tier in enumerate(tiers):
         stage = (
@@ -929,7 +1064,7 @@ def derive_simple_view(
         else:
             length_unit = "epochs"
             length_value = _coerce_positive_int(
-                flat.get("train.epochs"), DEFAULT_EPOCHS
+                flat.get("train.epochs"), default_epochs
             )
     elif flat.get("train.max_steps"):
         length_unit = "steps"
@@ -938,7 +1073,7 @@ def derive_simple_view(
         )
     else:
         length_unit = "epochs"
-        length_value = _coerce_positive_int(flat.get("train.epochs"), DEFAULT_EPOCHS)
+        length_value = _coerce_positive_int(flat.get("train.epochs"), default_epochs)
 
     rank = _coerce_positive_int(flat.get("adapter.rank"), DEFAULT_RANK)
     raw_alpha = flat.get("adapter.alpha")
@@ -947,7 +1082,7 @@ def derive_simple_view(
         if raw_alpha is not None and not isinstance(raw_alpha, bool)
         else float(rank)
     )
-    lr = _coerce_positive_float(flat.get("optimizer.lr"), DEFAULT_LR)
+    lr = _coerce_positive_float(flat.get("optimizer.lr"), default_lr)
 
     field_errors = checkpoint_field_errors(flat, include_text_encoder=True)
     compat_errors = checkpoint_compat_errors(
@@ -965,7 +1100,8 @@ def derive_simple_view(
     )
 
     caption_variations = _coerce_nonneg_int(
-        flat.get("train.caption_variations"), DEFAULT_CAPTION_VARIATIONS
+        flat.get("train.caption_variations"),
+        0 if live_text_encoder else DEFAULT_CAPTION_VARIATIONS,
     )
     caption_mode = str(flat.get("dataset.caption.caption_mode") or "tags")
     mixed_weights = _derive_mixed_weights(
@@ -993,6 +1129,9 @@ def derive_simple_view(
     )
 
     return {
+        "modelFamily": model_family,
+        "liveTextEncoder": live_text_encoder,
+        "defaultLr": default_lr,
         "modelSourceMode": resolved_model_source_mode,
         "modelPath": model_path,
         "transformerPath": transformer_path,
@@ -1028,7 +1167,7 @@ def derive_simple_view(
         "expertReasons": expert_reasons,
         "hasExpertSettings": bool(expert_reasons),
         "flashAttnAvailable": flash_avail,
-        "defaultsSummary": SIMPLE_DEFAULT_SUMMARY,
+        "defaultsSummary": defaults_summary,
     }
 
 
@@ -1257,6 +1396,70 @@ def apply_simple_patch(
         if msg not in notes:
             notes.append(msg)
 
+    # 0. Model Family switch (MOSS-Image <-> Anima)
+    if _has_patch(patch, "model_family"):
+        new_family = str(_get_patch(patch, "model_family") or "").strip().lower()
+        if new_family not in SIMPLE_MODEL_FAMILIES:
+            raise ValueError(
+                f"modelFamily must be one of {SIMPLE_MODEL_FAMILIES}, got {new_family!r}"
+            )
+        cur_family = "anima" if prev.get("train.model_family") == "anima" else "moss_image"
+        if new_family != cur_family or prev.get("train.model_family") != new_family:
+            target_defaults = simple_defaults(resolved_platform, model_family=new_family)
+            # Preserve datasets, output directory, caption settings, and custom run name.
+            preserved_keys = (
+                "dataset.path",
+                "dataset.subsets",
+                "dataset.num_repeats",
+                "dataset.target_images",
+                "dataset.mask_path",
+                "train.output_dir",
+                "train.pack_resolutions",
+                "train.attention_backend",
+            )
+            for k in preserved_keys:
+                if k in prev:
+                    target_defaults[k] = copy.deepcopy(prev[k])
+            for k, v in prev.items():
+                if k.startswith("dataset.caption.") or k == bridge.IMPORTED_CAPTION:
+                    target_defaults[k] = copy.deepcopy(v)
+            if (
+                new_family == "anima"
+                and target_defaults.get("dataset.caption.caption_mode") in JSON_MIXES
+            ):
+                target_defaults.pop(bridge.IMPORTED_CAPTION, None)
+                target_defaults["dataset.caption.caption_mode"] = "mixed"
+                target_defaults["dataset.caption.mixed_weights"] = MIX_DEFAULTS["mixed"].copy()
+                add_note(
+                    "Switched caption mode from MOSS JSON sidecars to Mixed (tags + NL) "
+                    "because JSON layout sidecars are MOSS-Image only."
+                )
+            prev_run = str(prev.get("train.run_name") or "").strip()
+            if prev_run and prev_run not in (DEFAULT_RUN_NAME, ANIMA_DEFAULT_RUN_NAME):
+                target_defaults["train.run_name"] = prev_run
+            updated = target_defaults
+            view = derive_simple_view(
+                updated, platform=resolved_platform, flash_attn_available=flash_attn_available
+            )
+            if new_family == "anima":
+                add_note(
+                    "Switched Simple Mode to Anima LoRA defaults (native BF16, live frozen Qwen3-0.6B, "
+                    "Sigmoid 1.2 / shift 1.0, bucket step 16, LR 2e-5, batch 10, 20 epochs)."
+                )
+            else:
+                add_note(
+                    "Switched Simple Mode to MOSS-Image LoRA defaults (Standard UINT8/BF16, "
+                    "MOSS timesteps, UINT8 cached Qwen3.5, bucket step 32, LR 4e-4, batch 4, 10 epochs)."
+                )
+
+    active_family = "anima" if updated.get("train.model_family") == "anima" else "moss_image"
+    family_default_model_path = (
+        ANIMA_DEFAULT_MODEL_PATH if active_family == "anima" else DEFAULT_MODEL_PATH
+    )
+    family_default_epochs = (
+        ANIMA_DEFAULT_EPOCHS if active_family == "anima" else DEFAULT_EPOCHS
+    )
+
     # 1. Model source & paths
     patched_model_mode = _has_patch(patch, "model_source_mode")
     model_mode = _get_patch(patch, "model_source_mode")
@@ -1275,7 +1478,7 @@ def apply_simple_patch(
     patched_model_path = _has_patch(patch, "model_path")
     if patched_model_path:
         raw_mp = str(_get_patch(patch, "model_path") or "").strip()
-        updated["train.model_path"] = raw_mp or DEFAULT_MODEL_PATH
+        updated["train.model_path"] = raw_mp or family_default_model_path
 
     single_file_edited = any(
         _has_patch(patch, c) and bool(str(_get_patch(patch, c) or "").strip())
@@ -1287,9 +1490,9 @@ def apply_simple_patch(
         updated["train.text_encoder_path"] = None
         updated["train.vae_path"] = None
         if not str(updated.get("train.model_path") or "").strip():
-            updated["train.model_path"] = DEFAULT_MODEL_PATH
+            updated["train.model_path"] = family_default_model_path
     elif model_mode == "single_files" or single_file_edited:
-        if (updated.get("train.model_family") or "auto") != "moss_image":
+        if (updated.get("train.model_family") or "auto") not in SIMPLE_MODEL_FAMILIES:
             updated["train.model_family"] = "moss_image"
             add_note("Set model family to MOSS-Image for Single Files mode.")
             if updated.get("flow.dual_timestep"):
@@ -1304,10 +1507,10 @@ def apply_simple_patch(
             if tf:
                 parent = str(Path(tf).expanduser().parent)
                 updated["train.model_path"] = (
-                    parent if parent and parent != "." else DEFAULT_MODEL_PATH
+                    parent if parent and parent != "." else family_default_model_path
                 )
             elif not str(updated.get("train.model_path") or "").strip():
-                updated["train.model_path"] = DEFAULT_MODEL_PATH
+                updated["train.model_path"] = family_default_model_path
 
     # 2. Run name & output directory
     if _has_patch(patch, "run_name"):
@@ -1335,19 +1538,27 @@ def apply_simple_patch(
             updated["adapter.alpha"] = float(new_rank)
         if updated.get("adapter.kind", "none") in (None, "", "none"):
             updated["adapter.kind"] = "lora"
+            label_family = "Anima" if active_family == "anima" else "MOSS"
             add_note(
-                "Switched training target from Full Finetuning to MOSS LoRA "
+                f"Switched training target from Full Finetuning to {label_family} LoRA "
                 "because LoRA Rank was edited."
             )
             if updated.get("quant.mode") == "training":
-                updated["quant.preset"] = "standard"
-                updated.update(
-                    {f"quant.{k}": v for k, v in QUANT_PRESETS["standard"].items()}
-                )
-                add_note(
-                    "Switched quantization from training mode to SDNQ Standard "
-                    "(frozen UINT8/BF16) for LoRA."
-                )
+                if active_family == "anima":
+                    updated["quant.preset"] = "custom"
+                    updated["quant.mode"] = "none"
+                    add_note(
+                        "Switched quantization from training mode to native BF16 for Anima LoRA."
+                    )
+                else:
+                    updated["quant.preset"] = "standard"
+                    updated.update(
+                        {f"quant.{k}": v for k, v in QUANT_PRESETS["standard"].items()}
+                    )
+                    add_note(
+                        "Switched quantization from training mode to SDNQ Standard "
+                        "(frozen UINT8/BF16) for LoRA."
+                    )
 
     if _has_patch(patch, "lr"):
         updated["optimizer.lr"] = _coerce_strict_positive_float(
@@ -1586,11 +1797,11 @@ def apply_simple_patch(
                 ]
 
             # Reconcile all staged-blocking settings cleanly
-            if (updated.get("train.model_family") or "auto") != "moss_image":
+            if (updated.get("train.model_family") or "auto") not in SIMPLE_MODEL_FAMILIES:
                 updated["train.model_family"] = "moss_image"
                 add_note(
                     "Set model family to MOSS-Image because Staged resolutions "
-                    "require MOSS-Image."
+                    "require MOSS-Image or Anima."
                 )
                 if updated.get("flow.dual_timestep"):
                     updated["flow.dual_timestep"] = False
@@ -1669,7 +1880,7 @@ def apply_simple_patch(
                     epochs = length_value
                 else:
                     epochs = _coerce_positive_int(
-                        prev.get("train.epochs"), DEFAULT_EPOCHS
+                        prev.get("train.epochs"), family_default_epochs
                     )
                     if epochs < len(rows):
                         epochs = len(rows)
@@ -1699,7 +1910,7 @@ def apply_simple_patch(
                 epochs = (
                     length_value
                     if patched_length_val
-                    else _coerce_positive_int(prev.get("train.epochs"), DEFAULT_EPOCHS)
+                    else _coerce_positive_int(prev.get("train.epochs"), family_default_epochs)
                 )
                 updated["train.epochs"] = epochs
                 updated["train.max_steps"] = None

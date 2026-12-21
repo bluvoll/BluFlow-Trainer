@@ -25,13 +25,17 @@ import torch
 from ..training.config import DEFAULT_MODEL_PATH
 from ..data.bucket import verify_max_resolution
 from ..data.cache import (
+    ANIMA_CACHE_SUFFIX,
     CACHE_SUFFIX,
     LatentCacher,
     audit_cache,
     cache_path,
     check_duplicate_image_stems,
+    find_cached_latents,
+    latent_spec,
     read_image_size,
 )
+from ..data.cache_provenance import resolve_cache_model_family, vae_identity
 from ..data.caption import has_caption_file, nl_caption_path
 from ..data.dataset import IMAGE_EXTENSIONS, DatasetConfig
 from ..data.masks import is_keymask
@@ -40,7 +44,12 @@ from ..data.masks import is_keymask
 def _images(root: Path) -> list[Path]:
     return sorted(
         p for p in root.iterdir()
-        if p.suffix.lower() in IMAGE_EXTENSIONS and not is_keymask(p) and not p.name.endswith(CACHE_SUFFIX)
+        if (
+            p.suffix.lower() in IMAGE_EXTENSIONS
+            and not is_keymask(p)
+            and not p.name.endswith(CACHE_SUFFIX)
+            and not p.name.endswith(ANIMA_CACHE_SUFFIX)
+        )
     )
 
 
@@ -127,9 +136,18 @@ def cmd_cache(args) -> int:
         print(f"not a directory: {root}")
         return 1
 
+    family = resolve_cache_model_family(
+        getattr(args, "model_path", None),
+        getattr(args, "vae_path", None),
+        getattr(args, "model_family", "auto"),
+    )
+    is_anima = family == "anima"
+    if is_anima and getattr(args, "flux2_vae", False):
+        raise ValueError("Cannot combine --flux2-vae with Anima Wan2.1 / Qwen-Image VAE")
+
     files = _images(root)
     if not files:
-        if any(root.glob(f"*{CACHE_SUFFIX}")):
+        if find_cached_latents(root, model_family=family):
             # Latents-only folder (images deleted after caching). Nothing to encode, and failing
             # here would stop the GUI's cache-before-train step for a dataset that can train.
             print(f"no images in {root}, only cached latents: nothing to cache")
@@ -166,11 +184,13 @@ def cmd_cache(args) -> int:
         plan[p] = keep
     verify_max_resolution({b for v in plan.values() for _, b in v})
 
+    latent_ch, latent_scale = latent_spec(family)
+    family_note = f" ({family}, suffix={ANIMA_CACHE_SUFFIX})" if is_anima else ""
     print(f"\n{len(files)} images x {len(tiers)} tier(s) -> "
-          f"{sum(len(v) for v in plan.values())} cache files")
+          f"{sum(len(v) for v in plan.values())} cache files{family_note}")
     for t in tiers:
         bs = [b for v in plan.values() for tt, b in v if tt == t]
-        mb = sum(128 * 4 * (b[0] // 16) * (b[1] // 16) for b in bs) / 1e6
+        mb = sum(latent_ch * 4 * (b[0] // latent_scale) * (b[1] // latent_scale) for b in bs) / 1e6
         note = f", {collapsed[t]} collapsed onto a lower tier" if collapsed[t] else ""
         print(f"  tier {t:>5}: {len(bs):>5} images, {len(set(bs)):>4} buckets, ~{mb:>7.0f} MB{note}")
 
@@ -210,26 +230,56 @@ def cmd_cache(args) -> int:
         plan = {path: plan[path] for path in files}
         print(f"\nshard {args.shard_index + 1}/{args.num_shards}: {len(files)} images on {args.device}")
 
-    from ..modeling.loader import load_components
+    if is_anima:
+        vae_source = args.vae_path
+        if not vae_source:
+            mp = Path(args.model_path) if args.model_path else None
+            if mp is not None and mp.is_dir() and (mp / "vae").is_dir():
+                vae_source = str(mp / "vae")
+            else:
+                raise ValueError(
+                    "Anima latent caching requires --vae-path (e.g. qwen_image_vae.safetensors) "
+                    "or a diffusers Anima directory containing vae/."
+                )
+        print(f"\nloading Anima Wan2.1 VAE from {vae_source}")
+        from ..modeling.wan_vae_loader import load_wan_vae
 
-    # A named FLUX.2 checkpoint is unambiguous. Keep the explicit switch for
-    # generic filenames, but do not let a GUI/CLI wiring omission feed Flux
-    # weights into MageVAE and fail several seconds after planning the cache.
-    from ..modeling.loader import resolve_model_family
-    args.flux2_vae = resolve_model_family(args.model_path, args.model_family) in ('flux3', 'moss_image') or bool(args.flux2_vae or "flux2" in Path(args.vae_path or "").name.lower())
-    vae_label = "FLUX.2" if args.flux2_vae else "Mage"
-    print(f"\nloading {vae_label} VAE from {args.vae_path or args.model_path}")
-    components = load_components(
-        args.model_path, dtype=torch.float32 if args.flux2_vae else torch.bfloat16,
-        vae_path=args.vae_path,
-        model_family=args.model_family,
-        flux2_vae=args.flux2_vae,
-        load_text_encoder=False, load_vae=True, load_tokenizers=False, load_transformer=False,
-    )
-    from ..data.cache_provenance import vae_identity
-    provenance = vae_identity(args.model_path, args.vae_path, args.model_family, args.flux2_vae)
-    cacher = LatentCacher(components.vae, device=args.device, flux2_vae=args.flux2_vae,
-                          provenance=provenance, cache_validation=args.cache_validation)
+        vae = load_wan_vae(vae_source, dtype=torch.float32)
+        provenance = vae_identity(args.model_path, vae_source, family, flux2_vae=False)
+        cacher = LatentCacher(
+            vae,
+            device=args.device,
+            dtype=torch.float32,
+            flux2_vae=False,
+            provenance=provenance,
+            cache_validation=args.cache_validation,
+            model_family="anima",
+        )
+    else:
+        from ..modeling.loader import load_components
+
+        # A named FLUX.2 checkpoint is unambiguous. Keep the explicit switch for
+        # generic filenames, but do not let a GUI/CLI wiring omission feed Flux
+        # weights into MageVAE and fail several seconds after planning the cache.
+        args.flux2_vae = family in ('flux3', 'moss_image') or bool(args.flux2_vae or "flux2" in Path(args.vae_path or "").name.lower())
+        vae_label = "FLUX.2" if args.flux2_vae else "Mage"
+        print(f"\nloading {vae_label} VAE from {args.vae_path or args.model_path}")
+        components = load_components(
+            args.model_path, dtype=torch.float32 if args.flux2_vae else torch.bfloat16,
+            vae_path=args.vae_path,
+            model_family=args.model_family,
+            flux2_vae=args.flux2_vae,
+            load_text_encoder=False, load_vae=True, load_tokenizers=False, load_transformer=False,
+        )
+        provenance = vae_identity(args.model_path, args.vae_path, family, args.flux2_vae)
+        cacher = LatentCacher(
+            components.vae,
+            device=args.device,
+            flux2_vae=args.flux2_vae,
+            provenance=provenance,
+            cache_validation=args.cache_validation,
+            model_family=family,
+        )
 
     work: dict[tuple[int, tuple[int, int]], list[Path]] = {}
     for path in files:
@@ -240,7 +290,10 @@ def cmd_cache(args) -> int:
     for (tier, bucket), paths in work.items():
         for start in range(0, len(paths), args.batch_size):
             batch = paths[start:start + args.batch_size]
-            pending = [path for path in batch if args.overwrite or not cache_path(path, bucket).exists()]
+            pending = [
+                path for path in batch
+                if args.overwrite or not cache_path(path, bucket, model_family=family).exists()
+            ]
             skipped += len(batch) - len(pending)
             written = cacher.cache_batch(batch, managers[tier], overwrite=args.overwrite)
             done += len(written)
@@ -252,16 +305,16 @@ def cmd_cache(args) -> int:
     return 0
 
 
-def _source_sizes(root: Path) -> list[tuple[int, int]]:
+def _source_sizes(root: Path, model_family: str | None = None) -> list[tuple[int, int]]:
     """Source dimensions, from the images if present, else from the caches' `original_size`."""
     files = _images(root)
     if files:
         return [read_image_size(p) for p in files]
 
-    from ..data.cache import find_cached_latents, parse_original_size, read_cache_metadata
+    from ..data.cache import parse_original_size, read_cache_metadata
 
     out = []
-    for variants in find_cached_latents(root).values():
+    for variants in find_cached_latents(root, model_family=model_family).values():
         sizes = set()
         for p, _ in variants:
             try:
@@ -275,7 +328,7 @@ def _source_sizes(root: Path) -> list[tuple[int, int]]:
     return out
 
 
-def _report_size_distribution(root: Path, steps: int) -> None:
+def _report_size_distribution(root: Path, steps: int, model_family: str | None = None) -> None:
     """Print the source-area distribution and propose a ladder.
 
     This is the number that decides whether multi-resolution does anything at all. With
@@ -283,7 +336,7 @@ def _report_size_distribution(root: Path, steps: int) -> None:
     below it -- so a ladder sitting above the dataset's size distribution silently degrades into
     plain `num_repeats` at full VRAM, disk and wall-clock cost.
     """
-    sizes = _source_sizes(root)
+    sizes = _source_sizes(root, model_family=model_family)
     if not sizes:
         return
     areas = sorted(w * h for w, h in sizes)
@@ -315,9 +368,26 @@ def _report_size_distribution(root: Path, steps: int) -> None:
 
 def cmd_audit(args) -> int:
     root = Path(args.path)
-    report = audit_cache(root, IMAGE_EXTENSIONS, allow_nl_only=args.allow_nl_only)
+    model_path = getattr(args, "model_path", None)
+    vae_path = getattr(args, "vae_path", None)
+    raw_family = getattr(args, "model_family", "auto")
+    family = resolve_cache_model_family(model_path, vae_path, raw_family)
+    expected_prov = (
+        vae_identity(model_path or "", vae_path, family)
+        if (model_path or vae_path)
+        else None
+    )
+    audit_family = family if (family == "anima" or raw_family not in (None, "auto")) else None
+    report = audit_cache(
+        root,
+        IMAGE_EXTENSIONS,
+        model_family=audit_family,
+        expected_provenance=expected_prov,
+        allow_nl_only=args.allow_nl_only,
+    )
 
-    print(f"\n{root}")
+    header = f"\n{root} (anima: *{ANIMA_CACHE_SUFFIX})" if family == "anima" else f"\n{root}"
+    print(header)
     print(f"  trainable (cache + caption)  {len(report.trainable)}")
     print(f"  cached but no caption        {len(report.missing_caption)}")
     print(f"  images with no cache         {len(report.uncached_images)}")
@@ -332,6 +402,20 @@ def cmd_audit(args) -> int:
     if report.total_cache_bytes:
         print(f"  ratio                        "
               f"{report.total_image_bytes / report.total_cache_bytes:.1f}x smaller")
+
+    if not report.trainable and not report.corrupt_caches and not report.unverified_provenance:
+        if family != "anima":
+            other = find_cached_latents(root, model_family="anima")
+            if other:
+                n_other = sum(len(v) for v in other.values())
+                print(f"\n  note: found {n_other} Anima (*{ANIMA_CACHE_SUFFIX}) cache file(s); "
+                      f"pass --model-family anima to audit them.")
+        else:
+            other = find_cached_latents(root, model_family="moss_image")
+            if other:
+                n_other = sum(len(v) for v in other.values())
+                print(f"\n  note: {n_other} non-Anima (*{CACHE_SUFFIX}) cache file(s) present "
+                      f"and untouched by Anima audit.")
 
     for label, items in (
         ("no caption", report.missing_caption),
@@ -354,7 +438,7 @@ def cmd_audit(args) -> int:
         print("  Expected under multi-resolution -- each is one tier. Otherwise they are stale")
         print("  caches from an earlier config; the trainer ignores unmatched ones with a warning.")
 
-    _report_size_distribution(root, args.bucket_reso_steps)
+    _report_size_distribution(root, args.bucket_reso_steps, model_family=audit_family)
 
     if report.safe_to_delete_images:
         print("\nSAFE to delete source images: every image is cached with readable verified float32")
@@ -384,9 +468,13 @@ def main() -> int:
     c = sub.add_parser("cache", help="encode images to cached latents")
     c.add_argument("path")
     c.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
-    c.add_argument("--model-family", choices=["auto", "mage_flow", "flux3", "moss_image"], default="auto")
+    c.add_argument(
+        "--model-family",
+        choices=["auto", "mage_flow", "flux3", "moss_image", "anima"],
+        default="auto",
+    )
     c.add_argument("--cache-validation", choices=("warn", "strict", "off"), default="warn")
-    c.add_argument("--vae-path", help="Separate Mage-Flow VAE .safetensors (overrides --model-path)")
+    c.add_argument("--vae-path", help="Separate VAE .safetensors or directory (overrides --model-path)")
     c.add_argument("--flux2-vae", action="store_true", help="Experimental: encode with FLUX.2 VAE, pack 32c/8x to 128c/16x, and apply vae_bn normalization")
     c.add_argument("--resolution", type=int, nargs="+", default=[1024],
                    help="AREA budget(s), not side lengths. Several values cache every image at "
@@ -411,6 +499,17 @@ def main() -> int:
 
     a = sub.add_parser("audit", help="check a directory before deleting its images")
     a.add_argument("path")
+    a.add_argument("--model-path", default=None)
+    a.add_argument(
+        "--model-family",
+        choices=["auto", "mage_flow", "flux3", "moss_image", "anima"],
+        default="auto",
+    )
+    a.add_argument(
+        "--vae-path",
+        default=None,
+        help="Optional VAE path for model-family auto-detection and provenance verification",
+    )
     a.add_argument("--bucket-reso-steps", type=int, default=64)
     a.set_defaults(func=cmd_audit)
 

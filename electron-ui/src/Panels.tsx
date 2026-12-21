@@ -9,7 +9,7 @@ import {
   subscribeEvents,
   useStore,
 } from './store';
-import FieldRow from './Fields';
+import FieldRow, { isFieldRowHidden } from './Fields';
 import LRSchedulePreview from './LRSchedulePreview';
 import MetricsPanel from './Metrics';
 import SettingsGrid from './SettingsGrid';
@@ -35,6 +35,7 @@ export function Navigation() {
     { search, setSearch, reveal } = useActions();
   if (!data || !state) return null;
   if (state.uiMode === 'simple') {
+    const isAnima = state.simple?.modelFamily === 'anima';
     const modelIssue = Boolean(
       state.simple?.fieldErrors?.transformer_path || state.simple?.fieldErrors?.text_encoder_path,
     );
@@ -54,6 +55,12 @@ export function Navigation() {
             const hasIssue =
               (section.id === 'model' && modelIssue) ||
               (section.id === 'resolution' && resIssue);
+            const subtitle =
+              section.id === 'model'
+                ? isAnima
+                  ? 'Anima weights'
+                  : 'MOSS-Image weights'
+                : section.subtitle;
             return (
               <button
                 key={section.id}
@@ -67,7 +74,7 @@ export function Navigation() {
                 <span className="simple-nav-index">{idx + 1}</span>
                 <span>
                   {section.title}
-                  <small>{section.subtitle}</small>
+                  <small>{subtitle}</small>
                 </span>
                 {hasIssue && (
                   <span className="nav-count nav-count-error" title="Compatibility issue">
@@ -195,7 +202,11 @@ export function Settings() {
         }),
       })),
     )
-    .filter((g) => g.keys.length);
+    .filter((g) => {
+      if (!g.keys.length) return false;
+      if (search.trim()) return true;
+      return g.keys.some((key) => !isFieldRowHidden(data.fields[key], state, false));
+    });
   const toggle = (name: string) => {
     const next = new Set(collapsed);
     next.has(name) ? next.delete(name) : next.add(name);

@@ -17,6 +17,7 @@ from PySide6 import QtCore, QtWidgets
 from ..data.caption import MIX_DEFAULTS
 from ..training.resolution_schedule import MAX_STAGE_LR_MUL, ResolutionSchedule
 from ..ui_core.simple_mode import (
+    ANIMA_DEFAULT_SUMMARY,
     CAPTION_WEIGHT_LABELS,
     SIMPLE_DEFAULT_SUMMARY,
     SIMPLE_MIXED_MODES,
@@ -75,7 +76,7 @@ class WelcomeModeDialog(QtWidgets.QDialog):
         simple_card, simple_lay = group_box("Simple Mode  (Recommended)", QtWidgets.QVBoxLayout, role="section")
         simple_lay.setSpacing(8)
         simple_desc = QtWidgets.QLabel(
-            "Guided MOSS-Image LoRA setup on one clean page with proven defaults. Ideal for fast, "
+            "Guided MOSS-Image and Anima LoRA setup on one clean page with proven defaults. Ideal for fast, "
             "reliable character, style, and concept LoRA training."
         )
         simple_desc.setWordWrap(True)
@@ -229,8 +230,11 @@ class SimpleModeWidget(QtWidgets.QWidget):
         # Header bar
         header = QtWidgets.QHBoxLayout()
         header.setSpacing(8)
-        title = make_label("SIMPLE TRAINING — MOSS-IMAGE LoRA", color=THEME.accent, bold=True, size=11)
-        header.addWidget(title)
+        self.header_title_label = make_label(
+            "SIMPLE TRAINING — MOSS-IMAGE LoRA", color=THEME.accent, bold=True, size=11
+        )
+        self.header_title_label.setObjectName("simple_header_title")
+        header.addWidget(self.header_title_label)
         header.addStretch(1)
         self.new_config_btn = make_btn("New Simple Config", self.newConfigRequested.emit)
         self.new_config_btn.setObjectName("simple_new_config_btn")
@@ -314,7 +318,33 @@ class SimpleModeWidget(QtWidgets.QWidget):
 
     def _build_model_card(self) -> QtWidgets.QGroupBox:
         gb, lay = group_box("1. Model (MOSS-Image)", QtWidgets.QVBoxLayout, role="section")
+        self.model_card_box = gb
         lay.setSpacing(8)
+
+        # Model Type selector (MOSS-Image vs Anima)
+        family_row = QtWidgets.QHBoxLayout()
+        family_row.setSpacing(6)
+        family_row.addWidget(make_label("Model Type:", color=THEME.text_muted))
+        self.model_family_moss_btn = QtWidgets.QPushButton("MOSS-Image")
+        self.model_family_moss_btn.setCheckable(True)
+        self.model_family_moss_btn.setObjectName("simple_model_family_moss_btn")
+        self.model_family_anima_btn = QtWidgets.QPushButton("Anima")
+        self.model_family_anima_btn.setCheckable(True)
+        self.model_family_anima_btn.setObjectName("simple_model_family_anima_btn")
+        self._model_family_group = QtWidgets.QButtonGroup(self)
+        self._model_family_group.setExclusive(True)
+        self._model_family_group.addButton(self.model_family_moss_btn)
+        self._model_family_group.addButton(self.model_family_anima_btn)
+        self.model_family_moss_btn.clicked.connect(
+            lambda: self._emit_patch({"modelFamily": "moss_image"})
+        )
+        self.model_family_anima_btn.clicked.connect(
+            lambda: self._emit_patch({"modelFamily": "anima"})
+        )
+        family_row.addWidget(self.model_family_moss_btn)
+        family_row.addWidget(self.model_family_anima_btn)
+        family_row.addStretch(1)
+        lay.addLayout(family_row)
 
         mode_row = QtWidgets.QHBoxLayout()
         mode_row.setSpacing(6)
@@ -354,12 +384,12 @@ class SimpleModeWidget(QtWidgets.QWidget):
         )
         self.model_path_edit.setObjectName("simple_model_path_edit")
         dir_form.addRow("Model Directory", dir_row)
-        dir_hint = make_label(
+        self.dir_hint_label = make_label(
             "Local Diffusers directory or Hugging Face ID containing transformer, text_encoder, and vae.",
             color=THEME.text_muted,
         )
-        dir_hint.setWordWrap(True)
-        dir_form.addRow("", dir_hint)
+        self.dir_hint_label.setWordWrap(True)
+        dir_form.addRow("", self.dir_hint_label)
         lay.addWidget(self.dir_container)
 
         # Single Files container
@@ -403,13 +433,13 @@ class SimpleModeWidget(QtWidgets.QWidget):
         self.vae_edit.setObjectName("simple_vae_edit")
         files_form.addRow("VAE", vae_row)
 
-        files_hint = make_label(
+        self.files_hint_label = make_label(
             "Uses bundled MOSS-Image configs and Qwen3.5 tokenizer automatically. "
             "Pre-quantized / int8_convrot transformer and text encoder checkpoints are blocked.",
             color=THEME.text_muted,
         )
-        files_hint.setWordWrap(True)
-        files_form.addRow("", files_hint)
+        self.files_hint_label.setWordWrap(True)
+        files_form.addRow("", self.files_hint_label)
         self.files_container.hide()
         lay.addWidget(self.files_container)
 
@@ -701,9 +731,10 @@ class SimpleModeWidget(QtWidgets.QWidget):
         self.lr_edit.setMaximumWidth(160)
         self.lr_edit.textChanged.connect(self._on_lr_changed)
         self.lr_edit.editingFinished.connect(self._resync_from_view)
-        lr_hint = make_label("Default: 4e-4 (AdamW8bit + ReREX)", color=THEME.text_muted)
+        self.lr_hint_label = make_label("Default: 4e-4 (AdamW8bit + ReREX)", color=THEME.text_muted)
+        self.lr_hint_label.setObjectName("simple_lr_hint")
         lr_lay.addWidget(self.lr_edit)
-        lr_lay.addWidget(lr_hint)
+        lr_lay.addWidget(self.lr_hint_label)
         lr_lay.addStretch(1)
         form.addRow("Learning Rate", lr_w)
 
@@ -753,12 +784,13 @@ class SimpleModeWidget(QtWidgets.QWidget):
         self.caption_variations_spin.valueChanged.connect(
             lambda val: self._emit_patch({"captionVariations": int(val)})
         )
-        vars_hint = make_label(
+        self.vars_hint_label = make_label(
             "0 = fixed captions; >= 1 enables persistent variation caching",
             color=THEME.text_muted,
         )
+        self.vars_hint_label.setObjectName("simple_vars_hint")
         vars_lay.addWidget(self.caption_variations_spin)
-        vars_lay.addWidget(vars_hint, 1)
+        vars_lay.addWidget(self.vars_hint_label, 1)
         form.addRow("Caption Variants", vars_w)
 
         # Caption mode
@@ -1427,6 +1459,16 @@ class SimpleModeWidget(QtWidgets.QWidget):
 
     # ---------------------------------------------------------------- view sync
 
+    @staticmethod
+    def _format_lr(value: float) -> str:
+        if not math.isfinite(value):
+            return ""
+        if value != 0.0 and (abs(value) < 1e-3 or abs(value) >= 1e5):
+            mantissa, exp = f"{value:.12e}".split("e")
+            mantissa = mantissa.rstrip("0").rstrip(".")
+            return f"{mantissa}e{int(exp)}"
+        return f"{value:g}"
+
     def set_view(self, view: dict[str, Any]) -> None:
         """Render a ``derive_simple_view(...)`` dictionary into all Simple Mode controls."""
         self._view = copy.deepcopy(view)
@@ -1459,6 +1501,46 @@ class SimpleModeWidget(QtWidgets.QWidget):
                 self.expert_banner_frame.hide()
 
             # Card 1: Model
+            is_anima = view.get("modelFamily") == "anima"
+            self.model_family_moss_btn.setChecked(not is_anima)
+            self.model_family_anima_btn.setChecked(is_anima)
+            self.header_title_label.setText(
+                "SIMPLE TRAINING — ANIMA LoRA" if is_anima else "SIMPLE TRAINING — MOSS-IMAGE LoRA"
+            )
+            self.model_card_box.setTitle(
+                "1. Model (Anima)" if is_anima else "1. Model (MOSS-Image)"
+            )
+            if is_anima:
+                self.model_path_edit.setPlaceholderText("e.g. anima or /path/to/Anima")
+                self.transformer_edit.setPlaceholderText("e.g. anima-base-v1.0.safetensors")
+                self.text_encoder_edit.setPlaceholderText("e.g. qwen_3_06b_base.safetensors")
+                self.vae_edit.setPlaceholderText("e.g. qwen_image_vae.safetensors")
+                self.dir_hint_label.setText(
+                    "Local Anima Diffusers directory or single-file folder. Uses native BF16 DiT + live frozen Qwen3-0.6B."
+                )
+                self.files_hint_label.setText(
+                    "Uses bundled offline Anima Qwen3 & T5XXL tokenizers automatically. "
+                    "Select unquantized BF16/FP16 anima-base, qwen_3_06b_base, and qwen_image_vae .safetensors."
+                )
+                self.run_name_edit.setPlaceholderText("anima-lora")
+            else:
+                self.model_path_edit.setPlaceholderText("e.g. moss-image or /path/to/MOSS-Image")
+                self.transformer_edit.setPlaceholderText(
+                    "Select unquantized BF16/FP16 MOSS transformer .safetensors"
+                )
+                self.text_encoder_edit.setPlaceholderText(
+                    "Select unquantized BF16/FP16 Qwen3.5 text encoder .safetensors"
+                )
+                self.vae_edit.setPlaceholderText("Select MOSS VAE .safetensors")
+                self.dir_hint_label.setText(
+                    "Local Diffusers directory or Hugging Face ID containing transformer, text_encoder, and vae."
+                )
+                self.files_hint_label.setText(
+                    "Uses bundled MOSS-Image configs and Qwen3.5 tokenizer automatically. "
+                    "Pre-quantized / int8_convrot transformer and text encoder checkpoints are blocked."
+                )
+                self.run_name_edit.setPlaceholderText("moss-lora")
+
             single_files = view.get("modelSourceMode") == "single_files"
             self.model_dir_btn.setChecked(not single_files)
             self.model_files_btn.setChecked(single_files)
@@ -1529,8 +1611,13 @@ class SimpleModeWidget(QtWidgets.QWidget):
             else:
                 self.alpha_note.setText(f"alpha = {alpha:g} (custom, preserved)")
 
-            lr = float(view.get("lr", 4e-4))
-            lr_text = f"{lr:g}"
+            default_lr = float(view.get("defaultLr", 2e-5 if is_anima else 4e-4))
+            default_lr_text = self._format_lr(default_lr)
+            self.lr_edit.setPlaceholderText(default_lr_text)
+            self.lr_hint_label.setText(f"Default: {default_lr_text} (AdamW8bit + ReREX)")
+
+            lr = float(view.get("lr", default_lr))
+            lr_text = self._format_lr(lr)
             if self.lr_edit.hasFocus():
                 try:
                     cur_lr = float(self.lr_edit.text().strip())
@@ -1541,11 +1628,25 @@ class SimpleModeWidget(QtWidgets.QWidget):
             else:
                 self._set_line_if_changed(self.lr_edit, lr_text)
 
-            summary = view.get("defaultsSummary") or SIMPLE_DEFAULT_SUMMARY
+            summary = view.get("defaultsSummary") or (
+                ANIMA_DEFAULT_SUMMARY if is_anima else SIMPLE_DEFAULT_SUMMARY
+            )
             self.defaults_summary_label.setText(f"Managed automatically: {summary}")
 
             # Card 5: Captions & Augmentations
-            cap_vars = int(view.get("captionVariations", 15))
+            live_te = bool(view.get("liveTextEncoder", False))
+            self.caption_variations_spin.setEnabled(not live_te)
+            if live_te:
+                self.vars_hint_label.setText(
+                    "Live frozen Qwen3-0.6B on GPU — augmentations run on the fly every step"
+                    if is_anima
+                    else "Live text encoder — augmentations run on the fly every step"
+                )
+            else:
+                self.vars_hint_label.setText(
+                    "0 = fixed captions; >= 1 enables persistent variation caching"
+                )
+            cap_vars = int(view.get("captionVariations", 0 if live_te else 15))
             if cap_vars > self.caption_variations_spin.maximum():
                 self.caption_variations_spin.setMaximum(cap_vars)
             if (

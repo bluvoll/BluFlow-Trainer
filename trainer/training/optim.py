@@ -58,6 +58,18 @@ def _validate_optimizer_precision_and_options(groups: list[dict], cfg: Optimizer
                 UserWarning,
                 stacklevel=3,
             )
+    elif kind == "riemannion":
+        if has_sdnq_tensor:
+            raise ValueError(
+                f"{kind!r} does not support SDNQ training tensors; "
+                "use quant.mode='frozen' for LoRA or an SDNQ optimizer such as 'adamw8bit'."
+            )
+        if cfg.fused_optimizer_groups > 0:
+            raise ValueError(
+                "optimizer.fused_optimizer_groups is not supported by 'riemannion' "
+                "(backward-pass partitioning can split paired LoRA (lora_A, lora_B) factors "
+                "across sub-optimizers); set optimizer.fused_optimizer_groups=0."
+            )
     elif kind == "optimi_adan" and has_bf16 and cfg.kahan_sum is False:
         warnings.warn(
             "Using optimi_adan with BF16 trainable parameters and kahan_sum=False can "
@@ -79,6 +91,8 @@ def _validate_optimizer_precision_and_options(groups: list[dict], cfg: Optimizer
 def _build_single_optimizer(
     groups: list[dict],
     cfg: OptimizerConfig,
+    *,
+    model: torch.nn.Module | None = None,
 ) -> torch.optim.Optimizer:
     kind = cfg.kind.lower()
     clean = _strip(groups)
@@ -117,8 +131,48 @@ def _build_single_optimizer(
         return torch.optim.AdamW(clean, lr=cfg.lr, weight_decay=cfg.weight_decay,
                                  betas=tuple(cfg.betas), eps=cfg.eps)
 
+    if kind == "mnd":
+        from .mnd import MND
+        return MND(
+            clean,
+            lr=cfg.lr,
+            beta=float(cfg.betas[0]),
+            beta2=getattr(cfg, "mnd_beta2", None),
+            eps=cfg.eps,
+            weight_decay=cfg.weight_decay,
+            centered=bool(getattr(cfg, "mnd_centered", True)),
+            num_sweeps=int(getattr(cfg, "mnd_num_sweeps", 1)),
+            angular_ball=bool(getattr(cfg, "mnd_angular_ball", False)),
+            angular_ball_clip=getattr(cfg, "mnd_angular_ball_clip", 1.0),
+            cautious=bool(getattr(cfg, "mnd_cautious", False)),
+            lr_1d=getattr(cfg, "mnd_lr_1d", None),
+            compile_step=bool(getattr(cfg, "mnd_compile_step", False)),
+            use_kahan=(bool(cfg.use_kahan) if cfg.quantize_state else True),
+            quantize_state=bool(cfg.quantize_state),
+            offload_state=bool(cfg.offload_state),
+        )
+
+    if kind == "riemannion":
+        if cfg.quantize_state or cfg.offload_state:
+            raise ValueError(
+                "quantize_state/offload_state need an sdnq optimizer; use kind='adamw8bit'"
+            )
+        from .riemannion import Riemannion
+        return Riemannion(
+            clean,
+            lr=cfg.lr,
+            betas=tuple(cfg.betas),
+            eps=cfg.eps,
+            weight_decay=cfg.weight_decay,
+            use_kahan=True,
+            model=model,
+        )
+
     if kind not in _SDNQ_KINDS:
-        raise ValueError(f"unknown optimizer: {cfg.kind!r} (expected 'adamw' or one of {sorted(_SDNQ_KINDS)})")
+        raise ValueError(
+            f"unknown optimizer: {cfg.kind!r} "
+            f"(expected 'adamw', 'mnd', 'riemannion', or one of {sorted(_SDNQ_KINDS)})"
+        )
 
     from sdnq.optim import CAME, Adafactor, AdamW, Lion, Muon
     from .sinkgd import SinkGD
@@ -167,12 +221,19 @@ def build_optimizer(
     groups: list[dict],
     cfg: OptimizerConfig,
     param_order: list[torch.nn.Parameter] | None = None,
+    *,
+    model: torch.nn.Module | None = None,
 ) -> torch.optim.Optimizer:
     _validate_optimizer_precision_and_options(groups, cfg)
     if cfg.fused_optimizer_groups > 0:
         from .fused_optim import FusedOptimizerGroups
-        return FusedOptimizerGroups(groups, cfg, param_order=param_order, _validated=True)
-    return _build_single_optimizer(groups, cfg)
+        opt = FusedOptimizerGroups(groups, cfg, param_order=param_order, _validated=True)
+        if model is not None:
+            for sub in opt.optimizers:
+                if hasattr(sub, "bind_model"):
+                    sub.bind_model(model)
+        return opt
+    return _build_single_optimizer(groups, cfg, model=model)
 
 
 def _release_state_dict(optimizer, state_dict):
@@ -364,6 +425,13 @@ def estimate_optimizer_bytes(num_trainable: int, cfg: OptimizerConfig) -> int:
         per_param = 4.0          # one momentum buffer
     elif kind in ("came",):
         per_param = 6.0
+    elif kind == "mnd":
+        # fp32 exp_avg (~4B/param; ~1.125B when quantize_state=True) + optional Kahan; Kronecker factors O(m+n)
+        per_param = 1.125 if cfg.quantize_state else 4.0
+        if cfg.offload_state:
+            return 0
+    elif kind == "riemannion":
+        per_param = 12.0         # fp32 canonical gauge + rank-2r momentum factors
     else:
         per_param = 8.0          # two fp32 moments
 

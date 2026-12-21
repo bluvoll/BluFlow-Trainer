@@ -63,6 +63,7 @@ export type LRSchedulePreviewData = {
   error: string;
 };
 export type UIMode = 'simple' | 'expert';
+export type SimpleModelFamily = 'moss_image' | 'anima';
 export type CaptionMode = 'tags' | 'nl' | 'mixed' | 'mixed_json' | 'mixed_json_layout';
 export type SimpleDataset = { path: string; num_repeats: number };
 export type SimpleResolutionRow = {
@@ -73,6 +74,7 @@ export type SimpleResolutionRow = {
   lr_mul: number;
 };
 export type SimpleView = {
+  modelFamily: SimpleModelFamily;
   modelSourceMode: 'directory' | 'single_files';
   modelPath: string;
   transformerPath: string;
@@ -91,6 +93,8 @@ export type SimpleView = {
   rank: number;
   alpha: number;
   lr: number;
+  defaultLr: number;
+  liveTextEncoder: boolean;
   captionVariations: number;
   captionMode: CaptionMode | string;
   mixedWeights: Record<string, number>;
@@ -114,6 +118,7 @@ export type SimpleView = {
   defaultsSummary: string;
 };
 export type SimplePatch = Partial<{
+  modelFamily: SimpleModelFamily;
   modelSourceMode: 'directory' | 'single_files';
   modelPath: string;
   transformerPath: string;

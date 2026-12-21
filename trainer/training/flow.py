@@ -325,21 +325,31 @@ def prepare_flow_batch(
     stats: dict | None = None,
     t_range: tuple[float, float] | None = None,
     timestep_generator: torch.Generator | None = None,
+    patch_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """latents (B,C,T,H,W) -> (noisy_latents, timesteps, target).
 
     target is the flow velocity `noise - x0`.
+
+    `patch_size` divides the latent spatial dimensions into DiT tokens (`H // patch_size`,
+    `W // patch_size`) for resolution-aware timestep shifts (e.g. Anima uses 8x Wan2.1 VAE
+    latents with `patch_size=2`, yielding the same 16px DiT token grid as 16x/patch=1).
 
     `stats`, if given, is filled with diagnostics -- currently `ot_moved`, the fraction of rows the
     optimal-transport pairing actually reordered. That number is the only way to tell OT apart from
     a no-op: it is 0.0 at batch size 1 by construction, and would also be 0.0 if the solver were
     silently falling back to the identity permutation.
     """
+    if type(patch_size) is not int or patch_size < 1:
+        raise ValueError(f"patch_size must be a positive integer, got {patch_size!r}")
     latents = latents.float()
     b, _, _, h, w = latents.shape
+    if h % patch_size != 0 or w % patch_size != 0:
+        raise ValueError(f"latent spatial size {(h, w)} is not divisible by patch_size={patch_size}")
+    tok_h, tok_w = h // patch_size, w // patch_size
 
     t = sample_timesteps(
-        cfg, b, h, w, device=latents.device, dtype=torch.float32,
+        cfg, b, tok_h, tok_w, device=latents.device, dtype=torch.float32,
         generator=timestep_generator if timestep_generator is not None else generator,
         quantile=quantile, t_range=t_range,
     )
@@ -382,12 +392,14 @@ def prepare_training_flow_batch(latents, cfg, **kwargs):
     if not cfg.dual_timestep:
         return noisy, t, target, None, None
     b, _, _, h, w = latents.shape
+    patch_size = kwargs.get('patch_size', 1)
+    tok_h, tok_w = h // patch_size, w // patch_size
     if latents.shape[2] != 1:
         raise ValueError("Dual-timestep training currently supports images only")
     time_generator = kwargs.get('timestep_generator')
     if time_generator is None:
         time_generator = kwargs.get('generator')
-    second = sample_timesteps(cfg, b, h, w, latents.device,
+    second = sample_timesteps(cfg, b, tok_h, tok_w, latents.device,
                               generator=time_generator,
                               quantile=kwargs.get('quantile'),
                               t_range=kwargs.get('t_range'))

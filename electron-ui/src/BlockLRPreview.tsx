@@ -16,7 +16,8 @@ function BlockLRPlot({ multipliers }: { multipliers: number[] }) {
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [block, setBlock] = useState(0);
   const last = multipliers.length - 1;
-  const readout = `Block ${block} · ${format(multipliers[block], 10)}×`;
+  const activeBlock = Math.max(0, Math.min(block, last));
+  const readout = `Block ${activeBlock} · ${format(multipliers[activeBlock], 10)}×`;
 
   useEffect(() => {
     const element = canvas.current!;
@@ -60,7 +61,8 @@ function BlockLRPlot({ multipliers }: { multipliers: number[] }) {
       context.fillText(format(value, 2), LEFT - 7, gridY + 4);
     }
     context.textAlign = 'center';
-    for (const index of [0, 10, 20, 30, last]) {
+    const xTicks = [...new Set([...[0, 10, 20, 30].filter((idx) => idx < last - 3), last])];
+    for (const index of xTicks) {
       context.fillText(String(index), x(index), height - BOTTOM + 15);
     }
     context.fillText('Joint block', LEFT + plotWidth / 2, height - 5);
@@ -75,10 +77,10 @@ function BlockLRPlot({ multipliers }: { multipliers: number[] }) {
     context.stroke();
     context.fillStyle = accent;
     context.beginPath();
-    context.arc(x(block), y(multipliers[block]), 3.5, 0, 2 * Math.PI);
+    context.arc(x(activeBlock), y(multipliers[activeBlock]), 3.5, 0, 2 * Math.PI);
     context.fill();
     element.dataset.rendered = 'true';
-  }, [block, last, multipliers, size]);
+  }, [activeBlock, last, multipliers, size]);
 
   const select = (index: number) => setBlock(Math.max(0, Math.min(index, last)));
   return (
@@ -94,7 +96,7 @@ function BlockLRPlot({ multipliers }: { multipliers: number[] }) {
         aria-label="Inspect block LR by depth"
         aria-valuemin={0}
         aria-valuemax={last}
-        aria-valuenow={block}
+        aria-valuenow={activeBlock}
         aria-valuetext={readout}
         onPointerMove={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
@@ -105,10 +107,10 @@ function BlockLRPlot({ multipliers }: { multipliers: number[] }) {
         }}
         onKeyDown={(event) => {
           const next = {
-            ArrowLeft: block - 1,
-            ArrowDown: block - 1,
-            ArrowRight: block + 1,
-            ArrowUp: block + 1,
+            ArrowLeft: activeBlock - 1,
+            ArrowDown: activeBlock - 1,
+            ArrowRight: activeBlock + 1,
+            ArrowUp: activeBlock + 1,
             Home: 0,
             End: last,
           }[event.key];

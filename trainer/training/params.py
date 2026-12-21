@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import torch
 from torch import nn
 
-from .block_lr import BlockLRConfig
+from .block_lr import BlockLRConfig, block_count_for_family
 
 _COMPONENT_PATTERNS = [
     ("rti", re.compile(r"^region_interface\.")),
@@ -53,6 +53,23 @@ def classify(name: str) -> str:
     """Map a transformer parameter name to its component. Unmatched names are an error, not a
     silent drop into a default bucket -- a diffusers version bump that renames a submodule would
     otherwise quietly stop training it."""
+    if name.startswith(('t_embedder.', 't_embedding_norm.', 'final_layer.adaln_modulation.')):
+        return 'adaln'
+    if name.startswith(('x_embedder.', 'final_layer.linear.', 'llm_adapter.embed.', 'llm_adapter.norm.')):
+        return 'base'
+    if name.startswith('blocks.'):
+        if '.adaln_modulation_' in name:
+            return 'adaln'
+        if '.mlp.' in name:
+            return 'mlp'
+        if '.cross_attn.' in name:
+            return 'text_attn'
+        if '.self_attn.' in name:
+            return 'image_attn'
+    if name.startswith('llm_adapter.'):
+        if '.mlp.' in name or '.norm_mlp.' in name:
+            return 'mlp'
+        return 'text_attn'
     if name.startswith(('time_embedding.', 'shared_block_modulation.', 'video_head_modulation.')):
         return 'adaln'
     if name.startswith(('video_embedder.', 'final_norm_video.', 'final_linear_video.', 'text_embedder.proj.')):
@@ -170,6 +187,8 @@ def build_param_groups(
     default_lr: float,
     weight_decay: float = 0.0,
     block_lr: BlockLRConfig | None = None,
+    *,
+    freeze_llm_adapter: bool = True,
 ) -> ParamGroupReport:
     """Split parameters by component, freeze the zero-LR ones, and return optimizer groups.
 
@@ -178,7 +197,8 @@ def build_param_groups(
     """
     default_lr = _validate_nonnegative_finite(default_lr, "default_lr")
     weight_decay = _validate_nonnegative_finite(weight_decay, "weight_decay")
-    multipliers = (block_lr or BlockLRConfig()).expanded()
+    block_count = block_count_for_family(getattr(transformer, 'model_family', None))
+    multipliers = (block_lr or BlockLRConfig()).expanded(block_count)
     buckets: dict[tuple[str, float], list[torch.nn.Parameter]] = {}
     counts: dict[str, int] = {}
     frozen: dict[str, int] = {}
@@ -190,9 +210,13 @@ def build_param_groups(
             if '.image_cond.' in n: p.requires_grad_(False)
 
     for name, component, param in named:
-        # All parameters within a joint block, including norms/biases. Refiner
-        # and input/output/time projections retain their component learning rate.
-        match = re.match(r'^layers\.(\d+)\.', name)
+        if getattr(transformer, 'model_family', None) == 'anima' and freeze_llm_adapter and name.startswith('llm_adapter.'):
+            param.requires_grad_(False)
+            frozen[component] = frozen.get(component, 0) + param.numel()
+            continue
+        # All parameters within a transformer block, including norms/biases. Text refiner,
+        # LLM adapter, and input/output/time projections retain their component learning rate.
+        match = re.match(r'^(?:layers|blocks)\.(\d+)\.', name)
         multiplier = multipliers[int(match[1])] if match and block_lr and block_lr.enabled else 1.0
         base_lr = _validate_nonnegative_finite(
             lrs.resolve(component, default_lr), f"component_lr.{component}"
@@ -245,7 +269,8 @@ def build_adapter_param_groups(
     default_lr = _validate_nonnegative_finite(default_lr, "default_lr")
     weight_decay = _validate_nonnegative_finite(weight_decay, "weight_decay")
     loraplus_lr_ratio = _validate_positive_finite(loraplus_lr_ratio, "adapter.loraplus_lr_ratio")
-    multipliers = (block_lr or BlockLRConfig()).expanded()
+    block_count = block_count_for_family(getattr(transformer, 'model_family', None))
+    multipliers = (block_lr or BlockLRConfig()).expanded(block_count)
     buckets: dict[tuple[str, float, float], list[torch.nn.Parameter]] = {}
     counts: dict[str, int] = {}
     frozen: dict[str, int] = {}
@@ -254,9 +279,10 @@ def build_adapter_param_groups(
         if not param.requires_grad:
             continue
         component = classify(name)
-        match = re.match(r'^layers\.(\d+)\.', name)
+        match = re.match(r'^(?:layers|blocks)\.(\d+)\.', name)
         # PEFT and LyCORIS adapters retain their base module's qualified name.
-        # Text-refiner blocks live under text_embedder.blocks and are unaffected.
+        # Text-refiner / LLM-adapter blocks live under text_embedder.blocks / llm_adapter.blocks
+        # and are unaffected.
         multiplier = multipliers[int(match[1])] if match and block_lr and block_lr.enabled else 1.0
         b_mul = float(loraplus_lr_ratio) if (loraplus_lr_ratio != 1.0 and ".lora_B." in name) else 1.0
         base_lr = _validate_nonnegative_finite(
@@ -306,10 +332,29 @@ def lora_target_modules(components: list[str]) -> list[str]:
     return targets
 
 
-def adapter_target_names(transformer, components, *, moss_train_text_refiner=True):
+def adapter_target_names(
+    transformer,
+    components,
+    *,
+    moss_train_text_refiner=True,
+    anima_train_llm_adapter: bool | None = None,
+):
     """Exact targets, excluding the final block's discarded text output branch."""
     if type(moss_train_text_refiner) is not bool:
         raise ValueError("adapter.moss_train_text_refiner must be a boolean")
+    if anima_train_llm_adapter is None:
+        anima_train_llm_adapter = bool(getattr(transformer, "_anima_train_llm_adapter", False))
+    elif type(anima_train_llm_adapter) is not bool:
+        raise ValueError("adapter.anima_train_llm_adapter must be a boolean")
+    if getattr(transformer, 'model_family', None) == 'anima':
+        prefixes = ('blocks.', 'llm_adapter.') if anima_train_llm_adapter else ('blocks.',)
+        names = [name for name, module in transformer.named_modules()
+                 if isinstance(module, nn.Linear)
+                 and name.startswith(prefixes)
+                 and classify(name + '.weight') in components]
+        if not names:
+            raise ValueError("No trainable Anima adapter targets matched")
+        return names
     if getattr(transformer, 'model_family', None) == 'moss_image':
         prefixes = ('layers.', 'text_embedder.blocks.') if moss_train_text_refiner else ('layers.',)
         return [name for name,module in transformer.named_modules()
@@ -356,14 +401,16 @@ class AdapterConfig:
     lokr_factor: int = -1  # -1 = pick the most balanced factorisation
     lokr_decompose_both: bool = False
     lokr_init: str = "peft"  # PEFT default; "lycoris" starts the large factor at zero.
-    # Which subspace `lora_A` starts in: "random" (PEFT's own), or a band of the base weight's
-    # singular directions -- "top" | "mid" | "bottom". See `spectrum_init`. lora_B stays zero in
-    # every case, so the starting model is numerically identical and only the subspace differs.
+    # Which subspace `lora_A` starts in: "random" (PEFT's own), "riemann_loi" (gradient top-2r
+    # Locally Optimal Initialization applied post-prepare), or a band of the base weight's
+    # singular directions -- "top" | "mid" | "bottom". See `spectrum_init`.
     init: str = "random"
     # Where to cache the singular directions. One SVD pass serves all three bands.
     init_cache: str | None = None
     # Preserve existing MOSS target selection when loading older configs.
     moss_train_text_refiner: bool = True
+    # Anima only: keep 6-layer llm_adapter frozen by default; set True to inject adapters into it.
+    anima_train_llm_adapter: bool = False
 
     def __post_init__(self):
         if self.kind not in ("lora", "lycoris_lora", "lokr", "none"):
@@ -372,6 +419,7 @@ class AdapterConfig:
             raise ValueError("adapter.dtype must be float32 or bfloat16")
         for flag_name in (
             "moss_train_text_refiner",
+            "anima_train_llm_adapter",
             "lycoris_bypass",
             "lycoris_wd_on_output",
             "lokr_decompose_both",
@@ -410,8 +458,9 @@ class AdapterConfig:
             raise ValueError("Adapter dropout for LyCORIS LoCon requires adapter.lycoris_bypass=true (non-bypass LoCon ignores dropout)")
         from .spectrum_init import MODES
 
-        if self.init not in MODES:
-            raise ValueError(f"adapter.init must be one of {MODES}, got {self.init!r}")
+        valid_inits = (*MODES, "riemann_loi")
+        if self.init not in valid_inits:
+            raise ValueError(f"adapter.init must be one of {valid_inits}, got {self.init!r}")
         if self.init != "random" and self.kind != "lora":
             raise ValueError(f"adapter.init={self.init!r} applies to kind='lora' only")
         if (
@@ -557,6 +606,9 @@ def apply_adapter(
     """
     if cfg.kind == "none":
         return transformer
+    # Stash Anima llm_adapter target selection on the module so LyCORIS (which calls
+    # adapter_target_names without an explicit kwarg) and PEFT agree identically.
+    transformer._anima_train_llm_adapter = bool(cfg.anima_train_llm_adapter)
     if cfg.kind == "lycoris_lora":
         from .lycoris import apply_lycoris_lora
 
@@ -564,8 +616,15 @@ def apply_adapter(
 
     peft_config = cfg.build()
     peft_config.target_modules = set(adapter_target_names(
-        transformer, cfg.components, moss_train_text_refiner=cfg.moss_train_text_refiner
+        transformer,
+        cfg.components,
+        moss_train_text_refiner=cfg.moss_train_text_refiner,
+        anima_train_llm_adapter=cfg.anima_train_llm_adapter,
     ))
+    if getattr(transformer, "model_family", None) == "anima" and not cfg.anima_train_llm_adapter:
+        # PEFT matches set target_modules by suffix (`key.endswith('.' + target)`), so
+        # 'blocks.0.self_attn.q_proj' would otherwise also wrap 'llm_adapter.blocks.0.self_attn.q_proj'.
+        peft_config.exclude_modules = r"llm_adapter\..*"
     transformer.requires_grad_(False)
     transformer.add_adapter(peft_config)
 
@@ -576,7 +635,7 @@ def apply_adapter(
             if isinstance(module, LoKrLayer):
                 _patch_peft_lokr_layer(module)
 
-    if cfg.init != "random":
+    if cfg.init not in ("random", "riemann_loi"):
         from .spectrum_init import spectrum_init
 
         n = spectrum_init(transformer, cfg.init, cfg.init_cache)

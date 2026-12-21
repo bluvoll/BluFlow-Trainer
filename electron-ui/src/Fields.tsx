@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import type { Field, Flat } from './types';
+import type { Field, Flat, State } from './types';
 import { edit, editMany, error, useStore } from './store';
 import { BlockLRPreview } from './BlockLRPreview';
 import { DatasetCardsEditor } from './DatasetCardsEditor';
@@ -254,8 +254,9 @@ function TableEditor({
   const columns = curriculum
     ? ['Start %', 't min', 't max', 'Mode', 'LR ×']
     : ['First block', 'Last block', 'LR target (×)', 'Scale LR by depth'];
+  const blockCount = state?.flat['train.model_family'] === 'anima' ? 28 : 42;
   const firstBlock = blockRanges
-    ? Array.from({ length: 42 }, (_, i) => i).find(
+    ? Array.from({ length: blockCount }, (_, i) => i).find(
         (i) => !rows.some((row) => i >= row.start && i <= row.end),
       )
     : undefined;
@@ -336,7 +337,7 @@ function TableEditor({
         aria-label={label}
         type="number"
         min="0"
-        max={column < 2 ? 41 : undefined}
+        max={column < 2 ? blockCount - 1 : undefined}
         step={column < 2 ? 1 : 'any'}
         value={row[key]}
         parse={(text) => numeric(text, column < 2)}
@@ -790,6 +791,19 @@ const AUTO_HIDE_WHEN_DISABLED = new Set([
   'adapter.dropout',
   'adapter.loraplus_lr_ratio',
   'adapter.moss_train_text_refiner',
+  'adapter.anima_train_llm_adapter',
+  'adapter.init',
+  'optimizer.mnd_beta2',
+  'optimizer.mnd_centered',
+  'optimizer.mnd_num_sweeps',
+  'optimizer.mnd_angular_ball',
+  'optimizer.mnd_angular_ball_clip',
+  'optimizer.mnd_cautious',
+  'optimizer.mnd_lr_1d',
+  'optimizer.mnd_compile_step',
+  'optimizer.riemann_loi_batches',
+  'optimizer.riemann_loi_scale',
+  'optimizer.riemann_loi_zero_offset',
   'quant.backend',
   'quant.mode',
   'quant.weights_dtype',
@@ -814,29 +828,21 @@ const AUTO_HIDE_WHEN_DISABLED = new Set([
   'train.pack_token_budget',
   'train.compile_dynamic',
   'train.compile_regional',
+  'train.tokenizer_2_path',
+  'train.grad_align_eta',
+  'train.grad_align_steps',
+  'train.grad_align_targets',
 ]);
 
-export default function FieldRow({
-  field,
-  searching = false,
-  compact = false,
-}: {
-  field: Field;
-  searching?: boolean;
-  compact?: boolean;
-}) {
-  const { state, configRevision } = useStore((value) => ({
-    state: value.state,
-    configRevision: value.configRevision,
-  }));
-  if (!state) return null;
+export function isFieldRowHidden(field: Field, state: State, searching = false): boolean {
   const flowShiftInactive =
     field.key === 'flow.shift' &&
     (state.flat['flow.timestep_sample_method'] === 'moss' ||
       Boolean(state.flat['flow.flux_shift']));
   const explicitNonMage =
     state.flat['train.model_family'] === 'moss_image' ||
-    state.flat['train.model_family'] === 'flux3';
+    state.flat['train.model_family'] === 'flux3' ||
+    state.flat['train.model_family'] === 'anima';
   const liveTextNonMageHidden =
     (field.key === 'train.compile_text_encoder' ||
       field.key === 'train.text_encoder_embedding_only') &&
@@ -855,7 +861,7 @@ export default function FieldRow({
     field.kind !== 'ResolutionStagesEditor' &&
     field.kind !== 'SubsetEditor' &&
     (state.validation.enabled[field.key] === false || flowShiftInactive);
-  if (field.kind === 'WeightsEditor' && disabled) return null;
+  if (field.kind === 'WeightsEditor' && disabled) return true;
   if (
     !searching &&
     ((AUTO_HIDE_WHEN_DISABLED.has(field.key) && disabled) ||
@@ -863,28 +869,54 @@ export default function FieldRow({
       compressedAdalnHidden ||
       checkpointBlocksHidden)
   )
-    return null;
-  const full = [
-    'CurriculumEditor',
-    'SubsetEditor',
-    'BlockLRRangesEditor',
-    'ResolutionStagesEditor',
-  ].includes(field.kind);
+    return true;
   if (
     state.flat['resolution_schedule.enabled'] &&
     ((state.flat['resolution_schedule.unit'] !== 'epochs' && field.key === 'train.epochs') ||
       (state.flat['resolution_schedule.unit'] === 'steps' &&
         field.key === 'train.save_every_epochs'))
   )
-    return null;
+    return true;
   if (
     state.flat['resolution_schedule.enabled'] &&
     state.flat['resolution_schedule.unit'] !== 'steps' &&
     field.key === 'train.max_steps'
   )
-    return null;
+    return true;
   if (field.key === 'dataset.num_repeats' && state.flat['dataset.target_images'] != null)
-    return null;
+    return true;
+  return false;
+}
+
+export default function FieldRow({
+  field,
+  searching = false,
+  compact = false,
+}: {
+  field: Field;
+  searching?: boolean;
+  compact?: boolean;
+}) {
+  const { state, configRevision } = useStore((value) => ({
+    state: value.state,
+    configRevision: value.configRevision,
+  }));
+  if (!state) return null;
+  if (isFieldRowHidden(field, state, searching)) return null;
+  const flowShiftInactive =
+    field.key === 'flow.shift' &&
+    (state.flat['flow.timestep_sample_method'] === 'moss' ||
+      Boolean(state.flat['flow.flux_shift']));
+  const disabled =
+    field.kind !== 'ResolutionStagesEditor' &&
+    field.kind !== 'SubsetEditor' &&
+    (state.validation.enabled[field.key] === false || flowShiftInactive);
+  const full = [
+    'CurriculumEditor',
+    'SubsetEditor',
+    'BlockLRRangesEditor',
+    'ResolutionStagesEditor',
+  ].includes(field.kind);
   return (
     <fieldset
       className={

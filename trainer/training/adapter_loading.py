@@ -39,7 +39,10 @@ def _native_keys(state, expected):
                 if re.search(r'\.proj\.[qkv]$', t)}
     for target in targets:
         bare = target.removeprefix('diffusion_model.')
-        for alias in (target, bare, 'lora_unet_' + bare.replace('.', '_')):
+        target_aliases = [target, bare, 'lora_unet_' + bare.replace('.', '_')]
+        if bare.startswith('llm_adapter.'):
+            target_aliases.append('text_encoders.qwen3_06b.' + bare)
+        for alias in target_aliases:
             aliases[alias] = target
     ordered = sorted(aliases, key=len, reverse=True)
     result = {}
@@ -206,7 +209,7 @@ def load_adapter_weights(model, path, *, source_checkpoint=None):
     if set(state) != set(expected):
         missing, extra = sorted(set(expected) - set(state)), sorted(set(state) - set(expected))
         raise ValueError(f"Adapter targets/algorithm mismatch: missing {missing[:4]}, unexpected {extra[:4]}. "
-                         "Match adapter kind, components, and MOSS text-refiner selection.")
+                         "Match adapter kind, components, and MOSS text-refiner / Anima LLM-adapter selection.")
     for key, value in state.items():
         reference = expected[key]
         if value.shape != reference.shape:

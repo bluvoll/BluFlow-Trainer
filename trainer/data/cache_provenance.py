@@ -31,27 +31,170 @@ _SAFETENSORS_DTYPES = {
 }
 
 
+_ANIMA_VAE_NAME_TOKENS = (
+    'qwen_image_vae',
+    'qwen-image-vae',
+    'wan21',
+    'wan2.1',
+    'wan_2.1',
+    'wan_21',
+    'wan_vae',
+    'wan-vae',
+    'anima_vae',
+    'anima-vae',
+)
+
+_ANIMA_VAE_CLASSES = ('AutoencoderKLQwenImage', 'AutoencoderKLWan')
+
+
+def _read_json_dict(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _looks_like_anima_vae_file(path: Path) -> bool:
+    name = path.name.lower()
+    if any(tok in name for tok in _ANIMA_VAE_NAME_TOKENS):
+        return True
+    if not path.is_file() or path.suffix.lower() != '.safetensors':
+        return False
+    try:
+        from safetensors import safe_open
+        with safe_open(str(path), framework='pt') as f:
+            keys = set(f.keys())
+            if 'bn.running_mean' in keys:
+                return False
+            # Single-file Wan2.1 / Qwen-Image VAE (ComfyUI / Forge layout).
+            if (
+                ('encoder.conv1.weight' in keys and 'encoder.head.0.gamma' in keys)
+                or ('vae.encoder.conv1.weight' in keys and 'vae.encoder.head.0.gamma' in keys)
+            ):
+                return True
+            # Diffusers AutoencoderKLQwenImage / AutoencoderKLWan single-file export (5D 3D-conv).
+            if 'quant_conv.weight' in keys and 'encoder.conv_in.weight' in keys:
+                q_shape = tuple(f.get_slice('quant_conv.weight').get_shape())
+                c_shape = tuple(f.get_slice('encoder.conv_in.weight').get_shape())
+                if len(q_shape) == 5 and q_shape[:2] == (32, 32) and len(c_shape) == 5:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _looks_like_anima_vae_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    cfg = _read_json_dict(path / 'config.json')
+    if cfg is None:
+        return False
+    if cfg.get('_class_name') in _ANIMA_VAE_CLASSES:
+        return True
+    return cfg.get('z_dim') == 16 and isinstance(cfg.get('latents_mean'), list)
+
+
+def _looks_like_anima_model(path: Path) -> bool:
+    if path.is_dir():
+        idx = _read_json_dict(path / 'model_index.json')
+        if idx is not None:
+            if idx.get('_class_name') == 'AnimaPipeline':
+                return True
+            vae_spec = idx.get('vae')
+            if isinstance(vae_spec, list) and len(vae_spec) >= 2 and vae_spec[1] in _ANIMA_VAE_CLASSES:
+                return True
+        t_cfg = _read_json_dict(path / 'transformer' / 'config.json')
+        if t_cfg is not None and t_cfg.get('_class_name') == 'CosmosTransformer3DModel':
+            return True
+        if _looks_like_anima_vae_dir(path / 'vae'):
+            return True
+        return False
+    if path.suffix.lower() == '.safetensors':
+        if 'anima' in path.name.lower():
+            return True
+        if path.is_file():
+            try:
+                from safetensors import safe_open
+                with safe_open(str(path), framework='pt') as f:
+                    for key in f.keys():
+                        if key.startswith(('net.llm_adapter.', 'llm_adapter.')):
+                            return True
+            except Exception:
+                return False
+    return False
+
+
+def resolve_cache_model_family(model_path=None, vae_path=None, model_family='auto') -> str:
+    """Resolve model family for caching/provenance, supporting Anima auto-detection.
+
+    Works independently of whether ``trainer.modeling.loader.resolve_model_family``
+    already accepts ``"anima"``.
+    """
+    if model_family not in (None, 'auto', 'mage_flow', 'flux3', 'moss_image', 'anima'):
+        raise ValueError(f'Unsupported model family: {model_family}')
+    if model_family not in (None, 'auto'):
+        return model_family
+
+    if vae_path:
+        vp = Path(vae_path)
+        if _looks_like_anima_vae_dir(vp) or _looks_like_anima_vae_file(vp):
+            return 'anima'
+
+    if model_path:
+        mp = Path(model_path)
+        if _looks_like_anima_model(mp):
+            return 'anima'
+        from ..modeling.loader import resolve_model_family
+        return resolve_model_family(mp, 'auto')
+
+    return 'mage_flow'
+
+
 def vae_identity(model_path, vae_path=None, model_family='auto', flux2_vae=False):
-    from ..modeling.loader import resolve_model_family
-    family = resolve_model_family(model_path, model_family)
-    flux = flux2_vae or family in ('flux3', 'moss_image')
-    source = Path(vae_path) if vae_path else Path(model_path) / (
-        'vae' if flux else 'vae/diffusion_pytorch_model.safetensors')
-    identity = dict(schema=1, layout='128x1xh16xw16', posterior='mean',
-                    normalization='flux2-pack2-bn' if flux else 'mage-native',
-                    preprocessing='rgb-lanczos-center-v1', storage_dtype='float32')
-    if flux:
-        identity['encode_dtype'] = 'float32'
+    family = resolve_cache_model_family(model_path, vae_path, model_family)
+    if family == 'anima':
+        if flux2_vae:
+            raise ValueError('Anima uses Wan2.1/Qwen-Image VAE, not FLUX.2 VAE')
+        source = None
+        if vae_path:
+            source = Path(vae_path)
+        elif model_path:
+            mp = Path(model_path)
+            if mp.is_dir():
+                source = mp / 'vae'
+        identity = dict(
+            schema=1,
+            layout='16x1xh8xw8',
+            posterior='mean',
+            normalization='wan21-zdim16',
+            preprocessing='rgb-lanczos-center-v1',
+            encode_dtype='float32',
+            storage_dtype='float32',
+        )
+    else:
+        flux = flux2_vae or family in ('flux3', 'moss_image')
+        source = Path(vae_path) if vae_path else Path(model_path) / (
+            'vae' if flux else 'vae/diffusion_pytorch_model.safetensors')
+        identity = dict(schema=1, layout='128x1xh16xw16', posterior='mean',
+                        normalization='flux2-pack2-bn' if flux else 'mage-native',
+                        preprocessing='rgb-lanczos-center-v1', storage_dtype='float32')
+        if flux:
+            identity['encode_dtype'] = 'float32'
     files = []
-    if source.is_file():
+    if source is not None and source.is_file():
         files = [source]
-    elif source.is_dir():
+    elif source is not None and source.is_dir():
         single = source / 'diffusion_pytorch_model.safetensors'
         index = source / 'diffusion_pytorch_model.safetensors.index.json'
         if single.is_file():
             files = [single]
         elif index.is_file():
             files = [source / name for name in sorted(set(json.loads(index.read_text())['weight_map'].values()))]
+        elif family == 'anima' and (source / 'qwen_image_vae.safetensors').is_file():
+            files = [source / 'qwen_image_vae.safetensors']
         if files and (source / 'config.json').is_file():
             files.append(source / 'config.json')
     if files and all(p.is_file() for p in files):

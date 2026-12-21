@@ -683,6 +683,11 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
         .selectOption({ label: 'off' });
 
       const familySel = page.locator('[data-field="train.model_family"] select');
+      await familySel.selectOption({ label: 'Anima (Tier 1)' });
+      await page.locator('[data-field="train.tokenizer_2_path"]').waitFor();
+      assert.equal(await memCard.locator('[data-field="train.compressed_adaln_dtype"]').count(), 0);
+      assert.equal(await textCard.locator('[data-field="train.compile_text_encoder"]').count(), 0);
+      await recordRendered();
       await familySel.selectOption({ label: 'Mage-Flow (Tier 3)' });
       await memCard.locator('[data-field="train.compressed_adaln_dtype"]').waitFor();
       await textCard.locator('[data-field="train.compile_text_encoder"]').waitFor();
@@ -690,7 +695,9 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
       await recordRendered();
       await familySel.selectOption({ label: 'MOSS-Image (Tier 1)' });
       await page.waitForFunction(
-        () => !document.querySelector('[data-field="train.compressed_adaln_dtype"]'),
+        () =>
+          !document.querySelector('[data-field="train.compressed_adaln_dtype"]') &&
+          !document.querySelector('[data-field="train.tokenizer_2_path"]'),
       );
     }
     if (category === 'Optimizer') {
@@ -703,6 +710,34 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
       await recordRendered();
       await schedSel.selectOption({ label: 'constant' });
       await page.waitForFunction(() => !document.querySelector('[data-field="schedule.global_d"]'));
+
+      // MND / Riemannion section auto-hides cleanly when AdamW + random init are active.
+      assert.equal(await page.locator('.group-heading', { hasText: /^MND \/ Riemannion$/ }).count(), 0);
+      const optSel = page.locator('[data-field="optimizer.kind"] select');
+      const prevOpt = await optSel.inputValue();
+      await optSel.selectOption({ label: 'MND (PyTorch)' });
+      await page.locator('[data-field="optimizer.mnd_beta2"]').waitFor();
+      assert.equal(await page.locator('[data-field="optimizer.mnd_angular_ball_clip"]').count(), 0);
+      await page.locator('[data-field="optimizer.mnd_angular_ball"] input').check();
+      await page.locator('[data-field="optimizer.mnd_angular_ball_clip"]').waitFor();
+      await recordRendered();
+      await page.locator('[data-field="optimizer.mnd_angular_ball"] input').uncheck();
+      await optSel.selectOption(prevOpt);
+      await page.waitForFunction(() => !document.querySelector('[data-field="optimizer.mnd_beta2"]'));
+
+      // Gradient Alignment (T³ / Nexus) auto-hides eta/steps/targets when Off.
+      const gradAlignSel = page.locator('[data-field="train.grad_align"] select');
+      assert.equal(await page.locator('[data-field="train.grad_align_eta"]').count(), 0);
+      assert.equal(await page.locator('[data-field="train.grad_align_steps"]').count(), 0);
+      await gradAlignSel.selectOption({ label: 'T³ (Training-Time Testing)' });
+      await page.locator('[data-field="train.grad_align_eta"]').waitFor();
+      await page.locator('[data-field="train.grad_align_targets"]').waitFor();
+      assert.equal(await page.locator('[data-field="train.grad_align_steps"]').count(), 0);
+      await gradAlignSel.selectOption({ label: 'Nexus (Common Minima)' });
+      await page.locator('[data-field="train.grad_align_steps"]').waitFor();
+      await recordRendered();
+      await gradAlignSel.selectOption({ label: 'Off' });
+      await page.waitForFunction(() => !document.querySelector('[data-field="train.grad_align_eta"]'));
     }
     if (category === 'Method') {
       assert.equal(
@@ -714,6 +749,24 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
         has: page.locator('.group-heading', { hasText: 'Training Mode / Adapter' }),
       });
       await adapterCard.screenshot({ path: path.join(artifacts, 'adapter-lora.png') });
+      const initSel = adapterCard.locator('[data-field="adapter.init"] select');
+      await initSel.selectOption({ label: 'Riemannion LOI (gradient top-2r)' });
+      await page.getByRole('button', { name: /^Optimizer.*sections/ }).click();
+      await page.locator('[data-field="optimizer.riemann_loi_batches"]').waitFor();
+      await recordRendered();
+      await page.getByRole('button', { name: /^Method.*sections/ }).click();
+      await adapterCard.locator('[data-field="adapter.init"] select').selectOption({ label: 'Random (PEFT default)' });
+      await page.getByRole('button', { name: /^Training.*sections/ }).click();
+      await page.locator('[data-field="train.model_family"] select').selectOption({ label: 'Anima (Tier 1)' });
+      await page.getByRole('button', { name: /^Method.*sections/ }).click();
+      await adapterCard.locator('[data-field="adapter.anima_train_llm_adapter"]').waitFor();
+      await recordRendered();
+      await page.getByRole('button', { name: /^Training.*sections/ }).click();
+      await page.locator('[data-field="train.model_family"] select').selectOption({ label: 'MOSS-Image (Tier 1)' });
+      await page.getByRole('button', { name: /^Method.*sections/ }).click();
+      await page.waitForFunction(
+        () => !document.querySelector('[data-field="adapter.anima_train_llm_adapter"]'),
+      );
       const kindSel = adapterCard.locator('[data-field="adapter.kind"] select');
       await kindSel.selectOption({ label: 'none (full finetune)' });
       await adapterCard.locator('[data-field="component_lr.adaln"]').waitFor();
@@ -1314,6 +1367,50 @@ delete electronEnv.ELECTRON_RUN_AS_NODE;
   await page.waitForFunction(
     async () => !(await window.bluflow.preferences()).layout?.floatingGroups?.length,
   );
+  // Simple Mode Anima / MOSS-Image selector, dynamic badges/placeholders, and overflow:clip check.
+  await page.setViewportSize({ width: 1600, height: 960 });
+  await page.locator('.mode-switch').getByRole('button', { name: 'Simple', exact: true }).click();
+  await page.getByTestId('simple-settings').waitFor();
+  const modelTypeGroup = page.getByRole('group', { name: 'Model type', exact: true });
+  await modelTypeGroup.getByRole('button', { name: 'Anima', exact: true }).click();
+  await page.getByTestId('simple-anima-badges').waitFor();
+  const animaText = await page.getByTestId('simple-settings').innerText();
+  assert.match(animaText, /ANIMA LoRA/);
+  assert.match(animaText, /Live frozen Qwen3-0\.6B/);
+  assert.match(animaText, /Sigmoid 1\.2 · shift 1\.0/);
+  assert.match(animaText, /bucket step 16/);
+  await page
+    .getByRole('group', { name: 'Model source', exact: true })
+    .getByRole('button', { name: /Single Files/ })
+    .click();
+  assert.match(
+    await page.getByLabel('Transformer safetensors', { exact: true }).getAttribute('placeholder'),
+    /anima-base-v1\.0\.safetensors/,
+  );
+  assert.match(
+    await page.getByLabel('Text Encoder path', { exact: true }).getAttribute('placeholder'),
+    /qwen_3_06b_base\.safetensors/,
+  );
+  assert.match(
+    await page.getByLabel('VAE safetensors', { exact: true }).getAttribute('placeholder'),
+    /qwen_image_vae\.safetensors/,
+  );
+  assert.deepEqual(
+    await page.getByLabel('Caption mode', { exact: true }).locator('option').allTextContents(),
+    ['Tags (.txt)', 'Natural Language (_nl.txt)', 'Mixed (tags + NL)'],
+  );
+  await page.getByTestId('simple-settings').screenshot({
+    path: path.join(artifacts, 'simple-anima.png'),
+  });
+  const outerScrolls = await page.evaluate(() => ({
+    html: document.documentElement.scrollTop,
+    body: document.body.scrollTop,
+    app: document.querySelector('.app')?.scrollTop ?? 0,
+  }));
+  assert.deepEqual(outerScrolls, { html: 0, body: 0, app: 0 });
+  await modelTypeGroup.getByRole('button', { name: 'MOSS-Image', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="simple-anima-badges"]'));
+  await page.locator('.mode-switch').getByRole('button', { name: 'Expert', exact: true }).click();
   assert.deepEqual(errors, [], 'Renderer errors');
   const closingCapture = path.join(profile, 'metrics-on-close.png');
   await app.evaluate(

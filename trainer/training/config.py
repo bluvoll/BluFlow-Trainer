@@ -27,7 +27,7 @@ from .paired_texture import PairedTextureConfig
 from .keymask import KeymaskConfig
 from .quant import QuantConfig
 from ..modeling.region_tokens import BudgetSchedule
-from .optimizer_specs import OPTIMIZERS
+from .optimizer_specs import OPTIMIZERS, supports
 from .resolution_schedule import ResolutionSchedule
 
 
@@ -73,12 +73,33 @@ class OptimizerConfig:
     # multi-GPU DDP; steps and frees each parameter group's gradients during backward.
     fused_optimizer_groups: int = 0
 
+    # MND (Matrix Normal Diagonal) options; only active when kind == "mnd".
+    mnd_beta2: float | None = None
+    mnd_centered: bool = True
+    mnd_num_sweeps: int = 1
+    mnd_angular_ball: bool = False
+    mnd_angular_ball_clip: float | None = 1.0
+    mnd_cautious: bool = False
+    mnd_lr_1d: float | None = None
+    mnd_compile_step: bool = False
+
+    # Riemannion LOI (Locally Optimal Initialization) options; active when adapter.init == "riemann_loi".
+    riemann_loi_batches: int = 4
+    riemann_loi_scale: float = 1e-3
+    riemann_loi_zero_offset: bool = False
+
     def __post_init__(self):
         self.kind = self.kind.lower()
         _validate_finite_nonnegative(self.lr, "optimizer.lr")
         _validate_finite_nonnegative(self.max_grad_norm, "optimizer.max_grad_norm")
         if type(self.fused_optimizer_groups) is not int or self.fused_optimizer_groups < 0:
             raise ValueError("optimizer.fused_optimizer_groups must be a nonnegative integer")
+        if self.fused_optimizer_groups > 0 and self.kind == "riemannion":
+            raise ValueError(
+                "optimizer.fused_optimizer_groups is not supported by 'riemannion' "
+                "(backward-pass partitioning can split paired LoRA (lora_A, lora_B) factors); "
+                "set optimizer.fused_optimizer_groups=0"
+            )
         if self.gradient_release and self.fused_optimizer_groups > 0:
             raise ValueError("optimizer.gradient_release and optimizer.fused_optimizer_groups cannot both be enabled")
         if self.gradient_release and not self.kind.startswith("optimi_"):
@@ -103,6 +124,53 @@ class OptimizerConfig:
                 raise ValueError("optimizer.norm_mode is only supported by SDNQ Adafactor/CAME")
             if self.norm_mode not in ("relative", "rms_clip", "rms", "clip", "none"):
                 raise ValueError(f"unknown optimizer.norm_mode: {self.norm_mode!r}")
+        for flag_name in (
+            "mnd_centered",
+            "mnd_angular_ball",
+            "mnd_cautious",
+            "mnd_compile_step",
+            "riemann_loi_zero_offset",
+        ):
+            if type(getattr(self, flag_name)) is not bool:
+                raise ValueError(f"optimizer.{flag_name} must be true or false")
+        if type(self.mnd_num_sweeps) is not int or self.mnd_num_sweeps < 1:
+            raise ValueError("optimizer.mnd_num_sweeps must be a positive integer")
+        if self.mnd_beta2 is not None and (
+            isinstance(self.mnd_beta2, bool)
+            or not isinstance(self.mnd_beta2, (int, float))
+            or not math.isfinite(self.mnd_beta2)
+            or not 0.0 < self.mnd_beta2 < 1.0
+        ):
+            raise ValueError("optimizer.mnd_beta2 must be finite in (0, 1) or None")
+        if self.mnd_angular_ball_clip is not None and (
+            isinstance(self.mnd_angular_ball_clip, bool)
+            or not isinstance(self.mnd_angular_ball_clip, (int, float))
+            or not math.isfinite(self.mnd_angular_ball_clip)
+            or self.mnd_angular_ball_clip <= 0.0
+        ):
+            raise ValueError("optimizer.mnd_angular_ball_clip must be finite and positive or None")
+        if self.mnd_lr_1d is not None:
+            _validate_finite_nonnegative(self.mnd_lr_1d, "optimizer.mnd_lr_1d")
+        if self.kind != "mnd" and (
+            self.mnd_beta2 is not None
+            or self.mnd_centered is not True
+            or self.mnd_num_sweeps != 1
+            or self.mnd_angular_ball is not False
+            or self.mnd_angular_ball_clip != 1.0
+            or self.mnd_cautious is not False
+            or self.mnd_lr_1d is not None
+            or self.mnd_compile_step is not False
+        ):
+            raise ValueError("optimizer.mnd_* options only apply when optimizer.kind == 'mnd'")
+        if type(self.riemann_loi_batches) is not int or self.riemann_loi_batches < 1:
+            raise ValueError("optimizer.riemann_loi_batches must be a positive integer")
+        if (
+            isinstance(self.riemann_loi_scale, bool)
+            or not isinstance(self.riemann_loi_scale, (int, float))
+            or not math.isfinite(self.riemann_loi_scale)
+            or self.riemann_loi_scale <= 0.0
+        ):
+            raise ValueError("optimizer.riemann_loi_scale must be finite and positive")
         self.betas = spec.betas if self.betas is None else tuple(self.betas)
         self.eps = spec.eps if self.eps is None else self.eps
         self.weight_decay = spec.weight_decay if self.weight_decay is None else self.weight_decay
@@ -119,7 +187,11 @@ class OptimizerConfig:
                 not isinstance(beta, bool)
                 and isinstance(beta, (int, float))
                 and math.isfinite(beta)
-                and (beta < 0 if self.kind == "adafactor" and i == 0 else 0 <= beta < 1)
+                and (
+                    beta < 0 if self.kind == "adafactor" and i == 0
+                    else 0 < beta < 1 if self.kind == "mnd"
+                    else 0 <= beta < 1
+                )
             )
             if not valid:
                 raise ValueError(f"optimizer.betas[{i}] is invalid for {self.kind}: {beta}")
@@ -130,8 +202,14 @@ class OptimizerConfig:
             or not self.eps > 0
         ):
             raise ValueError("optimizer.eps must be finite and positive")
-        if spec.family != "SDNQ" and (self.quantize_state or self.offload_state or self.use_kahan):
-            raise ValueError("optimizer.use_kahan/quantize_state/offload_state need an sdnq optimizer")
+        if (
+            (self.quantize_state and not supports(self.kind, "quantize_state"))
+            or (self.offload_state and not supports(self.kind, "offload_state"))
+            or (self.use_kahan and not supports(self.kind, "use_kahan"))
+        ):
+            raise ValueError(
+                f"optimizer.use_kahan/quantize_state/offload_state are not supported by {self.kind!r}"
+            )
         if spec.family != "Optimi" and self.kahan_sum is not None:
             raise ValueError("optimizer.kahan_sum is only supported by Optimi")
         if self.kind != "optimi_sgd" and self.momentum != 0:
@@ -211,13 +289,14 @@ DEFAULT_MODEL_PATH = os.environ.get("MAGE_FLOW_MODEL", "mage-flow")
 
 @dataclass
 class TrainConfig:
-    model_family: str = "auto"  # auto | mage_flow | flux3 | moss_image
+    model_family: str = "auto"  # auto | mage_flow | flux3 | moss_image | anima
     model_path: str = DEFAULT_MODEL_PATH
     transformer_path: str | None = None
     text_encoder_path: str | None = None
     vae_path: str | None = None
     flux2_vae: bool = False  # Experimental: pack FLUX.2 32c/8x latents to Mage's 128c/16x layout.
     tokenizer_path: str | None = None
+    tokenizer_2_path: str | None = None
     output_dir: str = "output"
     run_name: str = "mageflow"
 
@@ -297,6 +376,11 @@ class TrainConfig:
     compile_regional: bool = True
     # Experimental alternative to the lower-memory outer checkpoint boundary.
     moss_checkpoint_inside_compile: bool = False
+    # Optimizer-agnostic gradient alignment (T³ / Nexus).
+    grad_align: str = "none"          # "none" | "t3" | "nexus"
+    grad_align_eta: float = 0.3       # T³ shift radius eta / Nexus inner step gamma
+    grad_align_steps: int = 2         # Nexus inner micro-steps K (>= 2)
+    grad_align_targets: str = "all"   # "all" | "lora" | "mlp" | "attn"
 
     def __post_init__(self):
         if self.resume_mode not in ("exact", "weights"):
@@ -305,14 +389,32 @@ class TrainConfig:
             raise ValueError("train.resume_mode='weights' requires train.resume_from")
         if self.moss_qkv_format not in ("auto", "separated", "fused"):
             raise ValueError("train.moss_qkv_format must be auto, separated or fused")
-        if self.model_family not in ("auto", "mage_flow", "flux3", "moss_image"):
-            raise ValueError("train.model_family must be auto, mage_flow, flux3 or moss_image")
+        if self.model_family not in ("auto", "mage_flow", "flux3", "moss_image", "anima"):
+            raise ValueError("train.model_family must be auto, mage_flow, flux3, moss_image or anima")
+        if not isinstance(self.grad_align, str) or self.grad_align.lower() not in ("none", "t3", "nexus"):
+            raise ValueError("train.grad_align must be 'none', 't3', or 'nexus'")
+        self.grad_align = self.grad_align.lower()
+        if (
+            isinstance(self.grad_align_eta, bool)
+            or not isinstance(self.grad_align_eta, (int, float))
+            or not math.isfinite(self.grad_align_eta)
+            or self.grad_align_eta <= 0.0
+        ):
+            raise ValueError("train.grad_align_eta must be finite and positive")
+        if type(self.grad_align_steps) is not int or self.grad_align_steps < 2:
+            raise ValueError("train.grad_align_steps must be an integer >= 2")
+        if not isinstance(self.grad_align_targets, str) or self.grad_align_targets.lower() not in ("all", "lora", "mlp", "attn"):
+            raise ValueError("train.grad_align_targets must be 'all', 'lora', 'mlp', or 'attn'")
+        self.grad_align_targets = self.grad_align_targets.lower()
         if self.compile is False:
             self.compile = None
         from ..tools.windows_toolchain import validate_windows_attention
         validate_windows_attention(self.attention_backend, self.pack_resolutions)
         from ..modeling.loader import resolve_model_family
-        allows_sdpa_packing = resolve_model_family(self.model_path, self.model_family) in ('flux3', 'moss_image')
+        resolved_family = resolve_model_family(
+            self.model_path, self.model_family, transformer_path=self.transformer_path
+        )
+        allows_sdpa_packing = resolved_family in ("flux3", "moss_image", "anima")
         if type(self.gradient_accumulation_steps) is not int or self.gradient_accumulation_steps < 1:
             raise ValueError(
                 f"train.gradient_accumulation_steps must be a positive integer, got {self.gradient_accumulation_steps!r}"
@@ -376,10 +478,10 @@ class TrainConfig:
             if any(type(i) is not int or i < 0 for i in self.checkpoint_blocks) or len(set(self.checkpoint_blocks)) != len(self.checkpoint_blocks):
                 raise ValueError("checkpoint_blocks must contain unique nonnegative indices")
         compile_backends = ("sdpa", "torch_varlen")
-        if resolve_model_family(self.model_path, self.model_family) == "moss_image":
+        if resolved_family in ("moss_image", "anima"):
             compile_backends += ("flash_attn_2",)
         if self.compile and (not self.compile_regional or self.attention_backend not in compile_backends or self.compile not in ("default", "max-autotune-no-cudagraphs")):
-            raise ValueError("Compile requires regional SDPA/torch_varlen (or flash_attn_2 for MOSS) and default/max-autotune-no-cudagraphs mode")
+            raise ValueError("Compile requires regional SDPA/torch_varlen (or flash_attn_2 for MOSS/Anima) and default/max-autotune-no-cudagraphs mode")
         if self.compressed_adaln_dtype not in ("float32", "bfloat16"):
             raise ValueError("train.compressed_adaln_dtype must be float32 or bfloat16")
         if self.dtype not in ("bfloat16", "float16", "float32"):
@@ -511,21 +613,26 @@ def validate_model_options(cfg):
                                     or cfg.perceptual.weight != 0):
         raise ValueError('Eye adversarial experiment requires dedicated eye examples and perceptual.weight=0 (LPIPS off)')
     from ..modeling.loader import resolve_model_family
-    cfg.train.model_family = resolve_model_family(cfg.train.model_path, cfg.train.model_family)
+    cfg.train.model_family = resolve_model_family(
+        cfg.train.model_path, cfg.train.model_family, transformer_path=cfg.train.transformer_path
+    )
     if cfg.keymask.enabled and (cfg.train.model_family != "moss_image" or cfg.slider.enabled):
         raise ValueError("Keymask attention loss requires MOSS image training without sliders")
     if cfg.dataset.caption.uses_moss and cfg.train.model_family != "moss_image":
         raise ValueError("MOSS sidecar caption variants require a MOSS-Image model")
-    if cfg.block_lr.enabled and (cfg.train.model_family != 'moss_image' or not (
-            cfg.adapter.kind in ('none', 'lora', 'lokr') or (cfg.adapter.kind == 'lycoris_lora'
-                                         and cfg.adapter.lycoris_algo in ('locon', 'lokr', 'dora')))):
-        raise ValueError('Experimental block LR requires MOSS full finetuning, PEFT LoRA/LoKr or LyCORIS LoCon/LoKr/DoRA training')
+    if cfg.block_lr.enabled:
+        if cfg.train.model_family not in ('moss_image', 'anima') or not (
+                cfg.adapter.kind in ('none', 'lora', 'lokr') or (cfg.adapter.kind == 'lycoris_lora'
+                                             and cfg.adapter.lycoris_algo in ('locon', 'lokr', 'dora'))):
+            raise ValueError('Experimental block LR requires MOSS or Anima full finetuning, PEFT LoRA/LoKr or LyCORIS LoCon/LoKr/DoRA training')
+        from .block_lr import block_count_for_family
+        cfg.block_lr.validate_for_model(block_count_for_family(cfg.train.model_family))
     if cfg.train.moss_checkpoint_inside_compile and cfg.train.model_family != "moss_image":
         raise ValueError("train.moss_checkpoint_inside_compile requires MOSS-Image")
     if cfg.quant.preset != "custom" and (
-            cfg.train.model_family != "moss_image" or not cfg.is_lora
+            cfg.train.model_family not in ("moss_image", "anima") or not cfg.is_lora
             or cfg.train.dtype != "bfloat16"):
-        raise ValueError("Quantization presets require MOSS BF16 adapter training; "
+        raise ValueError("Quantization presets require MOSS or Anima BF16 adapter training; "
                          "use quant.preset='custom' for full finetuning or other models")
     if cfg.quant.frozen_matmul:
         supported_adapter = cfg.adapter.kind in ("lora", "lokr") or (
@@ -535,26 +642,26 @@ def validate_model_options(cfg):
                 or cfg.adapter.lycoris_algo == "dora"
             )
         )
-        if (cfg.train.model_family != "moss_image" or cfg.train.dtype != "bfloat16"
+        if (cfg.train.model_family not in ("moss_image", "anima") or cfg.train.dtype != "bfloat16"
                 or not supported_adapter or cfg.adapter.dtype != "bfloat16"
                 or cfg.adapter.init != "random" or cfg.quant.weights_dtype != "int8"
                 or cfg.quant.group_size != -1 or cfg.quant.use_stochastic_rounding
                 or cfg.quant.dynamic_loss_threshold is not None):
-            raise ValueError("Frozen SDNQ INT8 matmul input-gradient path requires MOSS BF16 "
+            raise ValueError("Frozen SDNQ INT8 matmul input-gradient path requires MOSS or Anima BF16 "
                              "PEFT LoRA/LoKr, bypass LyCORIS LoCon/LoKr, or LyCORIS DoRA, BF16 adapters and random initialization, "
                              "INT8 weights, group_size=-1, stochastic rounding off and no dynamic "
                              "loss threshold. Choose quant.preset='balanced' or 'fast' for the "
                              "quantization settings, or disable quantized matmul.")
     if cfg.quant.use_hadamard and not cfg.quant.frozen_matmul:
         training_hadamard = (
-            cfg.train.model_family == 'moss_image' and not cfg.is_lora
+            cfg.train.model_family in ('moss_image', 'anima') and not cfg.is_lora
             and cfg.train.dtype == 'bfloat16' and cfg.quant.backend == 'sdnq'
             and cfg.quant.mode == 'training' and cfg.quant.weights_dtype == 'int8'
             and cfg.quant.group_size == -1 and cfg.quant.use_quantized_matmul is True
             and cfg.quant.dynamic_loss_threshold is None
         )
         if not training_hadamard:
-            raise ValueError("Hadamard requires frozen MOSS INT8 matmul, or MOSS BF16 full finetuning "
+            raise ValueError("Hadamard requires frozen MOSS/Anima INT8 matmul, or MOSS/Anima BF16 full finetuning "
                              "with SDNQ training mode, INT8 weights, group_size=-1, quantized matmul on "
                              "and no dynamic loss threshold")
     if cfg.train.moss_qkv_format == 'fused':
@@ -602,23 +709,68 @@ def validate_model_options(cfg):
             raise ValueError('MOSS selective checkpoint_blocks requires moss_checkpoint_inside_compile = false')
         if cfg.train.compile_text_encoder or cfg.train.text_encoder_embedding_only:
             raise ValueError('Flux3/MOSS text extraction requires compile_text_encoder=false and text_encoder_embedding_only=false')
+    if cfg.train.model_family == 'anima':
+        if cfg.train.flux2_vae:
+            raise ValueError('Anima uses Wan2.1/Qwen-Image 16-channel VAE and cannot enable train.flux2_vae=true')
+        if (cfg.flow.dual_timestep or cfg.self_flow.enabled or cfg.rti.enabled or
+            cfg.perceptual.enabled or cfg.adversarial.enabled or cfg.preserve.enabled):
+            raise ValueError('Anima supports text-to-image flow training without RTI, Self-Flow, dual timestep, preservation, or decoded losses')
+        if cfg.train.attention_backend not in ('sdpa', 'torch_varlen', 'flash_attn_2'):
+            raise ValueError('Anima requires attention_backend in sdpa, torch_varlen, or flash_attn_2')
+        if cfg.train.compile_text_encoder or cfg.train.text_encoder_embedding_only:
+            raise ValueError('Anima text extraction requires compile_text_encoder=false and text_encoder_embedding_only=false')
+        if cfg.train.cache_text_embeddings:
+            if cfg.adapter.anima_train_llm_adapter:
+                raise ValueError(
+                    'train.cache_text_embeddings cannot be combined with adapter.anima_train_llm_adapter=true '
+                    '(cached Anima embeddings bypass llm_adapter); set train.cache_text_embeddings=false'
+                )
+    if cfg.train.grad_align != 'none':
+        if cfg.optimizer.gradient_release or cfg.optimizer.fused_optimizer_groups > 0:
+            raise ValueError(
+                'train.grad_align cannot be combined with optimizer.gradient_release or '
+                'optimizer.fused_optimizer_groups (trial shifts require persistent gradients)'
+            )
+        if cfg.slider.enabled or cfg.self_flow.enabled:
+            raise ValueError('train.grad_align cannot be combined with slider or Self-Flow training')
+        if cfg.train.grad_align_targets == 'lora' and not cfg.is_lora:
+            raise ValueError("train.grad_align_targets='lora' requires an adapter (adapter.kind != 'none')")
+        needed_splits = 2 if cfg.train.grad_align == 't3' else cfg.train.grad_align_steps
+        accum = cfg.train.gradient_accumulation_steps
+        if accum == 1 and not (cfg.train.pack_resolutions and cfg.train.pack_mode == 'tokens'):
+            if isinstance(cfg.train.batch_size, int) and cfg.train.batch_size < needed_splits:
+                raise ValueError(
+                    f"train.grad_align={cfg.train.grad_align!r} requires at least {needed_splits} splits per step: "
+                    f"increase train.batch_size to >= {needed_splits} or set train.gradient_accumulation_steps >= {needed_splits}"
+                )
+            if isinstance(cfg.train.batch_size, dict) and any(v < needed_splits for v in cfg.train.batch_size.values()):
+                raise ValueError(
+                    f"train.grad_align={cfg.train.grad_align!r} requires at least {needed_splits} splits per step: "
+                    f"set every train.batch_size tier >= {needed_splits} or set train.gradient_accumulation_steps >= {needed_splits}"
+                )
+        elif 1 < accum < needed_splits:
+            raise ValueError(
+                f"train.grad_align={cfg.train.grad_align!r} with gradient_accumulation_steps > 1 requires "
+                f"train.gradient_accumulation_steps >= {needed_splits} (got {accum}); "
+                f"use gradient_accumulation_steps >= {needed_splits} or gradient_accumulation_steps = 1 with batch_size >= {needed_splits}"
+            )
     reso_step = cfg.dataset.bucket_reso_steps
     if type(reso_step) is not int or reso_step < 1:
         raise ValueError(f"dataset.bucket_reso_steps must be a positive integer, got {reso_step!r}")
-    if (cfg.train.model_family == "moss_image" or cfg.train.flux2_vae) and reso_step % 16 != 0:
+    if (cfg.train.model_family in ("moss_image", "anima") or cfg.train.flux2_vae) and reso_step % 16 != 0:
         raise ValueError(
-            f"dataset.bucket_reso_steps must be a positive multiple of 16 for MOSS-Image / FLUX.2 VAE "
-            f"(pixel_unshuffle requires even 8x latent dimensions), got {reso_step}"
+            f"dataset.bucket_reso_steps must be a positive multiple of 16 for MOSS-Image / Anima / FLUX.2 VAE "
+            f"(16px DiT token grid), got {reso_step}"
         )
-    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ":
+    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ" and cfg.optimizer.kind != "mnd":
         if cfg.optimizer.kind.startswith("optimi_"):
             raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
                              "for full finetuning, or 'frozen' for adapters.")
-        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ")
+        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ" or k == "mnd")
         raise ValueError(
-            f"quant.mode='training' requires an SDNQ-family optimizer ({sdnq_opts}), "
+            f"quant.mode='training' requires an SDNQ-compatible optimizer ({sdnq_opts}), "
             f"got optimizer.kind={cfg.optimizer.kind!r}. Use quant.mode='none' for full finetuning "
-            f"with {cfg.optimizer.kind!r}, or switch to an SDNQ optimizer such as 'adamw8bit'."
+            f"with {cfg.optimizer.kind!r}, or switch to 'mnd' or an SDNQ optimizer such as 'adamw8bit'."
         )
     if cfg.is_lora:
         effective_components = set(cfg.adapter.components)
@@ -813,15 +965,15 @@ def load_config(path: str | Path) -> Config:
         raise ValueError("optimizer.gradient_release requires train.gradient_accumulation_steps=1")
     if cfg.optimizer.fused_optimizer_groups > 0 and cfg.train.gradient_accumulation_steps != 1:
         raise ValueError("optimizer.fused_optimizer_groups requires train.gradient_accumulation_steps=1")
-    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ":
+    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ" and cfg.optimizer.kind != "mnd":
         if cfg.optimizer.kind.startswith("optimi_"):
             raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
                              "for full finetuning, or 'frozen' for adapters.")
-        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ")
+        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ" or k == "mnd")
         raise ValueError(
-            f"quant.mode='training' requires an SDNQ-family optimizer ({sdnq_opts}), "
+            f"quant.mode='training' requires an SDNQ-compatible optimizer ({sdnq_opts}), "
             f"got optimizer.kind={cfg.optimizer.kind!r}. Use quant.mode='none' for full finetuning "
-            f"with {cfg.optimizer.kind!r}, or switch to an SDNQ optimizer such as 'adamw8bit'."
+            f"with {cfg.optimizer.kind!r}, or switch to 'mnd' or an SDNQ optimizer such as 'adamw8bit'."
         )
     if cfg.quant.mode == "frozen" and not cfg.is_lora:
         # A frozen-quantized base has no trainable weights at all, so this would run and produce

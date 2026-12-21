@@ -133,7 +133,6 @@ _TOP_LEVEL_SECTIONS = {s.split(".")[0] for s in SECTIONS} | set(ARRAY_KEYS)
 # Advanced TOML settings intentionally omitted from the Mage-Flow GUI.
 CLI_ONLY_KEYS = {
     "adapter.components",
-    "adapter.init",
     "adapter.init_cache",
     "dataset.caption.protected_tags_file",
     UNKNOWN_TOML,
@@ -406,6 +405,35 @@ def prune_defaults(flat: dict) -> dict:
         out.pop("component_lr.adaln", None)
     if flat.get("adapter.kind") != "lora":
         out.pop("adapter.loraplus_lr_ratio", None)
+        out.pop("adapter.init", None)
+    if (flat.get("train.model_family") or "auto") not in ("auto", "anima") or flat.get("adapter.kind", "none") == "none":
+        out.pop("adapter.anima_train_llm_adapter", None)
+    if (flat.get("train.model_family") or "auto") not in ("auto", "anima"):
+        out.pop("train.tokenizer_2_path", None)
+    if (flat.get("train.grad_align") or "none") == "none":
+        out.pop("train.grad_align_eta", None)
+        out.pop("train.grad_align_steps", None)
+        out.pop("train.grad_align_targets", None)
+    elif flat.get("train.grad_align") != "nexus":
+        out.pop("train.grad_align_steps", None)
+    if flat.get("optimizer.kind") != "mnd":
+        for key in (
+            "optimizer.mnd_beta2",
+            "optimizer.mnd_centered",
+            "optimizer.mnd_num_sweeps",
+            "optimizer.mnd_angular_ball",
+            "optimizer.mnd_angular_ball_clip",
+            "optimizer.mnd_cautious",
+            "optimizer.mnd_lr_1d",
+            "optimizer.mnd_compile_step",
+        ):
+            out.pop(key, None)
+    elif not flat.get("optimizer.mnd_angular_ball"):
+        out.pop("optimizer.mnd_angular_ball_clip", None)
+    if flat.get("adapter.kind") != "lora" or (flat.get("adapter.init") or "random") != "riemann_loi":
+        out.pop("optimizer.riemann_loi_batches", None)
+        out.pop("optimizer.riemann_loi_scale", None)
+        out.pop("optimizer.riemann_loi_zero_offset", None)
     if not (flat.get("train.activation_offload") and flat.get("train.activation_offload_pin_memory")):
         out.pop("train.activation_offload_prefetch", None)
     if not (

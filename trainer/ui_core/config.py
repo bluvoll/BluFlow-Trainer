@@ -5,7 +5,11 @@ import sys
 from dataclasses import asdict
 from ..gui import bridge
 from ..data.caption import JSON_MIXES, MIX_DEFAULTS
-from ..training.block_lr import BlockLRConfig
+from ..training.block_lr import (
+    BlockLRConfig,
+    block_count_for_family,
+    default_ranges as default_block_lr_ranges,
+)
 from ..training.optimizer_specs import OPTIMIZERS, optimizer_defaults
 from ..training.quant import QUANT_PRESETS
 from ..training.flow import FlowConfig
@@ -15,6 +19,80 @@ from .rules import _RULES
 from .lr_preview import lr_schedule_preview
 from .timestep import distribution, resolution_distributions, SAMPLER_KEYS
 from .presets import TRAINTRAIN_CURRICULUM
+
+# Extend shared control availability rules for Anima, MND, Riemannion LOI, and T³/Nexus.
+# Mutating `_RULES` keeps both Electron (`evaluate`) and Qt (`app._refresh`) 100% aligned.
+_RULES.update(
+    {
+        "train.tokenizer_2_path": lambda c: (
+            (c.get("train.model_family") or "auto") in ("auto", "anima")
+        ),
+        "train.flux2_vae": lambda c: (c.get("train.model_family") or "auto") != "anima",
+        "train.compile_text_encoder": lambda c: (
+            not bool(c.get("train.cache_text_embeddings"))
+            and (c.get("train.model_family") or "auto") != "anima"
+        ),
+        "train.text_encoder_embedding_only": lambda c: (
+            not bool(c.get("train.cache_text_embeddings"))
+            and (c.get("train.model_family") or "auto") != "anima"
+        ),
+        "train.grad_align_eta": lambda c: (c.get("train.grad_align") or "none") != "none",
+        "train.grad_align_steps": lambda c: (c.get("train.grad_align") or "none") == "nexus",
+        "train.grad_align_targets": lambda c: (c.get("train.grad_align") or "none") != "none",
+        "adapter.anima_train_llm_adapter": lambda c: (
+            (c.get("train.model_family") or "auto") in ("auto", "anima")
+            and c.get("adapter.kind") != "none"
+        ),
+        "adapter.init": lambda c: c.get("adapter.kind") == "lora",
+        "block_lr.enabled": lambda c: (
+            bool(c.get("block_lr.enabled"))
+            or (
+                (c.get("train.model_family") or "auto") in ("auto", "moss_image", "anima")
+                and (
+                    c.get("adapter.kind") in ("none", "lora", "lokr")
+                    or (
+                        c.get("adapter.kind") == "lycoris_lora"
+                        and c.get("adapter.lycoris_algo") in ("locon", "lokr", "dora")
+                    )
+                )
+            )
+        ),
+        "optimizer.fused_optimizer_groups": lambda c: (
+            c.get("optimizer.kind") != "riemannion"
+            and (c.get("train.grad_align") or "none") == "none"
+        ),
+        "optimizer.gradient_release": lambda c: (
+            str(c.get("optimizer.kind") or "").startswith("optimi_")
+            and (c.get("train.grad_align") or "none") == "none"
+        ),
+        **{
+            f"optimizer.{opt}": (lambda c: c.get("optimizer.kind") == "mnd")
+            for opt in (
+                "mnd_beta2",
+                "mnd_centered",
+                "mnd_num_sweeps",
+                "mnd_angular_ball",
+                "mnd_cautious",
+                "mnd_lr_1d",
+                "mnd_compile_step",
+            )
+        },
+        "optimizer.mnd_angular_ball_clip": lambda c: (
+            c.get("optimizer.kind") == "mnd" and bool(c.get("optimizer.mnd_angular_ball"))
+        ),
+        **{
+            f"optimizer.{opt}": (
+                lambda c: c.get("adapter.kind") == "lora"
+                and (c.get("adapter.init") or "random") == "riemann_loi"
+            )
+            for opt in (
+                "riemann_loi_batches",
+                "riemann_loi_scale",
+                "riemann_loi_zero_offset",
+            )
+        },
+    }
+)
 
 
 def normalize(flat, previous=None):
@@ -132,6 +210,44 @@ def normalize(flat, previous=None):
             value.update(
                 {f"optimizer.{k}": v for k, v in optimizer_defaults(kind).items()}
             )
+        if value.get("train.model_family") == "anima" and previous.get("train.model_family") != "anima":
+            value["train.flux2_vae"] = False
+            value["train.compile_text_encoder"] = False
+            value["train.text_encoder_embedding_only"] = False
+            if value.get("flow.timestep_sample_method") == "moss":
+                value["flow.timestep_sample_method"] = "logit_normal"
+                value["flow.sigmoid_scale"] = 1.2
+                value["flow.shift"] = 1.0
+                value["flow.res_shift"] = False
+                value["flow.flux_shift"] = False
+                value["flow.cabal_shift"] = False
+            if value.get("dataset.caption.caption_mode") in JSON_MIXES:
+                value.pop(bridge.IMPORTED_CAPTION, None)
+                value["dataset.caption.caption_mode"] = "mixed"
+                value["dataset.caption.mixed_weights"] = MIX_DEFAULTS["mixed"].copy()
+            step = value.get("dataset.bucket_reso_steps")
+            if isinstance(step, int) and not isinstance(step, bool) and step % 16 != 0:
+                value["dataset.bucket_reso_steps"] = 16
+        if (
+            value.get("train.model_family") == "anima"
+            and value.get("block_lr.enabled")
+            and (
+                not previous.get("block_lr.enabled")
+                or previous.get("train.model_family") != "anima"
+            )
+            and value.get("block_lr.ranges") == default_block_lr_ranges()
+        ):
+            value["block_lr.ranges"] = [
+                dict(start=start, end=end, lr_mul=1.0)
+                for start, end in ((0, 15), (16, 21), (22, 27))
+            ]
+        if (
+            value.get("train.model_family") == "anima"
+            and value.get("adapter.anima_train_llm_adapter")
+            and not previous.get("adapter.anima_train_llm_adapter")
+            and value.get("train.cache_text_embeddings")
+        ):
+            value["train.cache_text_embeddings"] = False
         selection = (value.get("adapter.kind"), value.get("adapter.lycoris_algo"))
         if (
             selection
@@ -189,6 +305,13 @@ def normalize(flat, previous=None):
         value["component_lr.adaln"] = None
     if value.get("adapter.kind") != "lora":
         value["adapter.loraplus_lr_ratio"] = 1.0
+        if value.get("adapter.init") not in (None, "random"):
+            value["adapter.init"] = "random"
+    if value.get("optimizer.kind") == "riemannion":
+        value["optimizer.fused_optimizer_groups"] = 0
+    if (value.get("train.grad_align") or "none") != "none":
+        value["optimizer.gradient_release"] = False
+        value["optimizer.fused_optimizer_groups"] = 0
     if not (value.get("train.activation_offload") and value.get("train.activation_offload_pin_memory")):
         value["train.activation_offload_prefetch"] = False
     if not (
@@ -200,6 +323,12 @@ def normalize(flat, previous=None):
     if (value.get("train.model_family") or "auto") not in ("auto", "moss_image"):
         value["train.moss_checkpoint_inside_compile"] = False
         value["train.moss_qkv_format"] = "auto"
+    if (value.get("train.model_family") or "auto") not in ("auto", "anima"):
+        value["adapter.anima_train_llm_adapter"] = False
+    if (value.get("train.model_family") or "auto") == "anima":
+        value["train.flux2_vae"] = False
+        value["train.compile_text_encoder"] = False
+        value["train.text_encoder_embedding_only"] = False
     if value.get("dataset.subsets"):
         value["dataset.path"] = None
         value["dataset.mask_path"] = None
@@ -543,8 +672,12 @@ def evaluate(
         for key in ("enabled", "ranges", "min_lr_mul")
         if flat.get(f"block_lr.{key}") is not None
     }
+    block_count = block_count_for_family(flat.get("train.model_family"))
     try:
-        block_lr_preview = dict(multipliers=BlockLRConfig(**block_lr_settings).expanded(), error="")
+        block_lr_preview = dict(
+            multipliers=BlockLRConfig(**block_lr_settings).expanded(block_count),
+            error="",
+        )
     except (ValueError, TypeError) as exc:
         block_lr_preview = dict(multipliers=None, error=str(exc))
     try:
