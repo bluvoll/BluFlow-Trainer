@@ -1,0 +1,248 @@
+"""Example custom Triton unlocked FP32-accumulate F.linear plugin (API v1).
+
+Copy this file to ``custom_kernels/<your_name>.py`` (gitignored — survives updates),
+customize the Triton kernel / tile heuristic for your GPU, then validate with:
+
+    python -m trainer.training.custom_kernels --verify --dtype bf16
+    python -m trainer.training.custom_kernels --bench --dtype bf16
+
+Note: This template wraps the Triton GEMM inside ``torch.library.custom_op`` with
+``register_fake`` and ``register_autograd`` so ``torch.compile(dynamic=True)``,
+gradient checkpointing, LoRA/LyCORIS, Full-FT, and SDNQ all work seamlessly.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import torch
+import triton
+import triton.language as tl
+
+from trainer.training.custom_kernels import (
+    ORIG_F_LINEAR,
+    ORIG_TORCH_MM,
+    is_quantized_tensor,
+)
+
+KERNEL_API_VERSION = 1
+PLUGIN_NAME = "example-unlocked-linear"
+PRIORITY = 100
+# Limit to consumer architectures with half-rate FP32-accum caps (Turing/Ampere/Ada).
+SUPPORTED_ARCHES = ((7, 5), (8, 6), (8, 9))
+
+_MIN_M = 128
+_MIN_N = 512
+_MIN_K = 512
+_MIN_MNK = 64_000_000
+
+
+@triton.jit
+def _example_fp32_gemm_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k_mask = (k0 + offs_k) < K
+        a = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_mask[:, None] & mask_n[None, :], other=0.0)
+        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc += bias[None, :]
+
+    c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+def _launch_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    M, K = a.shape
+    K2, N = b.shape
+    assert K == K2
+    out = torch.empty((M, N), device=a.device, dtype=a.dtype)
+    # Customize tile sizes / num_warps / num_stages for your GPU here:
+    BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = 128, 128, 64, 4, 3
+    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
+    has_bias = bias is not None
+    bias_arg = bias.contiguous() if has_bias else out
+    _example_fp32_gemm_kernel[grid](
+        a,
+        b,
+        out,
+        bias_arg,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        out.stride(0),
+        out.stride(1),
+        HAS_BIAS=has_bias,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        GROUP_M=8,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return out
+
+
+# Use a unique custom_op namespace (e.g. your plugin name) so multiple plugins never collide.
+@torch.library.custom_op("user_example::unlocked_linear_fwd", mutates_args=())
+def _linear_fwd_op(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    M, K = x_2d.shape
+    N = weight.shape[0]
+    if M < _MIN_M or N < _MIN_N or K < _MIN_K or (M * N * K) < _MIN_MNK:
+        return ORIG_F_LINEAR(x_2d, weight, bias)
+    return _launch_gemm(x_2d.contiguous(), weight.contiguous().t(), bias)
+
+
+@_linear_fwd_op.register_fake
+def _linear_fwd_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return x_2d.new_empty((x_2d.shape[0], weight.shape[0]))
+
+
+@torch.library.custom_op("user_example::unlocked_mm", mutates_args=())
+def _mm_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    M, K = a.shape
+    N = b.shape[1]
+    if M < _MIN_M or N < _MIN_N or K < _MIN_K or (M * N * K) < _MIN_MNK:
+        return ORIG_TORCH_MM(a, b)
+    return _launch_gemm(a.contiguous(), b.contiguous(), None)
+
+
+@_mm_op.register_fake
+def _mm_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a.new_empty((a.shape[0], b.shape[1]))
+
+
+def _setup_ctx(ctx, inputs, output):
+    x_2d, weight, bias = inputs
+    ctx.save_for_backward(x_2d, weight)
+    ctx.has_bias = bias is not None
+
+
+def _backward(ctx, grad_output: torch.Tensor):
+    x_2d, weight = ctx.saved_tensors
+    grad_2d = grad_output.contiguous()
+    grad_x = _mm_op(grad_2d, weight) if ctx.needs_input_grad[0] else None
+    grad_w = _mm_op(grad_2d.t(), x_2d) if ctx.needs_input_grad[1] else None
+    grad_b = grad_2d.sum(dim=0, dtype=torch.float32).to(grad_2d.dtype) if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+    return grad_x, grad_w, grad_b
+
+
+_linear_fwd_op.register_autograd(_backward, setup_context=_setup_ctx)
+
+
+def _custom_f_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if (
+        input.is_cuda
+        and weight.is_cuda
+        and input.dtype == weight.dtype
+        and input.dtype in (torch.bfloat16, torch.float16)
+        and input.ndim >= 2
+        and weight.ndim == 2
+        and (bias is None or (bias.is_cuda and bias.dtype == input.dtype))
+        and not is_quantized_tensor(input)
+        and not is_quantized_tensor(weight)
+    ):
+        N, K = weight.shape
+        if N >= _MIN_N and K >= _MIN_K:
+            in_shape = input.shape
+            x_2d = input.reshape(-1, K)
+            if not torch.compiler.is_compiling():
+                M = x_2d.shape[0]
+                if M < _MIN_M or (M * N * K) < _MIN_MNK:
+                    return ORIG_F_LINEAR(input, weight, bias)
+            return _linear_fwd_op(x_2d, weight, bias).reshape(*in_shape[:-1], N)
+    return ORIG_F_LINEAR(input, weight, bias)
+
+
+def _custom_mm_nn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if (
+        a.is_cuda
+        and b.is_cuda
+        and a.dtype == b.dtype
+        and a.dtype in (torch.bfloat16, torch.float16)
+        and a.ndim == 2
+        and b.ndim == 2
+        and not is_quantized_tensor(a)
+        and not is_quantized_tensor(b)
+    ):
+        return _mm_op(a, b)
+    return ORIG_TORCH_MM(a, b)
+
+
+def register(ctx):
+    if ctx.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    # Turing SM 7.5 only supports FP16 Tensor Cores (no BF16 MMA).
+    if ctx.capability == (7, 5) and ctx.dtype != torch.float16:
+        return False
+
+    probe = ctx.probe_linear_speedup(_custom_f_linear, min_speedup=1.40, verify_fp32=True)
+    ctx.log(f"probe: {probe['reason']} -> {'ENABLED' if probe['enabled'] else 'SKIPPED'}")
+    if not probe["enabled"]:
+        return False
+
+    ctx.set_linear(_custom_f_linear, replace_builtin=True)
+    ctx.set_mm_nn(_custom_mm_nn)
+    return True

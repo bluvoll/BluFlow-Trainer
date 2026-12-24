@@ -944,16 +944,27 @@ class SubsetEditor(_Blockable):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(6)
         self.add_btn = make_btn("Add folder")
+        self.add_subfolders_btn = make_btn("Add subfolders…")
+        self.add_subfolders_btn.setToolTip(
+            "Pick a parent directory and add every direct subfolder that contains "
+            "training images (or cached latents). Empty and non-image folders are skipped."
+        )
         self.del_btn = make_btn("Remove selected")
         self.del_btn.setEnabled(False)
         self.clear_btn = make_btn("Clear")
-        for b in (self.add_btn, self.del_btn, self.clear_btn):
+        for b in (self.add_btn, self.add_subfolders_btn, self.del_btn, self.clear_btn):
             row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
 
+        self.scan_status_label = make_label("")
+        self.scan_status_label.setWordWrap(True)
+        self.scan_status_label.hide()
+        lay.addWidget(self.scan_status_label)
+
         super().__init__(w)
         self.add_btn.clicked.connect(self._add_row)
+        self.add_subfolders_btn.clicked.connect(self._add_subfolders)
         self.del_btn.clicked.connect(self._remove_row)
         self.clear_btn.clicked.connect(self._clear)
         self.table.itemSelectionChanged.connect(self._update_remove_button)
@@ -1048,6 +1059,53 @@ class SubsetEditor(_Blockable):
         # Defaulting on would make the damaging choice the silent one.
         self._make_row("", 1, False, i)
         self._emit()
+
+    def _add_subfolders(self):
+        existing = [r["path"] for r in self.get()]
+        start = usable_dialog_start(existing[-1] if existing else "")
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self.widget, "Select parent folder containing dataset subfolders", start
+        )
+        if not chosen:
+            return
+        try:
+            self.import_subfolders(chosen)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self.widget, "Add subfolders", str(exc))
+
+    def import_subfolders(self, root_path: str) -> dict:
+        from ..ui_core.dataset_discovery import (
+            format_subfolder_scan_summary,
+            merge_discovered_paths,
+            scan_dataset_subfolders,
+        )
+
+        scan = scan_dataset_subfolders(root_path)
+        existing = [r["path"] for r in self.get()]
+        new_folders, duplicates = merge_discovered_paths(existing, scan["folders"])
+        if new_folders:
+            prev = self._applying
+            self._applying = True
+            try:
+                # Replace a lone blank draft row rather than leaving it dangling above imports.
+                if (
+                    self.table.rowCount() == 1
+                    and not self._read_row(0)["path"]
+                ):
+                    self.table.setRowCount(0)
+                for item in new_folders:
+                    idx = self.table.rowCount()
+                    self.table.insertRow(idx)
+                    self._make_row(item["path"], 1, True, idx)
+            finally:
+                self._applying = prev
+            self._emit()
+        summary = format_subfolder_scan_summary(
+            scan, added_count=len(new_folders), duplicate_count=duplicates
+        )
+        self.scan_status_label.setText(summary)
+        self.scan_status_label.show()
+        return {**scan, "added": len(new_folders), "duplicates": duplicates, "summary": summary}
 
     def _update_remove_button(self):
         self.del_btn.setEnabled(bool(self.table.selectionModel().selectedRows()))

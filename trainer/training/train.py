@@ -326,17 +326,34 @@ class Trainer:
         configure_moss_checkpoint_ddp(cfg.train, self.accelerator.num_processes)
         from .attention_check import check_attention_backend
         check_attention_backend(cfg.train.attention_backend, self.accelerator.device, self.dtype)
-        if self.dtype in (torch.bfloat16, torch.float16) and self.accelerator.device.type == "cuda":
-            from .unlocked_fp32_linear import install_unlocked_fp32_linear
+        if self.accelerator.device.type == "cuda":
+            from .custom_kernels import install_custom_kernels
             for rank in range(self.accelerator.num_processes):
                 if self.accelerator.process_index == rank:
-                    install_unlocked_fp32_linear(
+                    install_custom_kernels(
                         self.accelerator.device,
-                        dtypes=(self.dtype,),
+                        self.dtype,
+                        model_family=cfg.train.model_family,
+                        config=cfg,
+                        rank=self.accelerator.process_index,
+                        world_size=self.accelerator.num_processes,
                         printer=self.accelerator.print,
                     )
                 if self.accelerator.num_processes > 1:
                     self.accelerator.wait_for_everyone()
+        if self.dtype in (torch.bfloat16, torch.float16) and self.accelerator.device.type == "cuda":
+            from .custom_kernels import is_builtin_disabled
+            if not is_builtin_disabled("unlocked_fp32_linear"):
+                from .unlocked_fp32_linear import install_unlocked_fp32_linear
+                for rank in range(self.accelerator.num_processes):
+                    if self.accelerator.process_index == rank:
+                        install_unlocked_fp32_linear(
+                            self.accelerator.device,
+                            dtypes=(self.dtype,),
+                            printer=self.accelerator.print,
+                        )
+                    if self.accelerator.num_processes > 1:
+                        self.accelerator.wait_for_everyone()
         from .int8_calibration import prepare as prepare_int8, prepare_training
         if cfg.quant.frozen_matmul and cfg.train.model_family == "anima":
             from sdnq.kernel_wrappers import use_contiguous_int8_mm
@@ -931,6 +948,13 @@ class Trainer:
             groups = self.param_report.groups
             if self.text_encoder is not None:
                 self.text_encoder.requires_grad_(False)
+
+        from .custom_kernels import apply_custom_kernel_model_hooks
+        apply_custom_kernel_model_hooks(
+            self.transformer,
+            self.text_encoder,
+            printer=self.accelerator.print,
+        )
 
         self.transformer.configure_execution(
             cfg.train.gradient_checkpointing, cfg.train.checkpoint_blocks,

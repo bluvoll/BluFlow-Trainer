@@ -494,6 +494,7 @@ _PROBE_CACHE: dict[tuple[int, torch.dtype], UnlockProbeResult] = {}
 _ENABLED_DTYPES_BY_DEVICE: dict[int, set[torch.dtype]] = {}
 _PATCHED = False
 _SDNQ_TENSOR_TYPES: tuple[type, ...] = ()
+_CUSTOM_MM_NN_OVERRIDE: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
 
 
 def _refresh_sdnq_tensor_types() -> tuple[type, ...]:
@@ -692,6 +693,9 @@ def unlocked_linear_active(device: torch.device, dtype: torch.dtype) -> bool:
 
 def unlocked_mm_nn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Fast NN matmul helper (e.g. for SDNQ frozen storage-mode backward ``dX = dY @ W``)."""
+    custom_mm = _CUSTOM_MM_NN_OVERRIDE
+    if custom_mm is not None:
+        return custom_mm(a, b)
     if (
         _PATCHED
         and a.is_cuda
@@ -751,6 +755,10 @@ def install_unlocked_fp32_linear(
 ) -> list[UnlockProbeResult]:
     """Probe ``device`` and install the custom Triton ``F.linear`` hook if unlocked (>= +40%)."""
     global _PATCHED
+    from .custom_kernels import is_builtin_disabled
+
+    if is_builtin_disabled("unlocked_fp32_linear"):
+        return []
     dev = torch.device(device) if not isinstance(device, torch.device) else device
     if dev.type != "cuda":
         return []

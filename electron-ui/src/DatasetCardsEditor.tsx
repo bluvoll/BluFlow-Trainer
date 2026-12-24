@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { CloseIcon, PathInput, ValueInput, numeric } from './Fields';
-import { editMany, useStore } from './store';
+import { CloseIcon, FolderIcon, PathInput, ValueInput, numeric } from './Fields';
+import { editMany, error, useStore } from './store';
 import {
   cardsFromFlat,
   externalDatasetSignature,
+  formatSubfolderScanSummary,
   hasTextureCurriculum,
+  mergeSubfolderCards,
   patchFromCards,
   type DatasetCard,
 } from './datasetCards';
+import type { DatasetSubfolderScan } from './types';
 
 function PlusIcon() {
   return (
@@ -42,15 +45,19 @@ export function DatasetCardsEditor() {
   });
 
   const [cards, setCards] = useState<DatasetCard[]>(() => cardsFromFlat(flat, allocateId));
+  const [scanNote, setScanNote] = useState('');
+  const [scanning, setScanning] = useState(false);
 
   useEffect(() => {
     if (
       lastCommitted.current.revision !== configRevision ||
       lastCommitted.current.signature !== signature
     ) {
+      const revisionChanged = lastCommitted.current.revision !== configRevision;
       lastCommitted.current = { revision: configRevision, signature };
       retainedTargets.current.clear();
       setCards(cardsFromFlat(flat, allocateId));
+      if (revisionChanged) setScanNote('');
     }
   }, [configRevision, signature]);
 
@@ -105,6 +112,37 @@ export function DatasetCardsEditor() {
       texture: true,
     };
     commit([...cards, nextCard]);
+  };
+
+  const addSubfolders = async () => {
+    const lastPath = [...cards]
+      .reverse()
+      .find((card) => card.path.trim() !== '')?.path;
+    try {
+      const chosen = await window.bluflow.file({
+        kind: 'folder',
+        defaultPath: lastPath || undefined,
+      });
+      if (!chosen || typeof chosen !== 'string') return;
+      setScanning(true);
+      const scan = (await window.bluflow.request('dataset.scanSubfolders', {
+        path: chosen,
+      })) as DatasetSubfolderScan;
+      const merged = mergeSubfolderCards(
+        cards,
+        scan,
+        allocateId,
+        state.platform === 'win32',
+      );
+      if (merged.added > 0) {
+        commit(merged.cards);
+      }
+      setScanNote(formatSubfolderScanSummary(scan, merged.added, merged.duplicates));
+    } catch (err) {
+      error(err);
+    } finally {
+      setScanning(false);
+    }
   };
 
   const removeCard = (index: number) => {
@@ -211,10 +249,36 @@ export function DatasetCardsEditor() {
           </div>
         );
       })}
-      <button type="button" className="dataset-add-card" aria-label="Add dataset" onClick={addCard}>
-        <PlusIcon />
-        <span>Add dataset</span>
-      </button>
+      <div className="dataset-add-actions">
+        <button type="button" className="dataset-add-card" aria-label="Add dataset" onClick={addCard}>
+          <PlusIcon />
+          <span>Add dataset</span>
+        </button>
+        <button
+          type="button"
+          className="dataset-add-card"
+          aria-label="Add subfolders from root folder"
+          title="Pick a root folder and add every direct subfolder that contains training images (or cached latents). Empty and non-image folders are skipped."
+          disabled={scanning}
+          onClick={() => void addSubfolders()}
+        >
+          <FolderIcon />
+          <span>{scanning ? 'Scanning…' : 'Add subfolders…'}</span>
+        </button>
+      </div>
+      {scanNote && (
+        <div className="dataset-scan-note" role="status">
+          <span>{scanNote}</span>
+          <button
+            type="button"
+            className="dataset-scan-note-close"
+            aria-label="Dismiss subfolder scan message"
+            onClick={() => setScanNote('')}
+          >
+            <CloseIcon />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

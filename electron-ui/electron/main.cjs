@@ -59,6 +59,7 @@ const allowed = new Set([
   'config.open',
   'config.edit',
   'config.save',
+  'dataset.scanSubfolders',
   'simple.edit',
   'simple.new',
   'mode.set',

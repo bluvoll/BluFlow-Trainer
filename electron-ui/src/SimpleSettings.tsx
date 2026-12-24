@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { CloseIcon, FolderIcon, PathInput } from './Fields';
+import { formatSubfolderScanSummary, mergeSimpleSubfolders } from './datasetCards';
 import { StageExposure } from './StageExposure';
 import { command, editSimple, error, useStore } from './store';
-import type { CaptionMode, SimpleDataset, SimpleModelFamily, SimpleResolutionRow } from './types';
+import type {
+  CaptionMode,
+  DatasetSubfolderScan,
+  SimpleDataset,
+  SimpleModelFamily,
+  SimpleResolutionRow,
+} from './types';
 
 const RANK_PRESETS = [8, 16, 32, 64] as const;
 const RESOLUTION_SUGGESTIONS = [512, 768, 1024, 1280, 1536, 2048] as const;
@@ -182,6 +189,12 @@ export default function SimpleSettings() {
     simpleSectionSeq: value.simpleSectionSeq,
   }));
   const panelRef = useRef<HTMLDivElement>(null);
+  const [scanNote, setScanNote] = useState('');
+  const [scanningSubfolders, setScanningSubfolders] = useState(false);
+
+  useEffect(() => {
+    setScanNote('');
+  }, [configRevision]);
 
   useEffect(() => {
     if (!simpleSectionSeq) return;
@@ -229,6 +242,36 @@ export default function SimpleSettings() {
   const addDatasetRow = () => {
     const next = [...datasetRows, { path: '', num_repeats: 1 }];
     void editSimple({ datasets: next }, true);
+  };
+
+  const addDatasetSubfolders = async () => {
+    const lastPath = [...datasetRows]
+      .reverse()
+      .find((row) => row.path.trim() !== '')?.path;
+    try {
+      const chosen = await window.bluflow.file({
+        kind: 'folder',
+        defaultPath: lastPath || undefined,
+      });
+      if (!chosen || typeof chosen !== 'string') return;
+      setScanningSubfolders(true);
+      const scan = (await window.bluflow.request('dataset.scanSubfolders', {
+        path: chosen,
+      })) as DatasetSubfolderScan;
+      const merged = mergeSimpleSubfolders(
+        datasetRows,
+        scan,
+        state.platform === 'win32',
+      );
+      if (merged.added > 0) {
+        void editSimple({ datasets: merged.datasets }, true);
+      }
+      setScanNote(formatSubfolderScanSummary(scan, merged.added, merged.duplicates));
+    } catch (err) {
+      error(err);
+    } finally {
+      setScanningSubfolders(false);
+    }
   };
 
   const removeDatasetRow = (index: number) => {
@@ -627,10 +670,33 @@ export default function SimpleSettings() {
             <div className="simple-subsection">
               <div className="simple-subsection-header">
                 <span className="simple-label">Dataset folders</span>
-                <button type="button" onClick={addDatasetRow}>
-                  + Add dataset folder
-                </button>
+                <div className="simple-subsection-actions">
+                  <button
+                    type="button"
+                    disabled={scanningSubfolders}
+                    title="Pick a root folder and add every direct subfolder containing training images (or cached latents). Empty and non-image folders are skipped."
+                    onClick={() => void addDatasetSubfolders()}
+                  >
+                    {scanningSubfolders ? 'Scanning…' : '+ Add subfolders…'}
+                  </button>
+                  <button type="button" onClick={addDatasetRow}>
+                    + Add dataset folder
+                  </button>
+                </div>
               </div>
+              {scanNote && (
+                <div className="dataset-scan-note" role="status">
+                  <span>{scanNote}</span>
+                  <button
+                    type="button"
+                    className="dataset-scan-note-close"
+                    aria-label="Dismiss subfolder scan message"
+                    onClick={() => setScanNote('')}
+                  >
+                    <CloseIcon />
+                  </button>
+                </div>
+              )}
               <div className="table-editor simple-table-editor">
                 <div className="table-scroll">
                   <table>

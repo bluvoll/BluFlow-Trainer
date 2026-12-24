@@ -815,6 +815,11 @@ tr:last-child > td {
   font-size: 11px;
   padding-top: 2px;
 }
+.dataset-add-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
 .dataset-add-card {
   display: flex;
   align-items: center;
@@ -832,6 +837,33 @@ tr:last-child > td {
 .dataset-add-card:hover:not(:disabled) {
   border-color: var(--ui-accent);
   background: rgba(184, 158, 240, 0.1);
+  color: var(--ui-text);
+}
+.dataset-scan-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(184, 158, 240, 0.28);
+  border-radius: 6px;
+  background: rgba(184, 158, 240, 0.06);
+  color: var(--ui-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.dataset-scan-note-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  min-height: 20px;
+  min-width: 20px;
+  border: none;
+  background: transparent;
+  color: var(--ui-muted);
+}
+.dataset-scan-note-close:hover:not(:disabled) {
   color: var(--ui-text);
 }
 .dataset-shared-bar {
@@ -2068,10 +2100,16 @@ tr:last-child > td {
   justify-content: space-between;
   gap: 8px;
 }
-.simple-subsection-header > button {
+.simple-subsection-header > button,
+.simple-subsection-actions > button {
   font-size: 10px;
   min-height: 25px;
   padding: 3px 8px;
+}
+.simple-subsection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .simple-controls-bar {
   display: flex;

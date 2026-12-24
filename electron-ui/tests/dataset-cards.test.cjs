@@ -240,3 +240,62 @@ test('text encoder mode helpers map live, offload, cached, and invalid states cl
     'train.caption_cache_path': 'custom/cache.sqlite',
   });
 });
+
+test('mergeSubfolderCards replaces a single blank card, deduplicates, and formats scan summaries', () => {
+  const id = seq();
+  const blank = datasetHelper.cardsFromFlat({ 'dataset.path': null, 'dataset.subsets': [] }, id);
+  const scan = {
+    root: '/datasets/root',
+    folders: [
+      { path: '/datasets/root/alpha', name: 'alpha', images: 12, latents: 0 },
+      { path: '/datasets/root/beta', name: 'beta', images: 8, latents: 0 },
+    ],
+    skipped: [{ name: 'empty', reason: 'no_images' }],
+    root_images: 0,
+    root_latents: 0,
+    truncated: false,
+    total_matching: 2,
+    max_folders: 200,
+  };
+
+  const first = datasetHelper.mergeSubfolderCards(blank, scan, id);
+  assert.equal(first.added, 2);
+  assert.equal(first.duplicates, 0);
+  assert.deepEqual(
+    first.cards.map((c) => c.path),
+    ['/datasets/root/alpha', '/datasets/root/beta'],
+  );
+  const msg1 = datasetHelper.formatSubfolderScanSummary(scan, first.added, first.duplicates);
+  assert.match(msg1, /Added 2 dataset folders from root/);
+  assert.match(msg1, /skipped 1 without images \(empty\)/);
+
+  const second = datasetHelper.mergeSubfolderCards(first.cards, scan, id);
+  assert.equal(second.added, 0);
+  assert.equal(second.duplicates, 2);
+  const msg2 = datasetHelper.formatSubfolderScanSummary(scan, second.added, second.duplicates);
+  assert.match(msg2, /All 2 valid subfolders from root are already listed/);
+});
+
+test('mergeSimpleSubfolders deduplicates case-insensitively on Windows and drops blank rows', () => {
+  const existing = [{ path: 'D:\\Sets\\Alpha\\', num_repeats: 2 }];
+  const scan = {
+    root: 'D:\\Sets',
+    folders: [
+      { path: 'D:\\sets\\alpha', name: 'alpha', images: 5, latents: 0 },
+      { path: 'D:\\Sets\\Beta', name: 'Beta', images: 9, latents: 0 },
+    ],
+    skipped: [],
+    root_images: 0,
+    root_latents: 0,
+    truncated: false,
+    total_matching: 2,
+    max_folders: 200,
+  };
+  const merged = datasetHelper.mergeSimpleSubfolders(existing, scan, true);
+  assert.equal(merged.added, 1);
+  assert.equal(merged.duplicates, 1);
+  assert.deepEqual(merged.datasets, [
+    { path: 'D:\\Sets\\Alpha\\', num_repeats: 2 },
+    { path: 'D:\\Sets\\Beta', num_repeats: 1 },
+  ]);
+});

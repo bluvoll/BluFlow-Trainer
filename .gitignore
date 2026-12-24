@@ -86,3 +86,8 @@ cache-instant-nl-2gpu.py
 /sft/
 !configs/moss-image-*-experimental.toml
 !configs/moss-image-lora-staged.toml
+
+# User custom Triton/CUDA kernel plugins (never tracked; survives git pull --ff-only updates)
+custom_kernels/*
+!custom_kernels/README.md
+!custom_kernels/example_unlocked_linear.py.template

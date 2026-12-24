@@ -39,6 +39,7 @@ class Server:
             "config.save": lambda p: session.save(
                 p.get("destination"), p.get("overwrite", False)
             ),
+            "dataset.scanSubfolders": self.scan_subfolders,
             "simple.edit": lambda p: session.edit_simple(p["patch"]),
             "simple.new": lambda p: session.new_simple_config(),
             "mode.set": lambda p: session.choose_ui_mode(
@@ -78,6 +79,10 @@ class Server:
     def stage_preview(self, params):
         from ..ui_core.stage_preview import preview_stages
         return preview_stages(params['flat'], params['world'])
+
+    def scan_subfolders(self, params):
+        from ..ui_core.dataset_discovery import scan_dataset_subfolders
+        return scan_dataset_subfolders(params.get("path", ""))
 
     def export_result(self, params):
         if params.get("error"):

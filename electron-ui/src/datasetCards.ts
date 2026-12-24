@@ -1,4 +1,4 @@
-import type { Flat } from './types';
+import type { DatasetSubfolderScan, Flat, SimpleDataset } from './types';
 
 export interface DatasetCard {
   id: number;
@@ -113,4 +113,132 @@ export function patchFromCards(cards: DatasetCard[]): Flat {
     'dataset.target_images': null,
     'dataset.subsets': cards.map(serializeSubset),
   };
+}
+
+function normalizePathKey(raw: string, caseInsensitive = false): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let normalized = trimmed.replace(/[\\/]+/g, '/');
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+export function mergeSubfolderCards(
+  existing: DatasetCard[],
+  scan: DatasetSubfolderScan,
+  allocateId: () => number,
+  caseInsensitive = false,
+): { cards: DatasetCard[]; added: number; duplicates: number } {
+  const nonEmpty = existing.filter((card) => card.path.trim() !== '');
+  const seen = new Set(nonEmpty.map((card) => normalizePathKey(card.path, caseInsensitive)));
+  const additions: DatasetCard[] = [];
+  let duplicates = 0;
+
+  for (const folder of scan.folders || []) {
+    const key = normalizePathKey(folder.path, caseInsensitive);
+    if (!key) continue;
+    if (seen.has(key)) {
+      duplicates++;
+      continue;
+    }
+    seen.add(key);
+    additions.push({
+      id: allocateId(),
+      path: folder.path,
+      num_repeats: 1,
+      target_images: null,
+      mask_path: '',
+      texture: true,
+    });
+  }
+
+  if (additions.length === 0) {
+    return { cards: existing, added: 0, duplicates };
+  }
+  const base =
+    existing.length === 1 && existing[0].path.trim() === '' ? [] : existing;
+  return {
+    cards: [...base, ...additions],
+    added: additions.length,
+    duplicates,
+  };
+}
+
+export function mergeSimpleSubfolders(
+  existing: SimpleDataset[],
+  scan: DatasetSubfolderScan,
+  caseInsensitive = false,
+): { datasets: SimpleDataset[]; added: number; duplicates: number } {
+  const base = existing.filter((row) => row.path.trim() !== '');
+  const seen = new Set(base.map((row) => normalizePathKey(row.path, caseInsensitive)));
+  const additions: SimpleDataset[] = [];
+  let duplicates = 0;
+
+  for (const folder of scan.folders || []) {
+    const key = normalizePathKey(folder.path, caseInsensitive);
+    if (!key) continue;
+    if (seen.has(key)) {
+      duplicates++;
+      continue;
+    }
+    seen.add(key);
+    additions.push({ path: folder.path, num_repeats: 1 });
+  }
+
+  if (additions.length === 0) {
+    return { datasets: existing, added: 0, duplicates };
+  }
+  return {
+    datasets: [...base, ...additions],
+    added: additions.length,
+    duplicates,
+  };
+}
+
+export function formatSubfolderScanSummary(
+  scan: DatasetSubfolderScan,
+  added: number,
+  duplicates: number,
+): string {
+  const rootParts = String(scan.root || '').replace(/[\\/]+$/, '').split(/[\\/]/);
+  const rootName = rootParts[rootParts.length - 1] || scan.root || 'selected folder';
+  const skipped = Array.isArray(scan.skipped) ? scan.skipped : [];
+  const noImages = skipped.filter((s) => s.reason === 'no_images').map((s) => s.name);
+  const unreadable = skipped.filter((s) => s.reason === 'unreadable');
+
+  if (added === 0) {
+    if (duplicates > 0) {
+      return `All ${duplicates} valid subfolder${duplicates === 1 ? '' : 's'} from ${rootName} are already listed.`;
+    }
+    if ((scan.root_images || 0) > 0 || (scan.root_latents || 0) > 0) {
+      const note =
+        scan.root_images > 0
+          ? `${scan.root_images} image${scan.root_images === 1 ? '' : 's'}`
+          : `${scan.root_latents} cached latent${scan.root_latents === 1 ? '' : 's'}`;
+      return `No subfolders with images found in ${rootName} (the folder itself contains ${note} — add it directly instead).`;
+    }
+    if (noImages.length > 0) {
+      return `No subfolders with images found in ${rootName} (skipped ${noImages.length} folder${noImages.length === 1 ? '' : 's'} without images).`;
+    }
+    return `No subfolders with images found in ${rootName}.`;
+  }
+
+  const details: string[] = [];
+  if (noImages.length > 0) {
+    const preview = noImages.slice(0, 3).join(', ') + (noImages.length > 3 ? `, +${noImages.length - 3} more` : '');
+    details.push(`skipped ${noImages.length} without images (${preview})`);
+  }
+  if (unreadable.length > 0) {
+    details.push(`${unreadable.length} unreadable`);
+  }
+  if (duplicates > 0) {
+    details.push(`${duplicates} already listed`);
+  }
+  if (scan.truncated) {
+    details.push(`capped at ${scan.max_folders} of ${scan.total_matching} matching folders`);
+  }
+  const head = `Added ${added} dataset folder${added === 1 ? '' : 's'} from ${rootName}`;
+  return details.length ? `${head} (${details.join('; ')}).` : `${head}.`;
 }

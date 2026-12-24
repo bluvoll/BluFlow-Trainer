@@ -105,6 +105,10 @@ def anima_kernels_enabled(device: torch.device) -> bool:
     """Return True when SM89+ Triton kernels should be used for ``device``."""
     if not _HAS_TRITON or device.type != "cuda":
         return False
+    from .custom_kernels import is_builtin_disabled
+
+    if is_builtin_disabled("anima_kernels"):
+        return False
     flag = os.environ.get("BLUFLOW_ANIMA_KERNELS", "").strip().lower()
     if flag in ("0", "false", "off", "no"):
         return False

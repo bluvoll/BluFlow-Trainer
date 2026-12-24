@@ -65,6 +65,10 @@ def warmup_sm89_cache(device: torch.device) -> None:
 def sm89_kernels_enabled(device: torch.device) -> bool:
     if not _HAS_TRITON or device.type != "cuda":
         return False
+    from .custom_kernels import is_builtin_disabled
+
+    if is_builtin_disabled("sm89_kernels"):
+        return False
     flag = os.environ.get("BLUFLOW_SM89_KERNELS", "").strip().lower()
     if flag in ("0", "false", "off", "no"):
         return False

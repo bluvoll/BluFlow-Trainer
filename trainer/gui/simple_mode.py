@@ -487,10 +487,23 @@ class SimpleModeWidget(QtWidgets.QWidget):
         ds_header = QtWidgets.QHBoxLayout()
         ds_header.addWidget(make_label("Dataset Folders", bold=True))
         ds_header.addStretch(1)
+        self.add_subfolders_btn = make_btn("+ Add Subfolders", self._add_subfolders_dialog)
+        self.add_subfolders_btn.setObjectName("simple_add_subfolders_btn")
+        self.add_subfolders_btn.setToolTip(
+            "Pick a parent folder and add every direct subfolder containing training images "
+            "(or cached latents). Empty and non-image folders are skipped."
+        )
         self.add_dataset_btn = make_btn("+ Add Dataset", self._add_dataset_row)
         self.add_dataset_btn.setObjectName("simple_add_dataset_btn")
+        ds_header.addWidget(self.add_subfolders_btn)
         ds_header.addWidget(self.add_dataset_btn)
         lay.addLayout(ds_header)
+
+        self.datasets_scan_status = make_label("", color=THEME.text_muted)
+        self.datasets_scan_status.setObjectName("simple_datasets_scan_status")
+        self.datasets_scan_status.setWordWrap(True)
+        self.datasets_scan_status.hide()
+        lay.addWidget(self.datasets_scan_status)
 
         self.datasets_table = QtWidgets.QTableWidget(0, 3)
         self.datasets_table.setObjectName("simple_datasets_table")
@@ -1162,6 +1175,49 @@ class SimpleModeWidget(QtWidgets.QWidget):
             self._insert_dataset_row("", 1.0)
         finally:
             self._applying = prev
+
+    def _add_subfolders_dialog(self) -> None:
+        current = self._read_datasets_table()
+        start = usable_dialog_start(current[-1]["path"] if current else "")
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select parent folder containing dataset subfolders", start
+        )
+        if not chosen:
+            return
+        try:
+            self.import_subfolders(chosen)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Add Subfolders", str(exc))
+
+    def import_subfolders(self, root_path: str) -> dict[str, Any]:
+        from ..ui_core.dataset_discovery import (
+            format_subfolder_scan_summary,
+            merge_discovered_paths,
+            scan_dataset_subfolders,
+        )
+
+        scan = scan_dataset_subfolders(root_path)
+        current = self._read_datasets_table()
+        new_folders, duplicates = merge_discovered_paths(
+            [row["path"] for row in current], scan["folders"]
+        )
+        if new_folders:
+            prev = self._applying
+            self._applying = True
+            try:
+                if self.datasets_table.rowCount() == 1 and not current:
+                    self.datasets_table.setRowCount(0)
+                for item in new_folders:
+                    self._insert_dataset_row(item["path"], 1.0)
+            finally:
+                self._applying = prev
+            self._emit_datasets_patch()
+        summary = format_subfolder_scan_summary(
+            scan, added_count=len(new_folders), duplicate_count=duplicates
+        )
+        self.datasets_scan_status.setText(summary)
+        self.datasets_scan_status.show()
+        return {**scan, "added": len(new_folders), "duplicates": duplicates, "summary": summary}
 
     def _remove_dataset_row(self, marker_widget: QtWidgets.QWidget) -> None:
         target = -1

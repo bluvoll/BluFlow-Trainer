@@ -66,6 +66,22 @@ export type UIMode = 'simple' | 'expert';
 export type SimpleModelFamily = 'moss_image' | 'anima';
 export type CaptionMode = 'tags' | 'nl' | 'mixed' | 'mixed_json' | 'mixed_json_layout';
 export type SimpleDataset = { path: string; num_repeats: number };
+export type DatasetSubfolderEntry = {
+  path: string;
+  name: string;
+  images: number;
+  latents: number;
+};
+export type DatasetSubfolderScan = {
+  root: string;
+  folders: DatasetSubfolderEntry[];
+  skipped: { name: string; reason: string }[];
+  root_images: number;
+  root_latents: number;
+  truncated: boolean;
+  total_matching: number;
+  max_folders: number;
+};
 export type SimpleResolutionRow = {
   resolution: number;
   batch_size: number;
