@@ -933,6 +933,118 @@ class TestRiemannion(unittest.TestCase):
         self.assertGreater(st["sigma"].max().item(), 0.0)
         self.assertGreater(bf_layer.lora_B["default"].weight.float().norm().item(), 0.0)
 
+    def test_cross_group_batching_edge_cases_and_state_dict_standalone(self):
+        # Verify cross-param-group batching (distinct lr/wd per group, loraplus split groups,
+        # zero/rank-1/single-sided-None/both-None grads) matches exact per-pair _step_lora_pair.
+        torch.manual_seed(404)
+        m, n, r = 32, 24, 4
+        pairs_batched = []
+        pairs_ref = []
+        groups_batched = []
+        groups_ref = []
+        for i in range(6):
+            pa = nn.Parameter(torch.randn(r, n, dtype=torch.float64) * 0.2)
+            pb = nn.Parameter(torch.randn(m, r, dtype=torch.float64) * 0.1)
+            pa_r = nn.Parameter(pa.detach().clone())
+            pb_r = nn.Parameter(pb.detach().clone())
+            s = 1.0 if i % 2 == 0 else 2.0
+            pairs_batched.append((pa, pb, s))
+            pairs_ref.append((pa_r, pb_r, s))
+            # Put lora_A and lora_B in separate groups (like loraplus_lr_ratio != 1.0)
+            groups_batched.append({"params": [pa], "lr": 1e-3 * (i + 1), "weight_decay": 0.0})
+            groups_batched.append({"params": [pb], "lr": 2e-3 * (i + 1), "weight_decay": 0.01 * (i % 2)})
+            groups_ref.append({"params": [pa_r], "lr": 1e-3 * (i + 1), "weight_decay": 0.0})
+            groups_ref.append({"params": [pb_r], "lr": 2e-3 * (i + 1), "weight_decay": 0.01 * (i % 2)})
+
+        opt_b = Riemannion(groups_batched, lora_pairs=pairs_batched, beta=0.9)
+        opt_r = Riemannion(groups_ref, lora_pairs=pairs_ref, beta=0.9)
+
+        for step in range(8):
+            torch.manual_seed(900 + step)
+            for idx, ((pa, pb, s), (pa_r, pb_r, _)) in enumerate(zip(pairs_batched, pairs_ref)):
+                if idx == 0 and step == 2:
+                    pa.grad = pb.grad = pa_r.grad = pb_r.grad = None
+                    continue
+                if idx == 1 and step == 3:
+                    gb = torch.randn_like(pb) * 0.1
+                    pb.grad, pb_r.grad = gb.clone(), gb.clone()
+                    pa.grad = pa_r.grad = None
+                    continue
+                if idx == 2:
+                    ga, gb = torch.zeros_like(pa), torch.zeros_like(pb)
+                elif idx == 3:
+                    u1 = torch.randn(m, 1, dtype=torch.float64)
+                    v1 = torch.randn(1, n, dtype=torch.float64)
+                    gb = s * u1 @ (v1 @ pa.detach().T)
+                    ga = s * (pb.detach().T @ u1) @ v1
+                else:
+                    ga = torch.randn_like(pa) * 0.1
+                    gb = torch.randn_like(pb) * 0.1
+                pa.grad, pb.grad = ga.clone(), gb.clone()
+                pa_r.grad, pb_r.grad = ga.clone(), gb.clone()
+
+            opt_b.step()
+            with torch.no_grad():
+                for i, (pa_r, pb_r, s) in enumerate(pairs_ref):
+                    opt_r._step_lora_pair(pa_r, pb_r, s, opt_r.param_groups[2 * i + 1])
+
+        for idx, ((pa, pb, s), (pa_r, pb_r, _)) in enumerate(zip(pairs_batched, pairs_ref)):
+            dw_b = s * (pb.detach() @ pa.detach())
+            dw_r = s * (pb_r.detach() @ pa_r.detach())
+            # Pair 3 (rank-1 grad) develops a ~1e-6 singular value in M_t (polar cond ~1e7),
+            # while all other pairs match to near FP64 machine epsilon (~1e-15).
+            tol = 1e-9 if idx == 3 else 1e-13
+            torch.testing.assert_close(dw_b, dw_r, atol=tol, rtol=tol)
+
+        # state_dict() must detach bucket slice views into standalone storages and round-trip cleanly.
+        sd = opt_b.state_dict()
+        for entry in sd["state"].values():
+            for v in entry.values():
+                if isinstance(v, torch.Tensor):
+                    self.assertEqual(v.untyped_storage().nbytes(), v.numel() * v.element_size())
+        opt_loaded = Riemannion(copy.deepcopy(groups_batched), beta=0.9)
+        opt_loaded.load_state_dict(sd)
+        self.assertEqual(len(opt_loaded.state), len(opt_b.state))
+
+    def test_external_data_swap_and_tensor_lr_cpu(self):
+        # Verify external param.data dtype mutation after _fast_plan caching and in-place
+        # 0-D tensor LR updates both behave identically to per-pair reference on CPU.
+        torch.manual_seed(77)
+        m, n, r = 32, 32, 4
+        pairs_n, pairs_r = [], []
+        for _ in range(3):
+            a0 = torch.randn(r, n, dtype=torch.bfloat16) * 0.1
+            b0 = torch.randn(m, r, dtype=torch.bfloat16) * 0.1
+            pairs_n.append((nn.Parameter(a0.clone()), nn.Parameter(b0.clone()), 1.0))
+            pairs_r.append((nn.Parameter(a0.clone()), nn.Parameter(b0.clone()), 1.0))
+        lr_t = torch.tensor(1e-3)
+        opt_n = Riemannion([{"params": [p for ab in pairs_n for p in ab[:2]], "lr": lr_t}], lora_pairs=pairs_n)
+        opt_r = Riemannion([{"params": [p for ab in pairs_r for p in ab[:2]], "lr": 1e-3}], lora_pairs=pairs_r)
+        for step in range(5):
+            if step == 3:
+                self.assertIsNotNone(opt_n._fast_plan)
+                lr_t.fill_(2e-2)
+                opt_r.param_groups[0]["lr"] = 2e-2
+                for idx in range(len(pairs_n)):
+                    pairs_n[idx][0].data = pairs_n[idx][0].data.float()
+                    pairs_n[idx][1].data = pairs_n[idx][1].data.float()
+                    pairs_r[idx][0].data = pairs_r[idx][0].data.float()
+                    pairs_r[idx][1].data = pairs_r[idx][1].data.float()
+            torch.manual_seed(1100 + step)
+            for (an, bn, _), (ar, br, _) in zip(pairs_n, pairs_r):
+                ga = torch.randn(an.shape, dtype=an.dtype) * 0.05
+                gb = torch.randn(bn.shape, dtype=bn.dtype) * 0.05
+                an.grad, bn.grad = ga.clone(), gb.clone()
+                ar.grad, br.grad = ga.clone(), gb.clone()
+            opt_n.step()
+            with torch.no_grad():
+                for ar, br, s in pairs_r:
+                    opt_r._step_lora_pair(ar, br, s, opt_r.param_groups[0])
+        for (an, bn, s), (ar, br, _) in zip(pairs_n, pairs_r):
+            xn = s * (bn.detach().float() @ an.detach().float())
+            xr = s * (br.detach().float() @ ar.detach().float())
+            self.assertLess((xn - xr).norm().item() / max(xr.norm().item(), 1e-12), 1e-4)
+
 
 # ---------------------------------------------------------------------------
 # 3. T³ and Nexus Gradient Alignment Tests
@@ -1619,6 +1731,288 @@ class TestNewOptimizersCudaSmoke(unittest.TestCase):
         opt = MND([m.w], lr=1e-4, beta=0.925, beta2=0.75, angular_ball=True, cautious=True, quantize_state=True, use_kahan=False)
         opt.step()
         self.assertTrue(torch.isfinite(m.w.dequantize(dtype=torch.float32)).all())
+
+    def test_cuda_riemannion_triton_vs_pytorch_and_ref_parity(self):
+        device = torch.device("cuda")
+        for r in (16, 32):
+            for init_cold in (False, True):
+                with self.subTest(r=r, init_cold=init_cold):
+                    torch.manual_seed(55 + r + int(init_cold))
+                    m, n = 256, 192
+                    base_pairs = []
+                    for i in range(6):
+                        pa = torch.randn(r, n, device=device, dtype=torch.bfloat16) / math.sqrt(n)
+                        pb = (
+                            torch.zeros(m, r, device=device, dtype=torch.bfloat16)
+                            if init_cold
+                            else torch.randn(m, r, device=device, dtype=torch.bfloat16) * 0.02
+                        )
+                        base_pairs.append((pa, pb, 1.0 if i % 2 == 0 else 2.0))
+
+                    results = []
+                    for mode in ("ref", "triton", "pytorch"):
+                        old_flag = os.environ.get("BLUFLOW_RIEMANNION_KERNELS")
+                        old_tf32 = torch.backends.cuda.matmul.allow_tf32
+                        if mode == "triton":
+                            os.environ["BLUFLOW_RIEMANNION_KERNELS"] = "1"
+                            torch.backends.cuda.matmul.allow_tf32 = True
+                        else:
+                            os.environ["BLUFLOW_RIEMANNION_KERNELS"] = "0"
+                            torch.backends.cuda.matmul.allow_tf32 = False
+                        try:
+                            pairs = [
+                                (nn.Parameter(a.clone()), nn.Parameter(b.clone()), s)
+                                for a, b, s in base_pairs
+                            ]
+                            groups = [
+                                {"params": [a, b], "lr": 1e-3 * (1.0 + 0.2 * i), "weight_decay": 0.01}
+                                for i, (a, b, _) in enumerate(pairs)
+                            ]
+                            opt = Riemannion(groups, lora_pairs=pairs, beta=0.95)
+                            for step in range(6):
+                                torch.backends.cuda.matmul.allow_tf32 = False
+                                torch.manual_seed(800 + step)
+                                for a, b, s in pairs:
+                                    ug = torch.randn(m, 2 * r, device=device) * (0.5 / math.sqrt(m))
+                                    vg = torch.randn(n, 2 * r, device=device) * (0.5 / math.sqrt(n))
+                                    a.grad = (s * (b.detach().float().T @ ug) @ vg.T).to(torch.bfloat16)
+                                    b.grad = (s * ug @ (vg.T @ a.detach().float().T)).to(torch.bfloat16)
+                                if mode == "ref":
+                                    with torch.no_grad():
+                                        for i, (a, b, s) in enumerate(pairs):
+                                            opt._step_lora_pair(a, b, s, opt.param_groups[i])
+                                else:
+                                    if mode == "triton":
+                                        torch.backends.cuda.matmul.allow_tf32 = True
+                                    opt.step()
+                                    if mode == "triton":
+                                        self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
+                                        torch.backends.cuda.matmul.allow_tf32 = False
+                            results.append([
+                                (opt.state[b]["A_L"] * opt.state[b]["sigma"].unsqueeze(0)) @ opt.state[b]["B_R"].T
+                                for _, b, _ in pairs
+                            ])
+                        finally:
+                            if old_flag is None:
+                                os.environ.pop("BLUFLOW_RIEMANNION_KERNELS", None)
+                            else:
+                                os.environ["BLUFLOW_RIEMANNION_KERNELS"] = old_flag
+                            torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+                    tol = 5e-3 if init_cold else 2e-4
+                    for ref_x, tri_x, pt_x in zip(*results):
+                        rel_tri = (tri_x - ref_x).norm().item() / max(ref_x.norm().item(), 1e-12)
+                        rel_pt = (pt_x - ref_x).norm().item() / max(ref_x.norm().item(), 1e-12)
+                        self.assertLess(rel_tri, tol, f"Triton parity failed: {rel_tri}")
+                        self.assertLess(rel_pt, tol, f"PyTorch batched parity failed: {rel_pt}")
+
+    def test_cuda_riemannion_regressions_device_dtype_rank1_jacobi(self):
+        import inspect
+        from trainer.training import riemannion_kernels as rk
+
+        device = torch.device("cuda")
+        old_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            # 1. Every triton_* launcher guards torch.cuda.device(...) for multi-GPU safety
+            launchers = [
+                name for name, _ in inspect.getmembers(rk, inspect.isfunction)
+                if name.startswith("triton_")
+            ]
+            self.assertEqual(len(launchers), 15)
+            for name in launchers:
+                self.assertIn("with torch.cuda.device(", inspect.getsource(getattr(rk, name)))
+
+            entered_devices: list[int] = []
+            orig_cuda_device = torch.cuda.device
+
+            class _SpyCudaDevice(orig_cuda_device):
+                def __enter__(self):
+                    entered_devices.append(self.idx)
+                    return super().__enter__()
+
+            torch.cuda.device = _SpyCudaDevice
+            try:
+                torch.manual_seed(11)
+                ps = [
+                    (
+                        nn.Parameter(torch.randn(16, 64, device=device, dtype=torch.bfloat16) * 0.1),
+                        nn.Parameter(torch.randn(64, 16, device=device, dtype=torch.bfloat16) * 0.1),
+                        1.0,
+                    )
+                    for _ in range(2)
+                ]
+                opt_dev = Riemannion([{"params": [p for ab in ps for p in ab[:2]], "lr": 1e-3}], lora_pairs=ps)
+                for _ in range(3):
+                    for pa, pb, _ in ps:
+                        pa.grad = torch.randn_like(pa) * 0.05
+                        pb.grad = torch.randn_like(pb) * 0.05
+                    opt_dev.step()
+                self.assertGreaterEqual(len(entered_devices), 20)
+                self.assertTrue(all(idx == device.index or idx == torch.cuda.current_device() for idx in entered_devices))
+            finally:
+                torch.cuda.device = orig_cuda_device
+
+            if torch.cuda.device_count() >= 2:
+                prev_dev = torch.cuda.current_device()
+                try:
+                    torch.cuda.set_device(0)
+                    dev1 = torch.device("cuda:1")
+                    ps1 = [
+                        (
+                            nn.Parameter(torch.randn(16, 64, device=dev1, dtype=torch.bfloat16) * 0.1),
+                            nn.Parameter(torch.randn(64, 16, device=dev1, dtype=torch.bfloat16) * 0.1),
+                            1.0,
+                        )
+                        for _ in range(2)
+                    ]
+                    opt1 = Riemannion([{"params": [p for ab in ps1 for p in ab[:2]], "lr": 1e-3}], lora_pairs=ps1)
+                    for _ in range(3):
+                        for pa, pb, _ in ps1:
+                            pa.grad = torch.randn_like(pa) * 0.05
+                            pb.grad = torch.randn_like(pb) * 0.05
+                        opt1.step()
+                    self.assertEqual(torch.cuda.current_device(), 0)
+                finally:
+                    torch.cuda.set_device(prev_dev)
+
+            # 2. External param.data dtype mutation after _fast_plan caches (bf16->fp32, fp32->bf16, partial)
+            for direction in ("bf16_to_fp32", "fp32_to_bf16", "partial_bf16_to_fp32"):
+                with self.subTest(dtype_swap=direction):
+                    torch.manual_seed(123)
+                    init_dt = torch.float32 if direction == "fp32_to_bf16" else torch.bfloat16
+                    pairs_n, pairs_r = [], []
+                    for _ in range(4):
+                        a0 = torch.randn(16, 64, device=device, dtype=init_dt) * 0.1
+                        b0 = torch.randn(64, 16, device=device, dtype=init_dt) * 0.1
+                        pairs_n.append((nn.Parameter(a0.clone()), nn.Parameter(b0.clone()), 1.0))
+                        pairs_r.append((nn.Parameter(a0.clone()), nn.Parameter(b0.clone()), 1.0))
+                    opt_n = Riemannion([{"params": [p for ab in pairs_n for p in ab[:2]], "lr": 1e-3}], lora_pairs=pairs_n)
+                    opt_r = Riemannion([{"params": [p for ab in pairs_r for p in ab[:2]], "lr": 1e-3}], lora_pairs=pairs_r)
+                    for step in range(5):
+                        if step == 3:
+                            self.assertIsNotNone(opt_n._fast_plan)
+                            tgt_dt = torch.float32 if "to_fp32" in direction else torch.bfloat16
+                            for idx in range(len(pairs_n)):
+                                if direction == "partial_bf16_to_fp32" and idx > 0:
+                                    continue
+                                pairs_n[idx][0].data = pairs_n[idx][0].data.to(tgt_dt)
+                                pairs_n[idx][1].data = pairs_n[idx][1].data.to(tgt_dt)
+                                pairs_r[idx][0].data = pairs_r[idx][0].data.to(tgt_dt)
+                                pairs_r[idx][1].data = pairs_r[idx][1].data.to(tgt_dt)
+                        torch.manual_seed(700 + step)
+                        for (an, bn, _), (ar, br, _) in zip(pairs_n, pairs_r):
+                            ga = torch.randn(an.shape, device=device, dtype=an.dtype) * 0.05
+                            gb = torch.randn(bn.shape, device=device, dtype=bn.dtype) * 0.05
+                            an.grad, bn.grad = ga.clone(), gb.clone()
+                            ar.grad, br.grad = ga.clone(), gb.clone()
+                        opt_n.step()
+                        with torch.no_grad():
+                            for ar, br, s in pairs_r:
+                                opt_r._step_lora_pair(ar, br, s, opt_r.param_groups[0])
+                    for (an, bn, s), (ar, br, _) in zip(pairs_n, pairs_r):
+                        xn = s * (bn.detach().float() @ an.detach().float())
+                        xr = s * (br.detach().float() @ ar.detach().float())
+                        st = opt_n.state[bn]
+                        xs = (st["A_L"] * st["sigma"].unsqueeze(0)) @ st["B_R"].T
+                        self.assertLess((xn - xr).norm().item() / max(xr.norm().item(), 1e-12), 5e-3)
+                        self.assertLess((xn - xs).norm().item() / max(xs.norm().item(), 1e-12), 5e-3)
+
+            # 3. Step-1 rank-deficient cold-start & nonzero init preserve full orthonormal bases
+            for mode in ("cold_rank1", "nonzero_rank1"):
+                with self.subTest(step1_rank1=mode):
+                    torch.manual_seed(99)
+                    m, n, r = 128, 128, 16
+                    pairs_n, pairs_r = [], []
+                    for _ in range(4):
+                        a0 = torch.zeros(r, n, device=device, dtype=torch.float32)
+                        a0[:, :r] = torch.eye(r, device=device)
+                        b0 = torch.zeros(m, r, device=device, dtype=torch.float32)
+                        if mode == "nonzero_rank1":
+                            b0[:, 0] = torch.randn(m, device=device) * 0.1
+                        pairs_n.append((nn.Parameter(a0.clone()), nn.Parameter(b0.clone()), 1.0))
+                        pairs_r.append((nn.Parameter(a0.clone()), nn.Parameter(b0.clone()), 1.0))
+                    opt_n = Riemannion([{"params": [p for ab in pairs_n for p in ab[:2]], "lr": 1e-3}], lora_pairs=pairs_n)
+                    opt_r = Riemannion([{"params": [p for ab in pairs_r for p in ab[:2]], "lr": 1e-3}], lora_pairs=pairs_r)
+                    for (an, bn, _), (ar, br, _) in zip(pairs_n, pairs_r):
+                        gb = torch.zeros(m, r, device=device)
+                        gb[:, 0] = torch.randn(m, device=device)
+                        ga = torch.zeros(r, n, device=device)
+                        ga[0, :] = torch.randn(n, device=device)
+                        bn.grad, br.grad = gb.clone(), gb.clone()
+                        an.grad, ar.grad = ga.clone(), ga.clone()
+                    opt_n.step()
+                    with torch.no_grad():
+                        for ar, br, s in pairs_r:
+                            opt_r._step_lora_pair(ar, br, s, opt_r.param_groups[0])
+                    eye_r = torch.eye(r, device=device)
+                    for (an, bn, _), (ar, br, _) in zip(pairs_n, pairs_r):
+                        st = opt_n.state[bn]
+                        al, sg, br_s = st["A_L"], st["sigma"], st["B_R"]
+                        self.assertLess((al.T @ al - eye_r).abs().max().item(), 1e-5)
+                        self.assertLess((br_s.T @ br_s - eye_r).abs().max().item(), 1e-5)
+                        self.assertGreater(al.norm(dim=0).min().item(), 0.9999)
+                        self.assertGreater(br_s.norm(dim=0).min().item(), 0.9999)
+                        xn = (al * sg.unsqueeze(0)) @ br_s.T
+                        str_ = opt_r.state[br]
+                        xr = (str_["A_L"] * str_["sigma"].unsqueeze(0)) @ str_["B_R"].T
+                        self.assertLess((xn - xr).norm().item() / max(xr.norm().item(), 1e-12), 1e-5)
+
+            # 4a. Jacobi SVD null-space convergence (tiny lr/sigma ratios + noise columns)
+            for N in (32, 64):
+                r = N // 2
+                for ratio, s_min_ratio in ((1e-4, 0.01), (1e-5, 0.5), (1e-6, 0.5)):
+                    with self.subTest(jacobi_null_N=N, ratio=ratio, s_min=s_min_ratio):
+                        torch.manual_seed(42)
+                        k2s = []
+                        for _ in range(16):
+                            u_m, _, vh_m = torch.linalg.svd(torch.randn(N, N, device=device))
+                            k2 = -ratio * (u_m @ vh_m)
+                            k2[r:, r:] = 0.0
+                            k2[:r, :r] += torch.diag(torch.linspace(1.0, s_min_ratio, r, device=device))
+                            k2s.append(k2)
+                        k2b = torch.stack(k2s, dim=0)
+                        U, S, Vh, conv = rk.triton_jacobi_svd(k2b, max_sweeps=25)
+                        self.assertTrue(bool((conv == 1).all().item()))
+                        top_s, idx = torch.topk(S, r, dim=1)
+                        u_top = torch.gather(U, 2, idx.unsqueeze(1).expand(16, N, r))
+                        vh_top = torch.gather(Vh, 1, idx.unsqueeze(2).expand(16, r, N))
+                        rec_top = torch.bmm(u_top * top_s[:, None, :], vh_top)
+                        u_r, s_r, vh_r = torch.linalg.svd(k2b, full_matrices=False)
+                        ref_top = torch.bmm(u_r[:, :, :r] * s_r[:, None, :r], vh_r[:, :r, :])
+                        rel = (rec_top - ref_top).flatten(1).norm(dim=1).max().item() / ref_top.flatten(1).norm(dim=1).min().item()
+                        self.assertLess(rel, 1e-5)
+
+            # 4b. In-place 0-D tensor LR mutation updates cached GPU scalars
+            torch.manual_seed(5)
+            lr_t = torch.tensor(1e-4)
+            pairs_t = [
+                (
+                    nn.Parameter(torch.randn(16, 64, device=device) * 0.1),
+                    nn.Parameter(torch.randn(64, 16, device=device) * 0.1),
+                    1.0,
+                )
+                for _ in range(2)
+            ]
+            pairs_f = [(nn.Parameter(a.detach().clone()), nn.Parameter(b.detach().clone()), 1.0) for a, b, _ in pairs_t]
+            opt_t = Riemannion([{"params": [p for ab in pairs_t for p in ab[:2]], "lr": lr_t}], lora_pairs=pairs_t)
+            opt_f = Riemannion([{"params": [p for ab in pairs_f for p in ab[:2]], "lr": 1e-4}], lora_pairs=pairs_f)
+            for step in range(5):
+                if step == 3:
+                    lr_t.fill_(5e-2)
+                    opt_f.param_groups[0]["lr"] = 5e-2
+                torch.manual_seed(300 + step)
+                for (at, bt, _), (af, bf, _) in zip(pairs_t, pairs_f):
+                    ga, gb = torch.randn_like(at) * 0.1, torch.randn_like(bt) * 0.1
+                    at.grad, bt.grad = ga.clone(), gb.clone()
+                    af.grad, bf.grad = ga.clone(), gb.clone()
+                opt_t.step()
+                opt_f.step()
+            for (at, bt, _), (af, bf, _) in zip(pairs_t, pairs_f):
+                torch.testing.assert_close(bt.detach(), bf.detach(), atol=1e-6, rtol=1e-5)
+                torch.testing.assert_close(at.detach(), af.detach(), atol=1e-6, rtol=1e-5)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
 if __name__ == "__main__":

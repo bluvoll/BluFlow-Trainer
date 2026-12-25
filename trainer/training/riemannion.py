@@ -30,6 +30,7 @@ Key components:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import inspect
 import math
@@ -43,6 +44,420 @@ from torch import nn
 from torch.optim.optimizer import Optimizer
 
 from .mnd import _is_low_precision, _state_dtype_for, load_state_dict_preserve_fp32
+from .riemannion_kernels import (
+    riemannion_kernels_enabled,
+    triton_apply_sign_and_writeback,
+    triton_chol1_inv_pair,
+    triton_chol2_assemble_k1,
+    triton_cholqr_pass1_reorth_dot,
+    triton_cholqr_reorth_gram2,
+    triton_extract_retract_factors,
+    triton_gather_grad_and_proj,
+    triton_gather_raw,
+    triton_gs2_save_mom_gram,
+    triton_jacobi_svd,
+    triton_polar_assemble_k2,
+    triton_transport_gs1,
+    triton_ts_x_c,
+    triton_ts_xt_y,
+    triton_update_basis_and_argmax,
+)
+
+
+# ---------------------------------------------------------------------------
+# Batched low-rank manifold helpers (exact zero-approximation acceleration)
+# ---------------------------------------------------------------------------
+
+
+def _batched_svd_canonical_sign(
+    U: torch.Tensor,
+    S: torch.Tensor,
+    Vh: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Batched deterministic SVD sign canonicalization along dim=1 of ``U [B, m, k]``."""
+    if U.numel() == 0 or S.numel() == 0:
+        return U, S, Vh
+    idx = U.abs().argmax(dim=1, keepdim=True)  # [B, 1, k]
+    col_vals = U.gather(1, idx)  # [B, 1, k]
+    signs = torch.where(col_vals < 0, -1.0, 1.0).to(dtype=U.dtype)
+    return U * signs, S, Vh * signs.transpose(1, 2)
+
+
+def _batched_canonicalize_pair(
+    A_L: torch.Tensor,
+    B_R: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched deterministic orientation of paired bases ``(A_L [B, m, k], B_R [B, n, k])``."""
+    if A_L.numel() == 0:
+        return A_L, B_R
+    idx = A_L.abs().argmax(dim=1, keepdim=True)
+    col_vals = A_L.gather(1, idx)
+    signs = torch.where(col_vals < 0, -1.0, 1.0).to(dtype=A_L.dtype)
+    return A_L * signs, B_R * signs
+
+
+def _batched_svd_small(
+    K: torch.Tensor,
+    *,
+    use_triton_jacobi: bool = False,
+    svd_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Exact batched SVD on ``K: [B, N, N]`` selecting the fastest exact backend per size.
+
+    Returns ``(U, S, Vh, conv_mask)`` where ``conv_mask`` is ``None`` for cuSOLVER/LAPACK
+    (always sorted descending & converged) or an ``int32[B]`` convergence tensor for
+    Triton Jacobi (unsorted).
+    """
+    N = K.shape[-1]
+    if K.device.type == "cuda" and K.dtype == torch.float32:
+        if use_triton_jacobi and N <= 64 and riemannion_kernels_enabled(K.device):
+            return triton_jacobi_svd(K, scratch=svd_scratch)
+        if N <= 32:
+            # cuSOLVER cusolverDnSgesvdjBatched (driver=None) is truly GPU-batched for <= 32x32.
+            U, S, Vh = torch.linalg.svd(K, full_matrices=False)
+            return U, S, Vh, None
+        # For N > 32 without Triton (or N > 128), gesvda is 10-35x faster than sequential gesvd,
+        # but raises RuntimeError (code 17) on rank-deficient/zero matrices -> exact fallback.
+        try:
+            U, S, Vh = torch.linalg.svd(K, full_matrices=False, driver="gesvda")
+            return U, S, Vh, None
+        except RuntimeError:
+            pass
+    U, S, Vh = torch.linalg.svd(K, full_matrices=False)
+    return U, S, Vh, None
+
+
+def _batched_qr_thin(
+    X: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+    use_triton: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact batched thin QR of ``X: [B, M, R]`` (``M >= R``) via CholeskyQR2 with exact
+    per-item Householder ``linalg.qr`` fallback on ill-conditioned/rank-deficient items.
+    """
+    B, M, R = X.shape
+    dtype = X.dtype
+    device = X.device
+    if M < R or B == 0 or R == 0:
+        return torch.linalg.qr(X, mode="reduced")
+
+    can_tri = use_triton and device.type == "cuda" and dtype == torch.float32 and R <= 32
+    x_norm = X.flatten(1).norm(dim=1)
+    x_active = x_norm > eps
+    safe_norm = x_norm.clamp_min(eps)
+    X_hat = torch.where(x_active[:, None, None], X / safe_norm[:, None, None], torch.zeros_like(X))
+
+    eye_r = torch.eye(R, device=device, dtype=dtype).unsqueeze(0).expand(B, R, R)
+    G1 = triton_ts_xt_y(X_hat, X_hat) if can_tri else torch.bmm(X_hat.transpose(1, 2), X_hat)
+    L1, info1 = torch.linalg.cholesky_ex(G1, upper=False)
+    d1 = L1.diagonal(dim1=1, dim2=2)
+    cond_tol = 1e-6 if dtype == torch.float64 else 1e-3
+    ok1 = (info1 == 0) & (d1.amax(dim=1) > 0.0) & (d1.amin(dim=1) > cond_tol * d1.amax(dim=1))
+    L1_s = torch.where(ok1[:, None, None], L1, eye_r)
+    invL1 = torch.linalg.solve_triangular(L1_s, eye_r, upper=False)
+    Q1 = triton_ts_x_c(X_hat, invL1.transpose(1, 2)) if can_tri else torch.bmm(X_hat, invL1.transpose(1, 2))
+
+    G2 = triton_ts_xt_y(Q1, Q1) if can_tri else torch.bmm(Q1.transpose(1, 2), Q1)
+    L2, info2 = torch.linalg.cholesky_ex(G2, upper=False)
+    ok2 = info2 == 0
+    L2_s = torch.where(ok2[:, None, None], L2, eye_r)
+    invL2 = torch.linalg.solve_triangular(L2_s, eye_r, upper=False)
+    err2 = (G2 - eye_r).abs().amax(dim=(1, 2))
+    err2_tol = 1e-4 if dtype == torch.float64 else 0.05
+
+    Q = triton_ts_x_c(Q1, invL2.transpose(1, 2)) if can_tri else torch.bmm(Q1, invL2.transpose(1, 2))
+    R_mat = safe_norm[:, None, None] * torch.bmm(L2_s.transpose(1, 2), L1_s.transpose(1, 2))
+
+    ok = x_active & ok1 & ok2 & (err2 < err2_tol)
+    if not bool(ok.all().item()):
+        bad_idx = (~ok).nonzero(as_tuple=False).flatten()
+        Q_bad, R_bad = torch.linalg.qr(X.index_select(0, bad_idx), mode="reduced")
+        Q.index_copy_(0, bad_idx, Q_bad)
+        R_mat.index_copy_(0, bad_idx, R_bad)
+    return Q, R_mat
+
+
+def _fallback_ortho_retract_single(
+    A_L: torch.Tensor,
+    B_R: torch.Tensor,
+    sigma: torch.Tensor,
+    M_dir: torch.Tensor,
+    U_pdir: torch.Tensor,
+    V_pdir: torch.Tensor,
+    *,
+    decay_factor: float,
+    eff_lr: float,
+    eps: float,
+    r_eff: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact reference Steps 3-4 for a single ill-conditioned/rank-deficient item."""
+    U_orth, V_orth = ortho_lr(A_L, B_R, M_dir, U_pdir, V_pdir, eps=eps)
+    M_tilde, U_ptilde, V_ptilde = project_lr(U_orth, V_orth, A_L, B_R)
+    M_step = torch.diag(decay_factor * sigma) - eff_lr * M_tilde
+    U_step = -eff_lr * U_ptilde
+    V_step = -eff_lr * V_ptilde
+    return retract_svd_lr(A_L, B_R, M_step, U_step, V_step, r_eff, eps=eps)
+
+
+class _ShapeBucket:
+    """Persistent contiguous FP32/FP64 state buffers for a cross-group LoRA shape bucket.
+
+    Individual entries in ``optimizer.state[p_b]`` point to slice views of these
+    contiguous buffers so steady-state steps incur zero state gather/scatter copies
+    and zero duplicate memory overhead.
+    """
+
+    __slots__ = (
+        "key",
+        "pair_ids",
+        "p_as",
+        "p_bs",
+        "scales",
+        "groups",
+        "unique_groups",
+        "states",
+        "A_L",
+        "sigma",
+        "B_R",
+        "mom_P",
+        "mom_Q",
+        "views_A_L",
+        "views_sigma",
+        "views_B_R",
+        "views_mom_P",
+        "views_mom_Q",
+        "eye_k",
+        "diag_k",
+        "pb_ptrs_tuple",
+        "pa_ptrs_tuple",
+        "pb_ptrs_gpu",
+        "pa_ptrs_gpu",
+        "svd_scratch",
+        "scalars_pin",
+        "scalars_gpu",
+        "gptrs_pin",
+        "gptrs_gpu",
+        "last_group_sig",
+        "last_eff_lrs",
+        "last_decays",
+        "last_epses",
+        "core_bufs",
+    )
+
+    def __init__(
+        self,
+        key: tuple,
+        items: list[tuple[nn.Parameter, nn.Parameter, float, dict[str, Any], dict[str, Any]]],
+    ):
+        self.key = key
+        device, _pa_dt, _pb_dt, state_dtype, m, n, _r, k, _nesterov, _has_mom = key
+        B = len(items)
+        self.pair_ids = tuple(id(it[1]) for it in items)
+        self.p_as = tuple(it[0] for it in items)
+        self.p_bs = tuple(it[1] for it in items)
+        self.scales = tuple(it[2] for it in items)
+        self.groups = tuple(it[3] for it in items)
+        seen_g: dict[int, dict[str, Any]] = {}
+        for g in self.groups:
+            seen_g.setdefault(id(g), g)
+        self.unique_groups = tuple(seen_g.values())
+        self.states = tuple(it[4] for it in items)
+
+        dev_ctx = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+        with dev_ctx:
+            self.A_L = torch.stack([st["A_L"] for st in self.states], dim=0).contiguous()
+            self.sigma = torch.stack([st["sigma"] for st in self.states], dim=0).contiguous()
+            self.B_R = torch.stack([st["B_R"] for st in self.states], dim=0).contiguous()
+
+            has_all_mom = all(st.get("mom_P") is not None and st.get("mom_Q") is not None for st in self.states)
+            if has_all_mom:
+                self.mom_P = torch.stack([st["mom_P"] for st in self.states], dim=0).contiguous()
+                self.mom_Q = torch.stack([st["mom_Q"] for st in self.states], dim=0).contiguous()
+            else:
+                self.mom_P = torch.zeros((B, m, 2 * k), device=device, dtype=state_dtype)
+                self.mom_Q = torch.zeros((B, n, 2 * k), device=device, dtype=state_dtype)
+                for i, st in enumerate(self.states):
+                    if st.get("mom_P") is not None:
+                        self.mom_P[i].copy_(st["mom_P"])
+                    if st.get("mom_Q") is not None:
+                        self.mom_Q[i].copy_(st["mom_Q"])
+
+            self.eye_k = torch.eye(k, device=device, dtype=state_dtype).unsqueeze(0).expand(B, k, k)
+            self.diag_k = torch.arange(k, device=device)
+
+        # Rebind optimizer.state[p_b] entries to slice views (0 extra memory, 0 copy).
+        v_al, v_sg, v_br, v_mp, v_mq = [], [], [], [], []
+        for i, st in enumerate(self.states):
+            al_i = self.A_L[i]
+            sg_i = self.sigma[i]
+            br_i = self.B_R[i]
+            mp_i = self.mom_P[i]
+            mq_i = self.mom_Q[i]
+            st["A_L"] = al_i
+            st["sigma"] = sg_i
+            st["B_R"] = br_i
+            st["mom_P"] = mp_i
+            st["mom_Q"] = mq_i
+            v_al.append(al_i)
+            v_sg.append(sg_i)
+            v_br.append(br_i)
+            v_mp.append(mp_i)
+            v_mq.append(mq_i)
+        self.views_A_L = tuple(v_al)
+        self.views_sigma = tuple(v_sg)
+        self.views_B_R = tuple(v_br)
+        self.views_mom_P = tuple(v_mp)
+        self.views_mom_Q = tuple(v_mq)
+
+        self.pb_ptrs_tuple: tuple[int, ...] = ()
+        self.pa_ptrs_tuple: tuple[int, ...] = ()
+        self.pb_ptrs_gpu: Optional[torch.Tensor] = None
+        self.pa_ptrs_gpu: Optional[torch.Tensor] = None
+        self.svd_scratch: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self.scalars_pin: Optional[torch.Tensor] = None
+        self.scalars_gpu: Optional[torch.Tensor] = None
+        self.gptrs_pin: Optional[torch.Tensor] = None
+        self.gptrs_gpu: Optional[torch.Tensor] = None
+        self.last_group_sig: Optional[tuple] = None
+        self.last_eff_lrs: list[float] = []
+        self.last_decays: list[float] = []
+        self.last_epses: list[float] = []
+        self.core_bufs: Optional[dict[str, Any]] = None
+
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                self.scalars_pin = torch.empty((5, B), dtype=state_dtype, pin_memory=True)
+                self.scalars_gpu = torch.empty((5, B), device=device, dtype=state_dtype)
+                self.gptrs_pin = torch.empty((2, B), dtype=torch.int64, pin_memory=True)
+                self.gptrs_gpu = torch.empty((2, B), device=device, dtype=torch.int64)
+
+        if device.type == "cuda" and state_dtype == torch.float32 and 2 * k <= 64 and riemannion_kernels_enabled(device):
+            with torch.cuda.device(device):
+                p2 = 16
+                while p2 < 2 * k:
+                    p2 *= 2
+                self.svd_scratch = (
+                    torch.empty((B, p2, p2), device=device, dtype=torch.float32),
+                    torch.empty((B, p2, p2), device=device, dtype=torch.float32),
+                )
+                # Tiny persistent core workspace (< 3 MB even for B=168, k=32) eliminates ~60 empty() calls/step.
+                self.core_bufs = {
+                    "chol1": (
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # l1u
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # l1v
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # inv1u_sc_t
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # inv1v_sc_t
+                        torch.empty((B,), device=device, dtype=torch.float32),       # unorm
+                        torch.empty((B,), device=device, dtype=torch.float32),       # vnorm
+                        torch.empty((B,), device=device, dtype=torch.int32),         # ok1u
+                        torch.empty((B,), device=device, dtype=torch.int32),         # ok1v
+                    ),
+                    "inv2u": torch.empty((B, k, k), device=device, dtype=torch.float32),
+                    "inv2v": torch.empty((B, k, k), device=device, dtype=torch.float32),
+                    "ok_qr": torch.empty((B,), device=device, dtype=torch.int32),
+                    "K1": torch.empty((B, 2 * k, 2 * k), device=device, dtype=torch.float32),
+                    "K2": torch.empty((B, 2 * k, 2 * k), device=device, dtype=torch.float32),
+                    "svd1": (
+                        torch.empty((B, 2 * k, 2 * k), device=device, dtype=torch.float32),
+                        torch.empty((B, 2 * k), device=device, dtype=torch.float32),
+                        torch.empty((B, 2 * k, 2 * k), device=device, dtype=torch.float32),
+                        torch.empty((B,), device=device, dtype=torch.int32),
+                    ),
+                    "svd2": (
+                        torch.empty((B, 2 * k, 2 * k), device=device, dtype=torch.float32),
+                        torch.empty((B, 2 * k), device=device, dtype=torch.float32),
+                        torch.empty((B, 2 * k, 2 * k), device=device, dtype=torch.float32),
+                        torch.empty((B,), device=device, dtype=torch.int32),
+                    ),
+                    "retract": (
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # u21
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # u22_eff
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # v21
+                        torch.empty((B, k, k), device=device, dtype=torch.float32),  # v22_eff
+                        torch.empty((B, k), device=device, dtype=torch.float32),     # sig_next
+                        torch.empty((B, k), device=device, dtype=torch.float32),     # root
+                        torch.empty((B,), device=device, dtype=torch.int32),         # ok_all
+                    ),
+                }
+
+    def views_intact(self) -> bool:
+        for st, al, sg, br, mp, mq in zip(
+            self.states,
+            self.views_A_L,
+            self.views_sigma,
+            self.views_B_R,
+            self.views_mom_P,
+            self.views_mom_Q,
+        ):
+            if (
+                st.get("A_L") is not al
+                or st.get("sigma") is not sg
+                or st.get("B_R") is not br
+                or st.get("mom_P") is not mp
+                or st.get("mom_Q") is not mq
+            ):
+                return False
+        return True
+
+    def param_ptrs_gpu(self) -> tuple[torch.Tensor, torch.Tensor]:
+        cur_b = tuple(p.data_ptr() for p in self.p_bs)
+        cur_a = tuple(p.data_ptr() for p in self.p_as)
+        if cur_b != self.pb_ptrs_tuple or cur_a != self.pa_ptrs_tuple:
+            device = self.A_L.device
+            self.pb_ptrs_tuple = cur_b
+            self.pa_ptrs_tuple = cur_a
+            ctx = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+            with ctx:
+                ptrs = torch.tensor([cur_b, cur_a], dtype=torch.int64, pin_memory=(device.type == "cuda"))
+                ptrs_gpu = ptrs.to(device, non_blocking=(device.type == "cuda"))
+            self.pb_ptrs_gpu = ptrs_gpu[0]
+            self.pa_ptrs_gpu = ptrs_gpu[1]
+        return self.pb_ptrs_gpu, self.pa_ptrs_gpu
+
+    def upload_grad_ptrs(self, gb_ptrs_list: list[int], ga_ptrs_list: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        self.gptrs_pin[0].copy_(torch.tensor(gb_ptrs_list, dtype=torch.int64))
+        self.gptrs_pin[1].copy_(torch.tensor(ga_ptrs_list, dtype=torch.int64))
+        self.gptrs_gpu.copy_(self.gptrs_pin, non_blocking=True)
+        return self.gptrs_gpu[0], self.gptrs_gpu[1]
+
+    def get_scalars_gpu(
+        self,
+        m: int,
+        n: int,
+        eff_scale_fn: Callable[[int, int, str], float],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[float], list[float], list[float]]:
+        sig = tuple(
+            (float(g["lr"]), float(g["weight_decay"]), float(g["beta"]), float(g["eps"]), g["scale_mode"])
+            for g in self.unique_groups
+        )
+        if sig != self.last_group_sig:
+            eff_lrs: list[float] = []
+            decays: list[float] = []
+            betas: list[float] = []
+            epses: list[float] = []
+            lscales: list[float] = []
+            for g, s in zip(self.groups, self.scales):
+                lr = float(g["lr"])
+                wd = float(g["weight_decay"])
+                eff_lrs.append(lr * eff_scale_fn(m, n, g["scale_mode"]))
+                decays.append(max(0.0, 1.0 - lr * wd))
+                betas.append(float(g["beta"]))
+                epses.append(float(g["eps"]))
+                lscales.append(float(s))
+            self.last_group_sig = sig
+            self.last_eff_lrs = eff_lrs
+            self.last_decays = decays
+            self.last_epses = epses
+            pin = self.scalars_pin
+            pin[0].copy_(torch.tensor(eff_lrs, dtype=pin.dtype))
+            pin[1].copy_(torch.tensor(decays, dtype=pin.dtype))
+            pin[2].copy_(torch.tensor(betas, dtype=pin.dtype))
+            pin[3].copy_(torch.tensor(epses, dtype=pin.dtype))
+            pin[4].copy_(torch.tensor(lscales, dtype=pin.dtype))
+            self.scalars_gpu.copy_(pin, non_blocking=True)
+        sg = self.scalars_gpu
+        return sg[0], sg[1], sg[2], sg[3], sg[4], self.last_eff_lrs, self.last_decays, self.last_epses
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +990,8 @@ class Riemannion(Optimizer):
             adamw_betas=(float(adamw_betas[0]), float(adamw_betas[1])),
             use_kahan=bool(use_kahan),
         )
+        self._bucket_cache: dict[tuple, _ShapeBucket] = {}
+        self._fast_plan: Optional[tuple[list[_ShapeBucket], list[tuple[nn.Parameter, dict[str, Any]]]]] = None
         super().__init__(params, defaults)
         for group in self.param_groups:
             group.setdefault("_base_lr", group["lr"])
@@ -645,7 +1062,18 @@ class Riemannion(Optimizer):
             self._paired_param_ids.add(id(p_a))
             self._paired_param_ids.add(id(p_b))
             added += 1
+        if added:
+            self._invalidate_bucket_cache()
         return added
+
+    def _invalidate_bucket_cache(self) -> None:
+        self._bucket_cache.clear()
+        self._fast_plan = None
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        self.param_groups[-1].setdefault("_base_lr", self.param_groups[-1]["lr"])
+        self._invalidate_bucket_cache()
 
     def bind_model(self, model: nn.Module, *, adapter_name: str = "default") -> int:
         """Discover and bind all PEFT / LyCORIS / custom LoRA pairs from ``model``."""
@@ -685,10 +1113,23 @@ class Riemannion(Optimizer):
     def num_lora_pairs(self) -> int:
         return len(self._pairs_by_b)
 
+    def state_dict(self) -> dict[str, Any]:
+        sd = super().state_dict()
+        # Detach any bucket slice views into standalone storages so saved checkpoints
+        # match reference Riemannion's exact per-parameter storage layout.
+        for entry in sd["state"].values():
+            if not isinstance(entry, dict):
+                continue
+            for k, v in list(entry.items()):
+                if isinstance(v, torch.Tensor) and v.untyped_storage().nbytes() > v.numel() * v.element_size():
+                    entry[k] = v.detach().clone()
+        return sd
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         load_state_dict_preserve_fp32(self, state_dict)
         for group in self.param_groups:
             group.setdefault("_base_lr", group["lr"])
+        self._invalidate_bucket_cache()
 
     @staticmethod
     def _effective_scale(m: int, n: int, scale_mode: str) -> float:
@@ -965,6 +1406,998 @@ class Riemannion(Optimizer):
 
         _write_balanced_factors(p_a, p_b, A_L_next, sigma_next, B_R_next, lora_scale)
 
+    def _collect_bucket_scalars(
+        self,
+        groups: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+        scales: tuple[float, ...] | list[float],
+        m: int,
+        n: int,
+        device: torch.device,
+        state_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[float], list[float], list[float]]:
+        eff_lrs: list[float] = []
+        decays: list[float] = []
+        betas: list[float] = []
+        epses: list[float] = []
+        lscales: list[float] = []
+        for g, s in zip(groups, scales):
+            lr = float(g["lr"])
+            wd = float(g["weight_decay"])
+            eff_lrs.append(lr * self._effective_scale(m, n, g["scale_mode"]))
+            decays.append(max(0.0, 1.0 - lr * wd))
+            betas.append(float(g["beta"]))
+            epses.append(float(g["eps"]))
+            lscales.append(float(s))
+        packed = torch.tensor(
+            [eff_lrs, decays, betas, epses, lscales],
+            dtype=state_dtype,
+        ).to(device=device, non_blocking=(device.type == "cuda"))
+        return packed[0], packed[1], packed[2], packed[3], packed[4], eff_lrs, decays, epses
+
+    def _step_bucket_triton(
+        self,
+        bucket: _ShapeBucket,
+        has_prev_mom: bool,
+        nesterov: bool,
+        eff_lr: torch.Tensor,
+        decay: torch.Tensor,
+        beta: torch.Tensor,
+        eps: torch.Tensor,
+        lora_scale: torch.Tensor,
+        eff_lrs_py: list[float],
+        decays_py: list[float],
+        epses_py: list[float],
+        gb_ptrs: torch.Tensor,
+        ga_ptrs: torch.Tensor,
+        grad_b_dtype: torch.dtype,
+        grad_a_dtype: torch.dtype,
+    ) -> None:
+        """Exact fused Triton + In-Register CholeskyQR2 + Batched Jacobi SVD path (CUDA FP32, r <= 32)."""
+        device, p_a_dtype, p_b_dtype, _st_dt, m, n, _r, k, _nest, _hm = bucket.key
+        B = len(bucket.p_bs)
+        A_L = bucket.A_L
+        sigma = bucket.sigma
+        B_R = bucket.B_R
+        mom_P = bucket.mom_P
+        mom_Q = bucket.mom_Q
+        cb = bucket.core_bufs
+
+        # 0 + 1 + 2a. Fused gauge rescale + grad gather -> Z_R, Z_L AND A_L^T @ (Z_R, mom_P), B_R^T @ (Z_L, mom_Q)
+        Z_R = torch.empty((B, m, k), device=device, dtype=torch.float32)
+        Z_L = torch.empty((B, n, k), device=device, dtype=torch.float32)
+        M_lr, T_L0, T_L1 = triton_gather_grad_and_proj(
+            gb_ptrs, grad_b_dtype, sigma, lora_scale, eps, A_L, mom_P if has_prev_mom else None, Z_R, transpose_src=False
+        )
+        M_rl_t, T_R0, T_R1 = triton_gather_grad_and_proj(
+            ga_ptrs, grad_a_dtype, sigma, lora_scale, eps, B_R, mom_Q if has_prev_mom else None, Z_L, transpose_src=True
+        )
+        M_rl = M_rl_t.transpose(1, 2)
+        M_g = 0.5 * (M_lr + M_rl)
+
+        if has_prev_mom:
+            M_tr = torch.bmm(T_L0, T_R0.transpose(1, 2)) + torch.bmm(T_L1, T_R1.transpose(1, 2))
+            M_m = beta[:, None, None] * M_tr + M_g
+        else:
+            M_tr = None
+            M_m = M_g
+
+        # 2b. Vector transport + 2-pass GS + save mom_P/mom_Q + raw Gram G1 & amax
+        if not nesterov:
+            M_sub_u = (beta[:, None, None] * M_tr + M_lr) if has_prev_mom else M_lr
+            M_sub_v = (beta[:, None, None] * M_tr.transpose(1, 2) + M_rl_t) if has_prev_mom else M_rl_t
+            C_u = triton_transport_gs1(
+                Z_R, A_L,
+                mom_P if has_prev_mom else None,
+                T_R0 if has_prev_mom else None,
+                T_R1 if has_prev_mom else None,
+                M_sub_u, beta,
+            )
+            C_v = triton_transport_gs1(
+                Z_L, B_R,
+                mom_Q if has_prev_mom else None,
+                T_L0 if has_prev_mom else None,
+                T_L1 if has_prev_mom else None,
+                M_sub_v, beta,
+            )
+            G1_u_raw, u_amax = triton_gs2_save_mom_gram(Z_R, A_L, C_u, mom_P, is_v_side=False)
+            G1_v_raw, v_amax = triton_gs2_save_mom_gram(
+                Z_L, B_R, C_v, mom_Q, is_v_side=True, m_m=M_m
+            )
+            M_dir = M_m
+            U_pdir = Z_R
+            V_pdir = Z_L
+        else:
+            U_pg = triton_ts_x_c(A_L, M_lr, Y=Z_R, alpha_y=1.0, alpha_xc=-1.0)
+            U_pg = triton_ts_x_c(A_L, triton_ts_xt_y(A_L, U_pg), Y=U_pg, alpha_y=1.0, alpha_xc=-1.0, out=U_pg)
+            V_pg = triton_ts_x_c(B_R, M_rl_t, Y=Z_L, alpha_y=1.0, alpha_xc=-1.0)
+            V_pg = triton_ts_x_c(B_R, triton_ts_xt_y(B_R, V_pg), Y=V_pg, alpha_y=1.0, alpha_xc=-1.0, out=V_pg)
+            if has_prev_mom:
+                T_R_t = torch.cat([T_R0, T_R1], dim=2).transpose(1, 2).contiguous()
+                T_L_t = torch.cat([T_L0, T_L1], dim=2).transpose(1, 2).contiguous()
+                Z_R_tr = triton_ts_x_c(mom_P, T_R_t)
+                Z_L_tr = triton_ts_x_c(mom_Q, T_L_t)
+                U_ptr = triton_ts_x_c(A_L, M_tr, Y=Z_R_tr, alpha_y=1.0, alpha_xc=-1.0, out=Z_R_tr)
+                U_ptr = triton_ts_x_c(A_L, triton_ts_xt_y(A_L, U_ptr), Y=U_ptr, alpha_y=1.0, alpha_xc=-1.0, out=U_ptr)
+                V_ptr = triton_ts_x_c(B_R, M_tr.transpose(1, 2), Y=Z_L_tr, alpha_y=1.0, alpha_xc=-1.0, out=Z_L_tr)
+                V_ptr = triton_ts_x_c(B_R, triton_ts_xt_y(B_R, V_ptr), Y=V_ptr, alpha_y=1.0, alpha_xc=-1.0, out=V_ptr)
+                b3 = beta[:, None, None]
+                U_pm = b3 * U_ptr + U_pg
+                V_pm = b3 * V_ptr + V_pg
+                M_dir = M_g + b3 * M_m
+                U_pdir = U_pg + b3 * U_pm
+                V_pdir = V_pg + b3 * V_pm
+            else:
+                U_pm, V_pm = U_pg, V_pg
+                M_dir, U_pdir, V_pdir = M_m, U_pm, V_pm
+            mom_P[:, :, :k].copy_(A_L)
+            mom_P[:, :, k:].copy_(U_pm)
+            mom_Q[:, :, :k].copy_(triton_ts_x_c(B_R, M_m.transpose(1, 2), Y=V_pm, alpha_y=1.0, alpha_xc=1.0))
+            mom_Q[:, :, k:].copy_(B_R)
+            U_pdir = triton_ts_x_c(A_L, triton_ts_xt_y(A_L, U_pdir), Y=U_pdir, alpha_y=1.0, alpha_xc=-1.0, out=Z_R)
+            V_pdir = triton_ts_x_c(B_R, triton_ts_xt_y(B_R, V_pdir), Y=V_pdir, alpha_y=1.0, alpha_xc=-1.0, out=Z_L)
+            G1_u_raw = triton_ts_xt_y(U_pdir, U_pdir)
+            G1_v_raw = triton_ts_xt_y(V_pdir, V_pdir)
+            u_amax = U_pdir.abs().amax(dim=(1, 2))
+            v_amax = V_pdir.abs().amax(dim=(1, 2))
+
+        # 3a. Single-launch in-register Pass-1 Cholesky + scaled inverse for U & V
+        chol1 = cb["chol1"]
+        triton_chol1_inv_pair(G1_u_raw, G1_v_raw, u_amax, v_amax, eps, chol1)
+        l1u, l1v, inv1u_sc_t, inv1v_sc_t, unorm, vnorm, ok1u, ok1v = chol1
+
+        Q1_u = torch.empty((B, m, k), device=device, dtype=torch.float32)
+        Q1_v = torch.empty((B, n, k), device=device, dtype=torch.float32)
+        C_A = triton_cholqr_pass1_reorth_dot(U_pdir, A_L, inv1u_sc_t, Q1_u)
+        C_B = triton_cholqr_pass1_reorth_dot(V_pdir, B_R, inv1v_sc_t, Q1_v)
+        G2_u = triton_cholqr_reorth_gram2(Q1_u, A_L, C_A)
+        G2_v = triton_cholqr_reorth_gram2(Q1_v, B_R, C_B)
+
+        # 3b. Single-launch in-register Pass-2 Cholesky + invL2 + R_U/R_V + ok_qr + K_1
+        inv2u, inv2v, ok_qr, K_1, K_2 = cb["inv2u"], cb["inv2v"], cb["ok_qr"], cb["K1"], cb["K2"]
+        triton_chol2_assemble_k1(
+            G2_u, G2_v, l1u, l1v, unorm, vnorm, ok1u, ok1v, M_dir,
+            inv2u, inv2v, K_1, ok_qr,
+        )
+
+        # 3c + 4a. Batched Jacobi SVD #1 -> fused Polar + K_2 -> Batched Jacobi SVD #2 -> fused Top-k Extract
+        U_1, S_1, Vh_1, conv1 = triton_jacobi_svd(K_1, scratch=bucket.svd_scratch, out_bufs=cb["svd1"])
+        triton_polar_assemble_k2(U_1, S_1, Vh_1, sigma, decay, eff_lr, eps, K_2)
+        U_2, S_2, Vh_2, conv2 = triton_jacobi_svd(K_2, scratch=bucket.svd_scratch, out_bufs=cb["svd2"])
+
+        retract = cb["retract"]
+        triton_extract_retract_factors(U_2, S_2, Vh_2, conv1, conv2, ok_qr, inv2u, inv2v, lora_scale, retract)
+        U_21, U_22_eff, V_21, V_22_eff, sigma_next, root, ok_all = retract
+
+        # Single per-bucket fallback check (zero extra memory when all_ok == True!)
+        all_ok = bool(ok_all.all().item())
+        bad_saved: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        if not all_ok:
+            bad_indices = (ok_all == 0).nonzero(as_tuple=False).flatten().tolist()
+            for bi in bad_indices:
+                bad_saved.append(
+                    (
+                        bi,
+                        A_L[bi].clone(),
+                        B_R[bi].clone(),
+                        sigma[bi].clone(),
+                        M_dir[bi].clone(),
+                        U_pdir[bi].clone(),
+                        V_pdir[bi].clone(),
+                    )
+                )
+
+        # 4b + 5. Fused basis update + canonical sign + FP32 state store + balanced param writeback
+        pb_ptrs, pa_ptrs = bucket.param_ptrs_gpu()
+        signs = triton_update_basis_and_argmax(A_L, Q1_u, U_21, U_22_eff, Z_R, find_argmax=True)
+        triton_update_basis_and_argmax(B_R, Q1_v, V_21, V_22_eff, Z_L, find_argmax=False)
+        sigma.copy_(sigma_next)
+        triton_apply_sign_and_writeback(Z_R, signs, root, A_L, pb_ptrs, p_b_dtype, transpose_dst=False)
+        triton_apply_sign_and_writeback(Z_L, signs, root, B_R, pa_ptrs, p_a_dtype, transpose_dst=True)
+
+        # Exact per-item reference fallback ONLY for any ill-conditioned/rank-deficient items
+        if bad_saved:
+            for bi, al_b, br_b, sg_b, md_b, up_b, vp_b in bad_saved:
+                al_n, sg_n, br_n = _fallback_ortho_retract_single(
+                    al_b, br_b, sg_b, md_b, up_b, vp_b,
+                    decay_factor=decays_py[bi],
+                    eff_lr=eff_lrs_py[bi],
+                    eps=epses_py[bi],
+                    r_eff=k,
+                )
+                A_L[bi].copy_(al_n)
+                sigma[bi].copy_(sg_n)
+                B_R[bi].copy_(br_n)
+                _write_balanced_factors(
+                    bucket.p_as[bi], bucket.p_bs[bi], al_n, sg_n, br_n, bucket.scales[bi]
+                )
+
+        for st in bucket.states:
+            st["step"] = int(st.get("step", 0)) + 1
+
+    def _step_bucket_pytorch(
+        self,
+        p_as: tuple[nn.Parameter, ...] | list[nn.Parameter],
+        p_bs: tuple[nn.Parameter, ...] | list[nn.Parameter],
+        scales: tuple[float, ...] | list[float],
+        groups: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+        states: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+        A_L: torch.Tensor,
+        sigma: torch.Tensor,
+        B_R: torch.Tensor,
+        mom_P: torch.Tensor,
+        mom_Q: torch.Tensor,
+        *,
+        m: int,
+        n: int,
+        r: int,
+        k: int,
+        state_dtype: torch.dtype,
+        has_prev_mom: bool,
+        nesterov: bool,
+        in_place_state: bool,
+        svd_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        """Exact algebraic-collapse batched PyTorch path (CPU, FP64, r>64, non-Triton CUDA)."""
+        device = A_L.device
+        B = len(p_bs)
+        rel_tol = 1e-12 if state_dtype == torch.float64 else 1e-6
+
+        eff_lr, decay, beta, eps, lora_scale, eff_lrs_py, decays_py, epses_py = self._collect_bucket_scalars(
+            groups, scales, m, n, device, state_dtype
+        )
+
+        # Gather grads (substitute zeros for single-sided None grads)
+        g_b = torch.stack(
+            [
+                p.grad.detach().to(device=device, dtype=state_dtype)
+                if p.grad is not None
+                else torch.zeros((m, r), device=device, dtype=state_dtype)
+                for p in p_bs
+            ],
+            dim=0,
+        )
+        g_a = torch.stack(
+            [
+                p.grad.detach().to(device=device, dtype=state_dtype)
+                if p.grad is not None
+                else torch.zeros((r, n), device=device, dtype=state_dtype)
+                for p in p_as
+            ],
+            dim=0,
+        )
+
+        # 0. Gauge rescaling
+        denom = torch.sqrt((lora_scale[:, None] * sigma).clamp_min(0.0))
+        inv_tol = eps.clamp_min(1e-12)[:, None]
+        inv_scale = torch.where(denom > inv_tol, torch.reciprocal(torch.maximum(denom, inv_tol)), 0.0)
+        Z_R = g_b[:, :, :k] * inv_scale[:, None, :]
+        Z_L = g_a[:, :k, :].transpose(1, 2) * inv_scale[:, None, :]
+
+        # 1. Exact Riemannian gradient
+        M_lr = torch.bmm(A_L.transpose(1, 2), Z_R)
+        M_rl = torch.bmm(Z_L.transpose(1, 2), B_R)
+        M_g = 0.5 * (M_lr + M_rl)
+
+        # 2. Vector transport momentum & update
+        b3 = beta[:, None, None]
+        if has_prev_mom:
+            T_L = torch.bmm(A_L.transpose(1, 2), mom_P)
+            T_R = torch.bmm(B_R.transpose(1, 2), mom_Q)
+            Z_R_tr = torch.bmm(mom_P, T_R.transpose(1, 2))
+            Z_L_tr = torch.bmm(mom_Q, T_L.transpose(1, 2))
+            M_tr = torch.bmm(T_L, T_R.transpose(1, 2))
+            M_m = b3 * M_tr + M_g
+            if not nesterov:
+                U_pm = (b3 * Z_R_tr + Z_R) - torch.bmm(A_L, b3 * M_tr + M_lr)
+                U_pm = U_pm - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), U_pm))
+                V_pm = (b3 * Z_L_tr + Z_L) - torch.bmm(B_R, b3 * M_tr.transpose(1, 2) + M_rl.transpose(1, 2))
+                V_pm = V_pm - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), V_pm))
+                M_dir, U_pdir, V_pdir = M_m, U_pm, V_pm
+            else:
+                U_pg = Z_R - torch.bmm(A_L, M_lr)
+                U_pg = U_pg - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), U_pg))
+                V_pg = Z_L - torch.bmm(B_R, M_rl.transpose(1, 2))
+                V_pg = V_pg - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), V_pg))
+                U_ptr = Z_R_tr - torch.bmm(A_L, M_tr)
+                U_ptr = U_ptr - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), U_ptr))
+                V_ptr = Z_L_tr - torch.bmm(B_R, M_tr.transpose(1, 2))
+                V_ptr = V_ptr - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), V_ptr))
+                U_pm = b3 * U_ptr + U_pg
+                V_pm = b3 * V_ptr + V_pg
+                M_dir = M_g + b3 * M_m
+                U_pdir = U_pg + b3 * U_pm
+                V_pdir = V_pg + b3 * V_pm
+        else:
+            U_pg = Z_R - torch.bmm(A_L, M_lr)
+            U_pg = U_pg - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), U_pg))
+            V_pg = Z_L - torch.bmm(B_R, M_rl.transpose(1, 2))
+            V_pg = V_pg - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), V_pg))
+            M_m, U_pm, V_pm = M_g, U_pg, V_pg
+            M_dir, U_pdir, V_pdir = M_m, U_pm, V_pm
+
+        mom_P[:, :, :k].copy_(A_L)
+        mom_P[:, :, k:].copy_(U_pm)
+        mom_Q[:, :, :k].copy_(torch.bmm(B_R, M_m.transpose(1, 2)) + V_pm)
+        mom_Q[:, :, k:].copy_(B_R)
+
+        # Re-orthogonalize U_pdir/V_pdir for numerical hygiene
+        U_pdir = U_pdir - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), U_pdir))
+        V_pdir = V_pdir - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), V_pdir))
+
+        # 3 + 4. Collapsed OrthoLR -> ProjectLR -> RetractSVD via Batched CholeskyQR2
+        u_norm = U_pdir.flatten(1).norm(dim=1)
+        v_norm = V_pdir.flatten(1).norm(dim=1)
+        u_active = u_norm > eps
+        v_active = v_norm > eps
+        safe_u = u_norm.clamp_min(1e-30)
+        safe_v = v_norm.clamp_min(1e-30)
+        U_hat = torch.where(u_active[:, None, None], U_pdir / safe_u[:, None, None], torch.zeros_like(U_pdir))
+        V_hat = torch.where(v_active[:, None, None], V_pdir / safe_v[:, None, None], torch.zeros_like(V_pdir))
+
+        eye_k = torch.eye(k, device=device, dtype=state_dtype).unsqueeze(0).expand(B, k, k)
+        diag_k = torch.arange(k, device=device)
+
+        G1_u = torch.bmm(U_hat.transpose(1, 2), U_hat)
+        G1_v = torch.bmm(V_hat.transpose(1, 2), V_hat)
+        L1_u, info1_u = torch.linalg.cholesky_ex(G1_u, upper=False)
+        L1_v, info1_v = torch.linalg.cholesky_ex(G1_v, upper=False)
+        d1_u = L1_u.diagonal(dim1=1, dim2=2)
+        d1_v = L1_v.diagonal(dim1=1, dim2=2)
+        cond_tol = 1e-6 if state_dtype == torch.float64 else 1e-3
+        ok1_u = (info1_u == 0) & (d1_u.amax(dim=1) > 0.0) & (d1_u.amin(dim=1) > cond_tol * d1_u.amax(dim=1))
+        ok1_v = (info1_v == 0) & (d1_v.amax(dim=1) > 0.0) & (d1_v.amin(dim=1) > cond_tol * d1_v.amax(dim=1))
+        L1_u_s = torch.where(ok1_u[:, None, None], L1_u, eye_k)
+        L1_v_s = torch.where(ok1_v[:, None, None], L1_v, eye_k)
+        invL1_u = torch.linalg.solve_triangular(L1_u_s, eye_k, upper=False)
+        invL1_v = torch.linalg.solve_triangular(L1_v_s, eye_k, upper=False)
+
+        Q1_u = torch.bmm(U_hat, invL1_u.transpose(1, 2))
+        Q1_v = torch.bmm(V_hat, invL1_v.transpose(1, 2))
+        Q1_u = Q1_u - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), Q1_u))
+        Q1_v = Q1_v - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), Q1_v))
+
+        G2_u = torch.bmm(Q1_u.transpose(1, 2), Q1_u)
+        G2_v = torch.bmm(Q1_v.transpose(1, 2), Q1_v)
+        L2_u, info2_u = torch.linalg.cholesky_ex(G2_u, upper=False)
+        L2_v, info2_v = torch.linalg.cholesky_ex(G2_v, upper=False)
+        ok2_u = info2_u == 0
+        ok2_v = info2_v == 0
+        L2_u_s = torch.where(ok2_u[:, None, None], L2_u, eye_k)
+        L2_v_s = torch.where(ok2_v[:, None, None], L2_v, eye_k)
+        invL2_u = torch.linalg.solve_triangular(L2_u_s, eye_k, upper=False)
+        invL2_v = torch.linalg.solve_triangular(L2_v_s, eye_k, upper=False)
+        err2_u = (G2_u - eye_k).abs().amax(dim=(1, 2))
+        err2_v = (G2_v - eye_k).abs().amax(dim=(1, 2))
+        err2_tol = 1e-4 if state_dtype == torch.float64 else 0.05
+
+        ok_qr = u_active & v_active & ok1_u & ok2_u & ok1_v & ok2_v & (err2_u < err2_tol) & (err2_v < err2_tol)
+        R_U = safe_u[:, None, None] * torch.bmm(L2_u_s.transpose(1, 2), L1_u_s.transpose(1, 2))
+        R_V = safe_v[:, None, None] * torch.bmm(L2_v_s.transpose(1, 2), L1_v_s.transpose(1, 2))
+
+        K_1 = torch.zeros((B, 2 * k, 2 * k), device=device, dtype=state_dtype)
+        K_1[:, :k, :k] = M_dir
+        K_1[:, :k, k:] = R_V.transpose(1, 2)
+        K_1[:, k:, :k] = R_U
+        K_1 = torch.where(ok_qr[:, None, None], K_1, torch.zeros_like(K_1))
+
+        use_tri_svd = device.type == "cuda" and state_dtype == torch.float32 and 2 * k <= 64 and riemannion_kernels_enabled(device)
+        U_1, S_1, Vh_1, conv1 = _batched_svd_small(K_1, use_triton_jacobi=use_tri_svd, svd_scratch=svd_scratch)
+        s1_max = S_1.amax(dim=1, keepdim=True)
+        tol1 = torch.maximum(eps[:, None], s1_max * rel_tol)
+        active1 = (S_1 > tol1).to(dtype=state_dtype)
+        P_K = torch.bmm(U_1 * active1[:, None, :], Vh_1)
+
+        neg_lr = (-eff_lr)[:, None, None]
+        K_2 = torch.zeros((B, 2 * k, 2 * k), device=device, dtype=state_dtype)
+        K_2[:, :k, :k] = neg_lr * P_K[:, :k, :k]
+        K_2[:, diag_k, diag_k] += decay[:, None] * sigma
+        K_2[:, :k, k:] = neg_lr * P_K[:, :k, k:]
+        K_2[:, k:, :k] = neg_lr * P_K[:, k:, :k]
+
+        U_2, S_2, Vh_2, conv2 = _batched_svd_small(K_2, use_triton_jacobi=use_tri_svd, svd_scratch=svd_scratch)
+        if conv2 is not None:
+            top_s, top_idx = torch.topk(S_2, k, dim=1, largest=True, sorted=True)
+            U_2_top = torch.gather(U_2, 2, top_idx.unsqueeze(1).expand(B, 2 * k, k))
+            Vh_2_top = torch.gather(Vh_2, 1, top_idx.unsqueeze(2).expand(B, k, 2 * k))
+            sigma_next = top_s.clamp_min(0.0)
+            ok_svd = (
+                (conv1 == 1)
+                & (conv2 == 1)
+                & (sigma_next[:, 0] > 0.0)
+                & (sigma_next[:, -1] > (sigma_next[:, 0] * 1e-6).clamp_min(1e-30))
+            )
+        else:
+            sigma_next = S_2[:, :k].clamp_min(0.0)
+            U_2_top = U_2[:, :, :k]
+            Vh_2_top = Vh_2[:, :k, :]
+            ok_svd = torch.ones((B,), device=device, dtype=torch.bool)
+
+        ok_all = ok_qr & ok_svd
+        U_21 = U_2_top[:, :k, :]
+        U_22_eff = torch.bmm(invL2_u.transpose(1, 2), U_2_top[:, k:, :])
+        V_21 = Vh_2_top[:, :, :k].transpose(1, 2)
+        V_22_eff = torch.bmm(invL2_v.transpose(1, 2), Vh_2_top[:, :, k:].transpose(1, 2))
+
+        A_L_next = torch.bmm(A_L, U_21) + torch.bmm(Q1_u, U_22_eff)
+        B_R_next = torch.bmm(B_R, V_21) + torch.bmm(Q1_v, V_22_eff)
+        A_L_next, B_R_next = _batched_canonicalize_pair(A_L_next, B_R_next)
+
+        if not bool(ok_all.all().item()):
+            bad_indices = (~ok_all).nonzero(as_tuple=False).flatten().tolist()
+            for bi in bad_indices:
+                al_n, sg_n, br_n = _fallback_ortho_retract_single(
+                    A_L[bi], B_R[bi], sigma[bi], M_dir[bi], U_pdir[bi], V_pdir[bi],
+                    decay_factor=decays_py[bi],
+                    eff_lr=eff_lrs_py[bi],
+                    eps=epses_py[bi],
+                    r_eff=k,
+                )
+                A_L_next[bi].copy_(al_n)
+                sigma_next[bi].copy_(sg_n)
+                B_R_next[bi].copy_(br_n)
+
+        if in_place_state:
+            A_L.copy_(A_L_next)
+            sigma.copy_(sigma_next)
+            B_R.copy_(B_R_next)
+        else:
+            for i, st in enumerate(states):
+                st["A_L"].copy_(A_L_next[i])
+                st["sigma"].copy_(sigma_next[i])
+                st["B_R"].copy_(B_R_next[i])
+                if st.get("mom_P") is not None:
+                    st["mom_P"].copy_(mom_P[i])
+                else:
+                    st["mom_P"] = mom_P[i].clone()
+                if st.get("mom_Q") is not None:
+                    st["mom_Q"].copy_(mom_Q[i])
+                else:
+                    st["mom_Q"] = mom_Q[i].clone()
+
+        for st in states:
+            st["step"] = int(st.get("step", 0)) + 1
+
+        # Balanced param writeback
+        root = torch.sqrt(sigma_next.clamp_min(0.0) / lora_scale[:, None])
+        B_fp = A_L_next * root[:, None, :]
+        A_fp = root[:, :, None] * B_R_next.transpose(1, 2)
+        if k == r:
+            p_b_dtype = p_bs[0].dtype
+            p_a_dtype = p_as[0].dtype
+            B_cast = B_fp.to(dtype=p_b_dtype)
+            A_cast = A_fp.to(dtype=p_a_dtype)
+            if device.type == "cuda" and B > 1:
+                torch._foreach_copy_(list(p_bs), list(B_cast.unbind(0)))
+                torch._foreach_copy_(list(p_as), list(A_cast.unbind(0)))
+            else:
+                for i in range(B):
+                    p_bs[i].data.copy_(B_cast[i])
+                    p_as[i].data.copy_(A_cast[i])
+        else:
+            for i in range(B):
+                _write_balanced_factors(p_as[i], p_bs[i], A_L_next[i], sigma_next[i], B_R_next[i], scales[i])
+
+    def _step_uninitialized_bucket(
+        self,
+        items: list[tuple[nn.Parameter, nn.Parameter, float, dict[str, Any]]],
+    ) -> None:
+        """Batched Step 1 initialization for homogeneous uninitialized LoRA shape buckets."""
+        if len(items) <= 1:
+            for p_a, p_b, lora_scale, group in items:
+                self._step_lora_pair(p_a, p_b, lora_scale, group)
+            return
+
+        p_a0, p_b0, _, _ = items[0]
+        device = p_b0.device
+        state_dtype = _state_dtype_for(p_b0)
+        m, r = p_b0.shape
+        n = p_a0.shape[1]
+        if m < 2 * r or n < 2 * r:
+            for p_a, p_b, lora_scale, group in items:
+                self._step_lora_pair(p_a, p_b, lora_scale, group)
+            return
+
+        B = len(items)
+        p_as = [it[0] for it in items]
+        p_bs = [it[1] for it in items]
+        scales = [it[2] for it in items]
+        groups = [it[3] for it in items]
+        rcond = 1e-12 if state_dtype == torch.float64 else 1e-6
+        use_tri = device.type == "cuda" and state_dtype == torch.float32 and r <= 32 and riemannion_kernels_enabled(device)
+        dev_ctx = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+
+        with dev_ctx:
+            eff_lr, decay, beta, eps, lora_scale, eff_lrs_py, decays_py, epses_py = self._collect_bucket_scalars(
+                groups, scales, m, n, device, state_dtype
+            )
+
+            # Gather B_fp [B, m, r] and A_fp [B, r, n]
+            B_fp = torch.stack([p.detach().to(device=device, dtype=state_dtype) for p in p_bs], dim=0)
+            A_fp = torch.stack([p.detach().to(device=device, dtype=state_dtype) for p in p_as], dim=0)
+            b_norm = B_fp.flatten(1).norm(dim=1)
+            a_norm = A_fp.flatten(1).norm(dim=1)
+
+            is_cold_b = (b_norm <= eps) & (a_norm > eps)
+            is_both_nz = (b_norm > eps) & (a_norm > eps)
+
+            # Fast-path Case 1: ALL pairs are standard PEFT cold-start (lora_B == 0, lora_A != 0)
+            if bool(is_cold_b.all().item()):
+                g_b = torch.stack(
+                    [
+                        p.grad.detach().to(device=device, dtype=state_dtype)
+                        if p.grad is not None
+                        else torch.zeros((m, r), device=device, dtype=state_dtype)
+                        for p in p_bs
+                    ],
+                    dim=0,
+                )
+                Q_A, R_A = _batched_qr_thin(A_fp.transpose(1, 2), use_triton=use_tri)
+                Z_R = torch.bmm(g_b / lora_scale[:, None, None], torch.linalg.pinv(R_A, rcond=rcond))
+                z_norm = Z_R.flatten(1).norm(dim=1)
+                z_ok = z_norm > eps
+                if not bool(z_ok.all().item()):
+                    for p_a, p_b, s, g in items:
+                        self._step_lora_pair(p_a, p_b, s, g)
+                    return
+
+                Q_Z, R_Z = _batched_qr_thin(Z_R, use_triton=use_tri)
+                U_r, S_1, Vh_1, conv = _batched_svd_small(R_Z, use_triton_jacobi=use_tri and r <= 128)
+                if conv is not None:
+                    # Jacobi leaves zero U columns for zero/sub-rcond singular values; fall back per-item
+                    # to LAPACK/cuSOLVER SVD whenever rank-deficient or unconverged so A_L stays orthonormal.
+                    s_max_chk = S_1.amax(dim=1)
+                    s_min_chk = S_1.amin(dim=1)
+                    ok_svd = (conv == 1) & (s_max_chk > 0.0) & (s_min_chk > (s_max_chk * 1e-6).clamp_min(1e-30))
+                    S_1, s_idx = S_1.sort(dim=1, descending=True)
+                    U_r = torch.gather(U_r, 2, s_idx.unsqueeze(1).expand(B, r, r))
+                    Vh_1 = torch.gather(Vh_1, 1, s_idx.unsqueeze(2).expand(B, r, r))
+                    if not bool(ok_svd.all().item()):
+                        bad_idx = (~ok_svd).nonzero(as_tuple=False).flatten()
+                        u_b, s_b, vh_b = torch.linalg.svd(R_Z.index_select(0, bad_idx), full_matrices=False)
+                        U_r.index_copy_(0, bad_idx, u_b)
+                        S_1.index_copy_(0, bad_idx, s_b)
+                        Vh_1.index_copy_(0, bad_idx, vh_b)
+
+                U_1 = triton_ts_x_c(Q_Z, U_r) if use_tri else torch.bmm(Q_Z, U_r)
+                U_1, S_1, Vh_1 = _batched_svd_canonical_sign(U_1, S_1, Vh_1)
+                B_R_1 = triton_ts_x_c(Q_A, Vh_1.transpose(1, 2)) if use_tri else torch.bmm(Q_A, Vh_1.transpose(1, 2))
+
+                s_max = S_1.amax(dim=1, keepdim=True)
+                tol = torch.maximum(eps[:, None], s_max * rcond)
+                active = (S_1 > tol).to(dtype=state_dtype)
+
+                A_L_next, B_R_next = _batched_canonicalize_pair(-U_1, B_R_1)
+                sigma_next = eff_lr[:, None] * active
+
+                mom_P = torch.zeros((B, m, 2 * r), device=device, dtype=state_dtype)
+                mom_P[:, :, :r] = U_1 * S_1[:, None, :]
+                mom_Q = torch.zeros((B, n, 2 * r), device=device, dtype=state_dtype)
+                mom_Q[:, :, :r] = B_R_1
+
+                for i, p_b in enumerate(p_bs):
+                    st = self.state[p_b]
+                    st["step"] = int(st.get("step", 0)) + 1
+                    st["is_initialized"] = 1
+                    st["A_L"] = A_L_next[i]
+                    st["sigma"] = sigma_next[i]
+                    st["B_R"] = B_R_next[i]
+                    st["mom_P"] = mom_P[i]
+                    st["mom_Q"] = mom_Q[i]
+
+                root = torch.sqrt(sigma_next.clamp_min(0.0) / lora_scale[:, None])
+                B_cast = (A_L_next * root[:, None, :]).to(dtype=p_b0.dtype)
+                A_cast = (root[:, :, None] * B_R_next.transpose(1, 2)).to(dtype=p_a0.dtype)
+                if device.type == "cuda":
+                    torch._foreach_copy_(p_bs, list(B_cast.unbind(0)))
+                    torch._foreach_copy_(p_as, list(A_cast.unbind(0)))
+                else:
+                    for i in range(B):
+                        p_bs[i].data.copy_(B_cast[i])
+                        p_as[i].data.copy_(A_cast[i])
+                return
+
+            # Fast-path Case 2: ALL pairs are nonzero (e.g. LOI init)
+            if bool(is_both_nz.all().item()):
+                g_b = torch.stack(
+                    [
+                        p.grad.detach().to(device=device, dtype=state_dtype)
+                        if p.grad is not None
+                        else torch.zeros((m, r), device=device, dtype=state_dtype)
+                        for p in p_bs
+                    ],
+                    dim=0,
+                )
+                g_a = torch.stack(
+                    [
+                        p.grad.detach().to(device=device, dtype=state_dtype)
+                        if p.grad is not None
+                        else torch.zeros((r, n), device=device, dtype=state_dtype)
+                        for p in p_as
+                    ],
+                    dim=0,
+                )
+                Q_B, R_B = _batched_qr_thin(B_fp, use_triton=use_tri)
+                Q_A, R_A = _batched_qr_thin(A_fp.transpose(1, 2), use_triton=use_tri)
+                S_core = lora_scale[:, None, None] * torch.bmm(R_B, R_A.transpose(1, 2))
+                U_S, S_vals, Vh_S, conv = _batched_svd_small(S_core, use_triton_jacobi=use_tri and r <= 128)
+                if conv is not None:
+                    s_max_chk = S_vals.amax(dim=1)
+                    s_min_chk = S_vals.amin(dim=1)
+                    ok_svd = (conv == 1) & (s_max_chk > 0.0) & (s_min_chk > (s_max_chk * 1e-6).clamp_min(1e-30))
+                    S_vals, s_idx = S_vals.sort(dim=1, descending=True)
+                    U_S = torch.gather(U_S, 2, s_idx.unsqueeze(1).expand(B, r, r))
+                    Vh_S = torch.gather(Vh_S, 1, s_idx.unsqueeze(2).expand(B, r, r))
+                    if not bool(ok_svd.all().item()):
+                        bad_idx = (~ok_svd).nonzero(as_tuple=False).flatten()
+                        u_b, s_b, vh_b = torch.linalg.svd(S_core.index_select(0, bad_idx), full_matrices=False)
+                        U_S.index_copy_(0, bad_idx, u_b)
+                        S_vals.index_copy_(0, bad_idx, s_b)
+                        Vh_S.index_copy_(0, bad_idx, vh_b)
+                U_S, S_vals, Vh_S = _batched_svd_canonical_sign(U_S, S_vals, Vh_S)
+
+                if not bool((S_vals[:, 0] > eps).all().item()):
+                    for p_a, p_b, s, g in items:
+                        self._step_lora_pair(p_a, p_b, s, g)
+                    return
+
+                A_L = triton_ts_x_c(Q_B, U_S) if use_tri else torch.bmm(Q_B, U_S)
+                B_R = triton_ts_x_c(Q_A, Vh_S.transpose(1, 2)) if use_tri else torch.bmm(Q_A, Vh_S.transpose(1, 2))
+                sigma = S_vals
+
+                C_B = torch.bmm(U_S.transpose(1, 2), R_B)
+                C_A_T = torch.bmm(Vh_S, R_A)
+                Z_R = torch.bmm(g_b / lora_scale[:, None, None], torch.linalg.pinv(C_A_T, rcond=rcond))
+                Z_L = torch.bmm(g_a.transpose(1, 2) / lora_scale[:, None, None], torch.linalg.pinv(C_B, rcond=rcond))
+
+                # Step 1 Riemannian gradient + Steps 3-4 (no prior momentum!)
+                M_lr = triton_ts_xt_y(A_L, Z_R) if use_tri else torch.bmm(A_L.transpose(1, 2), Z_R)
+                M_rl = (triton_ts_xt_y(B_R, Z_L).transpose(1, 2)) if use_tri else torch.bmm(Z_L.transpose(1, 2), B_R)
+                M_g = 0.5 * (M_lr + M_rl)
+                if use_tri:
+                    U_pg = triton_ts_x_c(A_L, M_lr, Y=Z_R, alpha_y=1.0, alpha_xc=-1.0)
+                    U_pg = triton_ts_x_c(A_L, triton_ts_xt_y(A_L, U_pg), Y=U_pg, alpha_y=1.0, alpha_xc=-1.0, out=U_pg)
+                    V_pg = triton_ts_x_c(B_R, M_rl.transpose(1, 2), Y=Z_L, alpha_y=1.0, alpha_xc=-1.0)
+                    V_pg = triton_ts_x_c(B_R, triton_ts_xt_y(B_R, V_pg), Y=V_pg, alpha_y=1.0, alpha_xc=-1.0, out=V_pg)
+                else:
+                    U_pg = Z_R - torch.bmm(A_L, M_lr)
+                    U_pg = U_pg - torch.bmm(A_L, torch.bmm(A_L.transpose(1, 2), U_pg))
+                    V_pg = Z_L - torch.bmm(B_R, M_rl.transpose(1, 2))
+                    V_pg = V_pg - torch.bmm(B_R, torch.bmm(B_R.transpose(1, 2), V_pg))
+
+                mom_P = torch.empty((B, m, 2 * r), device=device, dtype=state_dtype)
+                mom_P[:, :, :r] = A_L
+                mom_P[:, :, r:] = U_pg
+                mom_Q = torch.empty((B, n, 2 * r), device=device, dtype=state_dtype)
+                mom_Q[:, :, :r] = (
+                    triton_ts_x_c(B_R, M_g.transpose(1, 2), Y=V_pg, alpha_y=1.0, alpha_xc=1.0)
+                    if use_tri
+                    else (torch.bmm(B_R, M_g.transpose(1, 2)) + V_pg)
+                )
+                mom_Q[:, :, r:] = B_R
+
+                # Run collapsed OrthoLR -> ProjectLR -> RetractSVD with exact fallback
+                M_dir, U_pdir, V_pdir = M_g, U_pg, V_pg
+                # Check per-group nesterov (note: with no prev mom, M_m == M_g so G + beta*M_m = (1+beta)*M_g!)
+                nest_mul = torch.tensor(
+                    [(1.0 + float(g["beta"])) if (bool(g["nesterov"]) and float(g["beta"]) > 0.0) else 1.0 for g in groups],
+                    device=device,
+                    dtype=state_dtype,
+                )
+                if bool((nest_mul != 1.0).any().item()):
+                    M_dir = M_dir * nest_mul[:, None, None]
+                    U_pdir = U_pdir * nest_mul[:, None, None]
+                    V_pdir = V_pdir * nest_mul[:, None, None]
+
+                Q_U, R_U = _batched_qr_thin(U_pdir, use_triton=use_tri)
+                Q_V, R_V = _batched_qr_thin(V_pdir, use_triton=use_tri)
+                # Re-orth Q_U against A_L and Q_V against B_R check:
+                c_au = (triton_ts_xt_y(A_L, Q_U) if use_tri else torch.bmm(A_L.transpose(1, 2), Q_U)).abs().amax(dim=(1, 2))
+                c_bv = (triton_ts_xt_y(B_R, Q_V) if use_tri else torch.bmm(B_R.transpose(1, 2), Q_V)).abs().amax(dim=(1, 2))
+                u_norm = U_pdir.flatten(1).norm(dim=1)
+                v_norm = V_pdir.flatten(1).norm(dim=1)
+                ok_qr = (u_norm > eps) & (v_norm > eps) & (c_au < 1e-4) & (c_bv < 1e-4)
+
+                diag_r = torch.arange(r, device=device)
+                K_1 = torch.zeros((B, 2 * r, 2 * r), device=device, dtype=state_dtype)
+                K_1[:, :r, :r] = M_dir
+                K_1[:, :r, r:] = R_V.transpose(1, 2)
+                K_1[:, r:, :r] = R_U
+                K_1 = torch.where(ok_qr[:, None, None], K_1, torch.zeros_like(K_1))
+
+                use_tri_2r = use_tri and 2 * r <= 64
+                U_1, S_1, Vh_1, conv1 = _batched_svd_small(K_1, use_triton_jacobi=use_tri_2r)
+                s1_max = S_1.amax(dim=1, keepdim=True)
+                tol1 = torch.maximum(eps[:, None], s1_max * rcond)
+                active1 = (S_1 > tol1).to(dtype=state_dtype)
+                P_K = torch.bmm(U_1 * active1[:, None, :], Vh_1)
+
+                neg_lr = (-eff_lr)[:, None, None]
+                K_2 = torch.zeros((B, 2 * r, 2 * r), device=device, dtype=state_dtype)
+                K_2[:, :r, :r] = neg_lr * P_K[:, :r, :r]
+                K_2[:, diag_r, diag_r] += decay[:, None] * sigma
+                K_2[:, :r, r:] = neg_lr * P_K[:, :r, r:]
+                K_2[:, r:, :r] = neg_lr * P_K[:, r:, :r]
+
+                U_2, S_2, Vh_2, conv2 = _batched_svd_small(K_2, use_triton_jacobi=use_tri_2r)
+                if conv2 is not None:
+                    top_s, top_idx = torch.topk(S_2, r, dim=1, largest=True, sorted=True)
+                    U_2_top = torch.gather(U_2, 2, top_idx.unsqueeze(1).expand(B, 2 * r, r))
+                    Vh_2_top = torch.gather(Vh_2, 1, top_idx.unsqueeze(2).expand(B, r, 2 * r))
+                    sigma_next = top_s.clamp_min(0.0)
+                    ok_svd = (
+                        (conv1 == 1)
+                        & (conv2 == 1)
+                        & (sigma_next[:, 0] > 0.0)
+                        & (sigma_next[:, -1] > (sigma_next[:, 0] * 1e-6).clamp_min(1e-30))
+                    )
+                else:
+                    sigma_next = S_2[:, :r].clamp_min(0.0)
+                    U_2_top = U_2[:, :, :r]
+                    Vh_2_top = Vh_2[:, :r, :]
+                    ok_svd = torch.ones((B,), device=device, dtype=torch.bool)
+
+                if use_tri:
+                    A_L_next = triton_ts_x_c(A_L, U_2_top[:, :r, :])
+                    A_L_next = triton_ts_x_c(Q_U, U_2_top[:, r:, :], Y=A_L_next, alpha_y=1.0, alpha_xc=1.0, out=A_L_next)
+                    B_R_next = triton_ts_x_c(B_R, Vh_2_top[:, :, :r].transpose(1, 2))
+                    B_R_next = triton_ts_x_c(Q_V, Vh_2_top[:, :, r:].transpose(1, 2), Y=B_R_next, alpha_y=1.0, alpha_xc=1.0, out=B_R_next)
+                else:
+                    A_L_next = torch.bmm(A_L, U_2_top[:, :r, :]) + torch.bmm(Q_U, U_2_top[:, r:, :])
+                    B_R_next = torch.bmm(B_R, Vh_2_top[:, :, :r].transpose(1, 2)) + torch.bmm(Q_V, Vh_2_top[:, :, r:].transpose(1, 2))
+                A_L_next, B_R_next = _batched_canonicalize_pair(A_L_next, B_R_next)
+
+                ok_all = ok_qr & ok_svd
+                if not bool(ok_all.all().item()):
+                    for bi in (~ok_all).nonzero(as_tuple=False).flatten().tolist():
+                        al_n, sg_n, br_n = _fallback_ortho_retract_single(
+                            A_L[bi], B_R[bi], sigma[bi], M_dir[bi], U_pdir[bi], V_pdir[bi],
+                            decay_factor=decays_py[bi],
+                            eff_lr=eff_lrs_py[bi],
+                            eps=epses_py[bi],
+                            r_eff=r,
+                        )
+                        A_L_next[bi].copy_(al_n)
+                        sigma_next[bi].copy_(sg_n)
+                        B_R_next[bi].copy_(br_n)
+
+                for i, p_b in enumerate(p_bs):
+                    st = self.state[p_b]
+                    st["step"] = int(st.get("step", 0)) + 1
+                    st["is_initialized"] = 1
+                    st["A_L"] = A_L_next[i]
+                    st["sigma"] = sigma_next[i]
+                    st["B_R"] = B_R_next[i]
+                    st["mom_P"] = mom_P[i]
+                    st["mom_Q"] = mom_Q[i]
+
+                root = torch.sqrt(sigma_next.clamp_min(0.0) / lora_scale[:, None])
+                B_cast = (A_L_next * root[:, None, :]).to(dtype=p_b0.dtype)
+                A_cast = (root[:, :, None] * B_R_next.transpose(1, 2)).to(dtype=p_a0.dtype)
+                if device.type == "cuda":
+                    torch._foreach_copy_(p_bs, list(B_cast.unbind(0)))
+                    torch._foreach_copy_(p_as, list(A_cast.unbind(0)))
+                else:
+                    for i in range(B):
+                        p_bs[i].data.copy_(B_cast[i])
+                        p_as[i].data.copy_(A_cast[i])
+                return
+
+        # Mixed / reverse cold-start / zero-factor init: exact per-item reference path
+        for p_a, p_b, lora_scale_i, group in items:
+            self._step_lora_pair(p_a, p_b, lora_scale_i, group)
+
+    def _run_shape_bucket(self, bucket: _ShapeBucket, *, _metadata_verified: bool = False) -> None:
+        """Dispatch a persistent initialized shape bucket to Triton or PyTorch batched path."""
+        device, p_a_dtype, p_b_dtype, state_dtype, m, n, r, k, nesterov, has_prev_mom = bucket.key
+        exp_a_shape = (r, n)
+        exp_b_shape = (m, r)
+
+        can_triton = (
+            device.type == "cuda"
+            and state_dtype == torch.float32
+            and k == r
+            and r <= 32
+            and m >= 2 * r
+            and n >= 2 * r
+            and p_a_dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and p_b_dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and bucket.core_bufs is not None
+            and riemannion_kernels_enabled(device)
+        )
+        grad_b_dtype: Optional[torch.dtype] = None
+        grad_a_dtype: Optional[torch.dtype] = None
+        gb_ptrs_list: list[int] = []
+        ga_ptrs_list: list[int] = []
+
+        # Verify param metadata against bucket key (guards against external .data dtype/device/shape mutation)
+        # and simultaneously validate contiguous grad pointers for Triton in a single pass.
+        if not _metadata_verified or can_triton:
+            for p_a, p_b in zip(bucket.p_as, bucket.p_bs):
+                if not _metadata_verified and (
+                    p_a.dtype != p_a_dtype
+                    or p_b.dtype != p_b_dtype
+                    or p_a.device != device
+                    or p_b.device != device
+                    or p_a.shape != exp_a_shape
+                    or p_b.shape != exp_b_shape
+                ):
+                    self._invalidate_bucket_cache()
+                    for pa_i, pb_i, s_i, g_i in zip(bucket.p_as, bucket.p_bs, bucket.scales, bucket.groups):
+                        self._step_lora_pair(pa_i, pb_i, s_i, g_i)
+                    return
+                if can_triton:
+                    if not (p_a.is_contiguous() and p_b.is_contiguous()):
+                        can_triton = False
+                        if _metadata_verified:
+                            break
+                        continue
+                    gb = p_b.grad
+                    ga = p_a.grad
+                    if gb is not None:
+                        if (
+                            not gb.is_contiguous()
+                            or gb.device != device
+                            or gb.shape != exp_b_shape
+                            or gb.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                        ):
+                            can_triton = False
+                            if _metadata_verified:
+                                break
+                            continue
+                        if grad_b_dtype is None:
+                            grad_b_dtype = gb.dtype
+                        elif gb.dtype != grad_b_dtype:
+                            can_triton = False
+                            if _metadata_verified:
+                                break
+                            continue
+                        gb_ptrs_list.append(gb.data_ptr())
+                    else:
+                        gb_ptrs_list.append(0)
+                    if ga is not None:
+                        if (
+                            not ga.is_contiguous()
+                            or ga.device != device
+                            or ga.shape != exp_a_shape
+                            or ga.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                        ):
+                            can_triton = False
+                            if _metadata_verified:
+                                break
+                            continue
+                        if grad_a_dtype is None:
+                            grad_a_dtype = ga.dtype
+                        elif ga.dtype != grad_a_dtype:
+                            can_triton = False
+                            if _metadata_verified:
+                                break
+                            continue
+                        ga_ptrs_list.append(ga.data_ptr())
+                    else:
+                        ga_ptrs_list.append(0)
+
+        dev_ctx = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+        with dev_ctx:
+            if can_triton:
+                eff_lr, decay, beta, eps, lora_scale, eff_lrs_py, decays_py, epses_py = bucket.get_scalars_gpu(
+                    m, n, self._effective_scale
+                )
+                gb_ptrs, ga_ptrs = bucket.upload_grad_ptrs(gb_ptrs_list, ga_ptrs_list)
+                self._step_bucket_triton(
+                    bucket,
+                    has_prev_mom,
+                    nesterov,
+                    eff_lr,
+                    decay,
+                    beta,
+                    eps,
+                    lora_scale,
+                    eff_lrs_py,
+                    decays_py,
+                    epses_py,
+                    gb_ptrs,
+                    ga_ptrs,
+                    grad_b_dtype if grad_b_dtype is not None else p_b_dtype,
+                    grad_a_dtype if grad_a_dtype is not None else p_a_dtype,
+                )
+                return
+
+            if m < 2 * k or n < 2 * k:
+                for p_a, p_b, s, g in zip(bucket.p_as, bucket.p_bs, bucket.scales, bucket.groups):
+                    self._step_lora_pair(p_a, p_b, s, g)
+                return
+
+            self._step_bucket_pytorch(
+                bucket.p_as,
+                bucket.p_bs,
+                bucket.scales,
+                bucket.groups,
+                bucket.states,
+                bucket.A_L,
+                bucket.sigma,
+                bucket.B_R,
+                bucket.mom_P,
+                bucket.mom_Q,
+                m=m,
+                n=n,
+                r=r,
+                k=k,
+                state_dtype=state_dtype,
+                has_prev_mom=has_prev_mom,
+                nesterov=nesterov,
+                in_place_state=True,
+                svd_scratch=bucket.svd_scratch,
+            )
+
+    def _step_unpaired_fallback(self, p: nn.Parameter, group: dict[str, Any]) -> None:
+        if p.grad is None or p.numel() == 0:
+            return
+        if p.grad.is_sparse:
+            raise RuntimeError("Riemannion does not support sparse gradients")
+        if p.is_complex():
+            raise RuntimeError("Riemannion does not support complex parameters")
+        lr = float(group["lr"])
+        adamw_lr = group.get("adamw_lr")
+        if adamw_lr is not None:
+            base_lr = float(group.get("_base_lr", lr))
+            eff_adamw_lr = float(adamw_lr) * (lr / base_lr) if base_lr > 0.0 else float(adamw_lr)
+        else:
+            eff_adamw_lr = lr
+        _adamw_fallback_step(
+            p,
+            p.grad,
+            self.state[p],
+            lr=eff_adamw_lr,
+            betas=tuple(group["adamw_betas"]),
+            eps=float(group["eps"]),
+            weight_decay=float(group["weight_decay"]),
+            use_kahan=bool(group.get("use_kahan", True)),
+        )
+
+    def _try_fast_plan_step(self) -> bool:
+        """Ultra-low-overhead steady-state path when all pairs are initialized and active."""
+        plan = self._fast_plan
+        if plan is None:
+            return False
+        buckets, unpaired = plan
+        # Validate every cached bucket (pure Python metadata, zero CUDA sync)
+        for bkt in buckets:
+            if not bkt.views_intact():
+                self._invalidate_bucket_cache()
+                return False
+            device, p_a_dtype, p_b_dtype, _state_dtype, m, n, r, _k, nesterov_key, has_mom_key = bkt.key
+            for g in bkt.unique_groups:
+                if bool(g["nesterov"]) != nesterov_key or (float(g["beta"]) > 0.0) != has_mom_key:
+                    self._invalidate_bucket_cache()
+                    return False
+            exp_a_shape = (r, n)
+            exp_b_shape = (m, r)
+            for p_a, p_b in zip(bkt.p_as, bkt.p_bs):
+                if (
+                    p_a.dtype != p_a_dtype
+                    or p_b.dtype != p_b_dtype
+                    or p_a.device != device
+                    or p_b.device != device
+                    or p_a.shape != exp_a_shape
+                    or p_b.shape != exp_b_shape
+                ):
+                    self._invalidate_bucket_cache()
+                    return False
+                ga = p_a.grad
+                gb = p_b.grad
+                if ga is None and gb is None:
+                    return False
+                if (ga is not None and ga.is_sparse) or (gb is not None and gb.is_sparse):
+                    raise RuntimeError("Riemannion does not support sparse gradients")
+                if p_a.is_complex() or p_b.is_complex():
+                    raise RuntimeError("Riemannion does not support complex parameters")
+
+        for bkt in buckets:
+            self._run_shape_bucket(bkt, _metadata_verified=True)
+        for p, g in unpaired:
+            self._step_unpaired_fallback(p, g)
+        return True
+
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], torch.Tensor]] = None):
         """Perform a single optimization step over paired LoRA manifolds and fallback params."""
@@ -973,47 +2406,158 @@ class Riemannion(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        stepped_pairs: set[int] = set()
-        for group in self.param_groups:
-            lr = float(group["lr"])
-            adamw_lr = group.get("adamw_lr")
-            if adamw_lr is not None:
-                base_lr = float(group.get("_base_lr", lr))
-                eff_adamw_lr = float(adamw_lr) * (lr / base_lr) if base_lr > 0.0 else float(adamw_lr)
-            else:
-                eff_adamw_lr = lr
-            adamw_betas = tuple(group["adamw_betas"])
-            eps = float(group["eps"])
-            weight_decay = float(group["weight_decay"])
-            use_kahan = bool(group.get("use_kahan", True))
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if torch.cuda.is_available() else False
+        if prev_tf32:
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            if self._try_fast_plan_step():
+                return loss
 
-            for p in group["params"]:
-                pid = id(p)
-                if pid in self._paired_param_ids:
-                    if pid in self._pairs_by_b and pid not in stepped_pairs:
-                        stepped_pairs.add(pid)
-                        p_a, p_b, lora_scale = self._pairs_by_b[pid]
-                        self._step_lora_pair(p_a, p_b, lora_scale, group)
+            stepped_pairs: set[int] = set()
+            init_buckets: dict[tuple, list[tuple[nn.Parameter, nn.Parameter, float, dict[str, Any], dict[str, Any]]]] = {}
+            uninit_buckets: dict[tuple, list[tuple[nn.Parameter, nn.Parameter, float, dict[str, Any]]]] = {}
+            unpaired_params: list[tuple[nn.Parameter, dict[str, Any]]] = []
+            any_skipped_or_uninit = False
+
+            for group in self.param_groups:
+                for p in group["params"]:
+                    pid = id(p)
+                    if pid in self._paired_param_ids:
+                        if pid in self._pairs_by_b and pid not in stepped_pairs:
+                            stepped_pairs.add(pid)
+                            p_a, p_b, lora_scale = self._pairs_by_b[pid]
+                            g_a_raw = p_a.grad
+                            g_b_raw = p_b.grad
+                            if g_a_raw is None and g_b_raw is None:
+                                any_skipped_or_uninit = True
+                                continue
+                            if (g_a_raw is not None and g_a_raw.is_sparse) or (g_b_raw is not None and g_b_raw.is_sparse):
+                                raise RuntimeError("Riemannion does not support sparse gradients")
+                            if p_a.is_complex() or p_b.is_complex():
+                                raise RuntimeError("Riemannion does not support complex parameters")
+
+                            if p_a.ndim != 2 or p_b.ndim != 2 or p_a.shape[0] != p_b.shape[1] or p_a.device != p_b.device:
+                                any_skipped_or_uninit = True
+                                self._step_lora_pair(p_a, p_b, lora_scale, group)
+                                continue
+
+                            state = self.state[p_b]
+                            state_dtype = _state_dtype_for(p_b)
+                            m, r = p_b.shape
+                            n = p_a.shape[1]
+                            if not bool(state.get("is_initialized", 0)):
+                                any_skipped_or_uninit = True
+                                ukey = (p_b.device, p_a.dtype, p_b.dtype, state_dtype, m, n, r)
+                                uninit_buckets.setdefault(ukey, []).append((p_a, p_b, lora_scale, group))
+                            else:
+                                st_al = state.get("A_L")
+                                st_sg = state.get("sigma")
+                                st_br = state.get("B_R")
+                                st_mp = state.get("mom_P")
+                                st_mq = state.get("mom_Q")
+                                k = int(st_sg.shape[0]) if isinstance(st_sg, torch.Tensor) else -1
+                                state_matches = (
+                                    isinstance(st_al, torch.Tensor)
+                                    and isinstance(st_sg, torch.Tensor)
+                                    and isinstance(st_br, torch.Tensor)
+                                    and st_al.device == p_b.device
+                                    and st_sg.device == p_b.device
+                                    and st_br.device == p_b.device
+                                    and st_al.dtype == state_dtype
+                                    and st_sg.dtype == state_dtype
+                                    and st_br.dtype == state_dtype
+                                    and st_al.shape == (m, k)
+                                    and st_br.shape == (n, k)
+                                    and (st_mp is None or (st_mp.device == p_b.device and st_mp.dtype == state_dtype and st_mp.shape == (m, 2 * k)))
+                                    and (st_mq is None or (st_mq.device == p_b.device and st_mq.dtype == state_dtype and st_mq.shape == (n, 2 * k)))
+                                )
+                                if not state_matches:
+                                    any_skipped_or_uninit = True
+                                    self._step_lora_pair(p_a, p_b, lora_scale, group)
+                                    continue
+                                has_prev_mom = bool(
+                                    st_mp is not None
+                                    and st_mq is not None
+                                    and float(group["beta"]) > 0.0
+                                )
+                                ikey = (
+                                    p_b.device,
+                                    p_a.dtype,
+                                    p_b.dtype,
+                                    state_dtype,
+                                    m,
+                                    n,
+                                    r,
+                                    k,
+                                    bool(group["nesterov"]),
+                                    has_prev_mom,
+                                )
+                                init_buckets.setdefault(ikey, []).append((p_a, p_b, lora_scale, group, state))
+                        continue
+                    unpaired_params.append((p, group))
+
+            # Step 1: uninitialized pairs (batched per shape)
+            for u_items in uninit_buckets.values():
+                self._step_uninitialized_bucket(u_items)
+
+            # Step 2+: initialized pairs (cross-param-group shape-bucketed!)
+            active_persistent_buckets: list[_ShapeBucket] = []
+            can_cache_fast_plan = (not any_skipped_or_uninit) and bool(init_buckets)
+            for ikey, items in init_buckets.items():
+                device, _pa_dt, _pb_dt, state_dtype, m, n, r, k, nesterov, has_prev_mom = ikey
+                if m < 2 * k or n < 2 * k or len(items) == 1 and device.type == "cpu":
+                    can_cache_fast_plan = False
+                    for p_a, p_b, s, g, _st in items:
+                        self._step_lora_pair(p_a, p_b, s, g)
                     continue
 
-                if p.grad is None or p.numel() == 0:
-                    continue
-                if p.grad.is_sparse:
-                    raise RuntimeError("Riemannion does not support sparse gradients")
-                if p.is_complex():
-                    raise RuntimeError("Riemannion does not support complex parameters")
-                _adamw_fallback_step(
-                    p,
-                    p.grad,
-                    self.state[p],
-                    lr=eff_adamw_lr,
-                    betas=adamw_betas,
-                    eps=eps,
-                    weight_decay=weight_decay,
-                    use_kahan=use_kahan,
-                )
+                if not any_skipped_or_uninit:
+                    pair_ids = tuple(id(it[1]) for it in items)
+                    cached = self._bucket_cache.get(ikey)
+                    if cached is None or cached.pair_ids != pair_ids or not cached.views_intact():
+                        cached = _ShapeBucket(ikey, items)
+                        self._bucket_cache[ikey] = cached
+                    self._run_shape_bucket(cached)
+                    active_persistent_buckets.append(cached)
+                else:
+                    # Partial step (some pairs had grad=None or uninitialized): do NOT clobber cached bucket views
+                    B = len(items)
+                    p_as = [it[0] for it in items]
+                    p_bs = [it[1] for it in items]
+                    scales = [it[2] for it in items]
+                    groups = [it[3] for it in items]
+                    states = [it[4] for it in items]
+                    dev_ctx = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+                    with dev_ctx:
+                        A_L = torch.stack([st["A_L"] for st in states], dim=0).contiguous()
+                        sigma = torch.stack([st["sigma"] for st in states], dim=0).contiguous()
+                        B_R = torch.stack([st["B_R"] for st in states], dim=0).contiguous()
+                        if has_prev_mom:
+                            mom_P = torch.stack([st["mom_P"] for st in states], dim=0).contiguous()
+                            mom_Q = torch.stack([st["mom_Q"] for st in states], dim=0).contiguous()
+                        else:
+                            mom_P = torch.zeros((B, m, 2 * k), device=device, dtype=state_dtype)
+                            mom_Q = torch.zeros((B, n, 2 * k), device=device, dtype=state_dtype)
+                        self._step_bucket_pytorch(
+                            p_as, p_bs, scales, groups, states,
+                            A_L, sigma, B_R, mom_P, mom_Q,
+                            m=m, n=n, r=r, k=k,
+                            state_dtype=state_dtype,
+                            has_prev_mom=has_prev_mom,
+                            nesterov=nesterov,
+                            in_place_state=False,
+                        )
 
-        return loss
+            if can_cache_fast_plan:
+                self._fast_plan = (active_persistent_buckets, unpaired_params)
+
+            for p, group in unpaired_params:
+                self._step_unpaired_fallback(p, group)
+
+            return loss
+        finally:
+            if prev_tf32:
+                torch.backends.cuda.matmul.allow_tf32 = True
 
 
 # ---------------------------------------------------------------------------
