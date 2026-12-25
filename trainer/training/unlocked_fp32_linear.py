@@ -603,51 +603,84 @@ def probe_fp32_accum_unlock(
         return res
 
     force_on = flag in ("1", "true", "on", "yes", "force")
+    norm_gpu = gpu_name.upper()
+    # Datacenter/workstation GPUs (e.g. Colab Tesla T4, L4, L40, Quadro, RTX A-series)
+    # do not use the consumer GeForce unlock path; skip probing them unless forced so we
+    # never waste startup time, Triton compilation, or VRAM on e.g. Colab T4.
+    is_non_geforce_server = (
+        "GEFORCE" not in norm_gpu
+        and any(tok in norm_gpu for tok in ("TESLA", "T4", "QUADRO", "RTX A", " L4", "L40", "A10", "A16", "A40", "A100", "H100"))
+    )
+    if is_non_geforce_server and not force_on:
+        res = UnlockProbeResult(
+            device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
+            dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
+            expected_locked_tflops=expected_tf, expected_source=expected_src,
+            speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
+            fp32_accum_verified=False, enabled=False,
+            reason="non-GeForce datacenter/workstation GPU (skipped)",
+        )
+        _PROBE_CACHE[cache_key] = res
+        return res
 
-    with torch.cuda.device(dev_idx), torch.no_grad():
-        fp32_ok = _verify_triton_fp32_accum(torch.device("cuda", dev_idx), dtype)
-        if not fp32_ok:
-            res = UnlockProbeResult(
-                device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
-                dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
-                expected_locked_tflops=expected_tf, expected_source=expected_src,
-                speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
-                fp32_accum_verified=False, enabled=False,
-                reason="FP32 accumulation verification failed",
-            )
-            _PROBE_CACHE[cache_key] = res
-            return res
+    try:
+        with torch.cuda.device(dev_idx), torch.no_grad():
+            fp32_ok = _verify_triton_fp32_accum(torch.device("cuda", dev_idx), dtype)
+            if not fp32_ok:
+                res = UnlockProbeResult(
+                    device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
+                    dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
+                    expected_locked_tflops=expected_tf, expected_source=expected_src,
+                    speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
+                    fp32_accum_verified=False, enabled=False,
+                    reason="FP32 accumulation verification failed",
+                )
+                _PROBE_CACHE[cache_key] = res
+                return res
 
-        # Probe representative DiT shapes: fwd (NT) + bwd dX (NN).
-        # Size scales down gently on smaller GPUs so probe always finishes in ~30-60 ms.
-        m_probe = 4096 if sm_count >= 48 else 2048
-        probe_dev = torch.device("cuda", dev_idx)
-        x = torch.randn((m_probe, 2048), device=probe_dev, dtype=dtype)
-        w = torch.randn((8192, 2048), device=probe_dev, dtype=dtype)
-        dy = torch.randn((m_probe, 8192), device=probe_dev, dtype=dtype)
+            # Probe representative DiT shapes: fwd (NT) + bwd dX (NN).
+            # Size scales down gently on smaller GPUs so probe always finishes in ~30-60 ms.
+            m_probe = 4096 if sm_count >= 48 else 2048
+            probe_dev = torch.device("cuda", dev_idx)
+            x = torch.randn((m_probe, 2048), device=probe_dev, dtype=dtype)
+            w = torch.randn((8192, 2048), device=probe_dev, dtype=dtype)
+            dy = torch.randn((m_probe, 8192), device=probe_dev, dtype=dtype)
 
-        flops_one = 2.0 * m_probe * 8192 * 2048
-        total_flops = 2.0 * flops_one
+            flops_one = 2.0 * m_probe * 8192 * 2048
+            total_flops = 2.0 * flops_one
 
-        iters = 12 if sm_count >= 64 else 8
-        warmup = 4
-        # Ensure cuBLAS runs standard FP32 accumulation (never reduced FP16 MMA accum)
-        prev_fp16_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
-        if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-            torch.backends.cuda.matmul.allow_fp16_accumulation = False
-        try:
-            cb_ms = _time_cuda_ms(
-                lambda: (_ORIG_F_LINEAR(x, w), torch.mm(dy, w)),
-                warmup=warmup, iters=iters, device_index=dev_idx,
-            )
-            tr_ms = _time_cuda_ms(
-                lambda: (_launch_unlocked_mm(x, w.t(), 0), _launch_unlocked_mm(dy, w, 1)),
-                warmup=warmup, iters=iters, device_index=dev_idx,
-            )
-        finally:
+            iters = 12 if sm_count >= 64 else 8
+            warmup = 4
+            # Ensure cuBLAS runs standard FP32 accumulation (never reduced FP16 MMA accum)
+            prev_fp16_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
             if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_acc
-            del x, w, dy
+                torch.backends.cuda.matmul.allow_fp16_accumulation = False
+            try:
+                cb_ms = _time_cuda_ms(
+                    lambda: (_ORIG_F_LINEAR(x, w), torch.mm(dy, w)),
+                    warmup=warmup, iters=iters, device_index=dev_idx,
+                )
+                tr_ms = _time_cuda_ms(
+                    lambda: (_launch_unlocked_mm(x, w.t(), 0), _launch_unlocked_mm(dy, w, 1)),
+                    warmup=warmup, iters=iters, device_index=dev_idx,
+                )
+            finally:
+                if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
+                    torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_acc
+                del x, w, dy
+                torch.cuda.empty_cache()
+    except Exception as exc:
+        torch.cuda.empty_cache()
+        res = UnlockProbeResult(
+            device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
+            dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
+            expected_locked_tflops=expected_tf, expected_source=expected_src,
+            speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
+            fp32_accum_verified=False, enabled=False,
+            reason=f"probe failed ({type(exc).__name__}: {exc}); falling back to cuBLAS",
+        )
+        _PROBE_CACHE[cache_key] = res
+        return res
 
     cublas_tf = (total_flops / (cb_ms * 1e-3)) / 1e12
     triton_tf = (total_flops / (tr_ms * 1e-3)) / 1e12

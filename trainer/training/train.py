@@ -59,6 +59,8 @@ from .params import (
 )
 from .preserve import ConceptPreserver
 from .quant import (
+    StreamingSDNQQuantizer,
+    can_stream_quantize,
     quantize_module,
     quantized_layer_report,
     resolve_quantized_matmul,
@@ -843,6 +845,10 @@ class Trainer:
         # encoded before anything else can happen.
         needs_vae = cfg.dataset.source == "encode"
 
+        stream_tf_factory, stream_te_factory = self._streaming_quant_factories(
+            include_transformer=True,
+            include_text_encoder=needs_te,
+        )
         self.components = load_components(
             cfg.train.model_path,
             dtype=self.dtype,
@@ -850,6 +856,8 @@ class Trainer:
             load_text_encoder=needs_te,
             load_vae=needs_vae,
             load_tokenizers=needs_te,
+            transformer_quant_factory=stream_tf_factory,
+            text_encoder_quant_factory=stream_te_factory,
         )
         self.transformer = self.components.transformer
         self.text_encoder = self.components.text_encoder
@@ -994,6 +1002,38 @@ class Trainer:
                     "finetunes."
                 )
             self.preserver = ConceptPreserver(cfg.preserve, self)
+
+    def _streaming_quant_factories(
+        self,
+        *,
+        include_transformer: bool,
+        include_text_encoder: bool,
+    ):
+        """Build per-layer streaming SDNQ quantizers for eligible frozen storage-only runs.
+
+        Quantizing weights on the fly as they stream from safetensors keeps peak CPU RAM
+        near ~1 GB instead of materializing the full unquantized checkpoint in system RAM
+        (crucial for 12.7 GB Colab T4 runtimes).
+        """
+        qcfg = self.cfg.quant
+        device = self.accelerator.device
+        tf_factory = None
+        if include_transformer and qcfg.mode != "none":
+            tokens = [
+                tokens_for_bucket(b)
+                for b, idx in self.sampler.bucket_indices.items()
+                for _ in idx
+            ]
+            use_qmm = resolve_quantized_matmul(qcfg, tokens)
+            if can_stream_quantize(qcfg, use_qmm, rti_enabled=self.cfg.rti.enabled):
+                tf_factory = lambda mod: StreamingSDNQQuantizer(mod, qcfg, device, self.dtype)
+
+        te_factory = None
+        if include_text_encoder:
+            te_cfg = text_encoder_quant_config(qcfg)
+            if can_stream_quantize(te_cfg, False):
+                te_factory = lambda mod: StreamingSDNQQuantizer(mod, te_cfg, device, self.dtype)
+        return tf_factory, te_factory
 
     def _quantize(self) -> None:
         """Quantize before adapters are injected, so LoRA layers wrap quantized bases rather than
@@ -1246,8 +1286,12 @@ class Trainer:
                 captions = sorted(set(captions) | {cfg.dataset.texture.trigger})
         if not captions:
             raise ValueError("No captions available for text embedding caching")
+        _, stream_te_factory = self._streaming_quant_factories(
+            include_transformer=False,
+            include_text_encoder=True,
+        )
         components = load_components(cfg.train.model_path, self.dtype, **model_load_kwargs(cfg.train),
-            load_transformer=False, load_vae=False)
+            load_transformer=False, load_vae=False, text_encoder_quant_factory=stream_te_factory)
         q = text_encoder_quant_config(cfg.quant)
         if q is not None:
             components.text_encoder = quantize_module(components.text_encoder, q,
@@ -1310,8 +1354,12 @@ class Trainer:
             first = next(iterator, None)
             if first is not None:
                 from itertools import chain
+                _, stream_te_factory = self._streaming_quant_factories(
+                    include_transformer=False,
+                    include_text_encoder=True,
+                )
                 components = load_components(cfg.train.model_path, self.dtype, **model_load_kwargs(cfg.train),
-                    load_transformer=False, load_vae=False)
+                    load_transformer=False, load_vae=False, text_encoder_quant_factory=stream_te_factory)
                 q = text_encoder_quant_config(cfg.quant)
                 if q is not None:
                     components.text_encoder = quantize_module(components.text_encoder, q,

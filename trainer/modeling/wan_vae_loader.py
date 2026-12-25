@@ -189,6 +189,7 @@ def load_wan_vae(source: str | Path, dtype: torch.dtype = torch.float32):
     with torch.device("meta"):
         vae = AutoencoderKLQwenImage(**cfg)
     vae.load_state_dict(state, strict=True, assign=True)
+    del state
     vae = vae.to(dtype=dtype).requires_grad_(False).eval()
     _validate_wan_vae(vae, source)
     return vae

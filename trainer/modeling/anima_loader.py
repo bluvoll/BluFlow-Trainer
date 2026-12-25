@@ -15,10 +15,12 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 from safetensors import safe_open
-from safetensors.torch import load_file
 
 from .anima import AnimaLLMAdapter, AnimaParams, AnimaTransformer
+from .stream_load import assign_streamed_tensor, expected_state_layout, release_file_page_cache
 from .wan_vae_loader import load_wan_vae
+
+_ALLOWED_SAFETENSORS_FLOAT_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 
 ASSETS = Path(__file__).with_name("assets") / "anima"
 
@@ -64,16 +66,20 @@ def _weight_files(source: Path) -> list[Path]:
     raise FileNotFoundError(f"No Anima safetensors weights found at {source}")
 
 
-def _infer_anima_params(state: dict[str, torch.Tensor]) -> AnimaParams:
+def _shape_of(entry: torch.Tensor | tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(entry.shape) if isinstance(entry, torch.Tensor) else tuple(entry)
+
+
+def _infer_anima_params(state: dict[str, torch.Tensor] | dict[str, tuple[int, ...]]) -> AnimaParams:
     if "x_embedder.proj.1.weight" not in state:
         raise ValueError("Checkpoint is missing required Anima key 'x_embedder.proj.1.weight'")
-    x_w = state["x_embedder.proj.1.weight"]
-    model_channels = int(x_w.shape[0])
+    x_shape = _shape_of(state["x_embedder.proj.1.weight"])
+    model_channels = int(x_shape[0])
     patch_spatial = 2
     patch_temporal = 1
-    total_in_ch = int(x_w.shape[1]) // (patch_spatial * patch_spatial * patch_temporal)
-    final_w = state["final_layer.linear.weight"]
-    out_channels = int(final_w.shape[0]) // (patch_spatial * patch_spatial * patch_temporal)
+    total_in_ch = int(x_shape[1]) // (patch_spatial * patch_spatial * patch_temporal)
+    final_shape = _shape_of(state["final_layer.linear.weight"])
+    out_channels = int(final_shape[0]) // (patch_spatial * patch_spatial * patch_temporal)
     concat_padding_mask = total_in_ch == out_channels + 1
     in_channels = out_channels if concat_padding_mask else total_in_ch
 
@@ -86,15 +92,11 @@ def _infer_anima_params(state: dict[str, torch.Tensor]) -> AnimaParams:
     if num_blocks <= 0:
         raise ValueError("Checkpoint contains no Anima transformer blocks")
 
-    q_norm_w = state["blocks.0.self_attn.q_norm.weight"]
-    head_dim = int(q_norm_w.shape[0])
+    head_dim = int(_shape_of(state["blocks.0.self_attn.q_norm.weight"])[0])
     num_heads = model_channels // head_dim
-    cross_k_w = state["blocks.0.cross_attn.k_proj.weight"]
-    crossattn_emb_channels = int(cross_k_w.shape[1])
-    adaln_w = state["blocks.0.adaln_modulation_self_attn.1.weight"]
-    adaln_lora_dim = int(adaln_w.shape[0])
-    mlp_w = state["blocks.0.mlp.layer1.weight"]
-    mlp_ratio = float(mlp_w.shape[0]) / float(model_channels)
+    crossattn_emb_channels = int(_shape_of(state["blocks.0.cross_attn.k_proj.weight"])[1])
+    adaln_lora_dim = int(_shape_of(state["blocks.0.adaln_modulation_self_attn.1.weight"])[0])
+    mlp_ratio = float(_shape_of(state["blocks.0.mlp.layer1.weight"])[0]) / float(model_channels)
 
     has_llm_adapter = "llm_adapter.embed.weight" in state
     llm_vocab_size = 32128
@@ -105,9 +107,9 @@ def _infer_anima_params(state: dict[str, torch.Tensor]) -> AnimaParams:
     llm_num_heads = 16
     llm_use_self_attn = True
     if has_llm_adapter:
-        emb_w = state["llm_adapter.embed.weight"]
-        llm_vocab_size = int(emb_w.shape[0])
-        llm_target_dim = int(emb_w.shape[1])
+        emb_shape = _shape_of(state["llm_adapter.embed.weight"])
+        llm_vocab_size = int(emb_shape[0])
+        llm_target_dim = int(emb_shape[1])
         llm_indices = {
             int(k.split(".")[2])
             for k in state
@@ -117,10 +119,10 @@ def _infer_anima_params(state: dict[str, torch.Tensor]) -> AnimaParams:
         }
         llm_num_layers = (max(llm_indices) + 1) if llm_indices else 0
         llm_use_self_attn = "llm_adapter.blocks.0.self_attn.q_proj.weight" in state
-        llm_cross_k = state["llm_adapter.blocks.0.cross_attn.k_proj.weight"]
-        llm_model_dim = int(llm_cross_k.shape[0])
-        llm_source_dim = int(llm_cross_k.shape[1])
-        llm_head_dim = int(state["llm_adapter.blocks.0.cross_attn.q_norm.weight"].shape[0])
+        llm_cross_shape = _shape_of(state["llm_adapter.blocks.0.cross_attn.k_proj.weight"])
+        llm_model_dim = int(llm_cross_shape[0])
+        llm_source_dim = int(llm_cross_shape[1])
+        llm_head_dim = int(_shape_of(state["llm_adapter.blocks.0.cross_attn.q_norm.weight"])[0])
         llm_num_heads = llm_model_dim // llm_head_dim
 
     return AnimaParams(
@@ -154,8 +156,16 @@ def load_transformer(
     root: str | Path,
     source: str | Path | None = None,
     dtype: torch.dtype = torch.bfloat16,
+    *,
+    quant_factory=None,
 ) -> AnimaTransformer:
-    """Load Anima DiT (+ attached LLMAdapter) from single-file safetensors or diffusers dir."""
+    """Load Anima DiT (+ attached LLMAdapter) from single-file safetensors or diffusers dir.
+
+    Streams tensors one-by-one from ``safe_open`` and casts to ``dtype`` per tensor so
+    loading BF16 checkpoints into FP16 (e.g. Colab T4) never doubles CPU RAM. When
+    ``quant_factory`` is supplied, eligible frozen layers are quantized on the fly as
+    they load.
+    """
     root = Path(root)
     if source is not None:
         weight_source = Path(source)
@@ -164,29 +174,77 @@ def load_transformer(
     else:
         weight_source = root / "transformer"
 
-    state: dict[str, torch.Tensor] = {}
-    for path in _weight_files(weight_source):
-        shard = load_file(str(path))
-        if state.keys() & shard.keys():
-            raise ValueError(f"Duplicate tensor keys in Anima shards: {path.name}")
-        state.update(shard)
+    files = _weight_files(weight_source)
+    # Pass 1: inspect safetensors headers only (0 weight bytes allocated in RAM).
+    raw_shapes: dict[str, tuple[int, ...]] = {}
+    shard_keys: list[tuple[Path, list[str]]] = []
+    for path in files:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            keys = list(reader.keys())
+            for k in keys:
+                if k in raw_shapes:
+                    raise ValueError(f"Duplicate tensor keys in Anima shards: {path.name}")
+                sl = reader.get_slice(k)
+                if sl.get_dtype() not in _ALLOWED_SAFETENSORS_FLOAT_DTYPES:
+                    raise ValueError("Load unquantized Anima weights (BF16/FP16/FP32), then apply quantization")
+                raw_shapes[k] = tuple(sl.get_shape())
+            shard_keys.append((path, keys))
 
-    state = _strip_dit_prefix(state)
-    if any((not v.is_floating_point()) or v.element_size() < 2 for v in state.values()):
-        raise ValueError("Load unquantized Anima weights (BF16/FP16/FP32), then apply quantization")
+    prefix = ""
+    for cand in ("net.", "model.diffusion_model.", "diffusion_model."):
+        if raw_shapes and all(k.startswith(cand) for k in raw_shapes):
+            prefix = cand
+            break
 
-    params = _infer_anima_params(state)
+    stripped_shapes = (
+        {k[len(prefix) :]: v for k, v in raw_shapes.items()} if prefix else raw_shapes
+    )
+    params = _infer_anima_params(stripped_shapes)
     with torch.device("meta"):
         model = AnimaTransformer(params)
-    model.load_state_dict(state, strict=True, assign=True)
-    # Materialize non-persistent RoPE buffers (meta -> CPU FP32) before dtype cast.
+
+    expected_shapes, buffer_keys, req_grad = expected_state_layout(model)
+    missing = sorted(set(expected_shapes.keys()) - set(stripped_shapes.keys()))
+    unexpected = sorted(set(stripped_shapes.keys()) - set(expected_shapes.keys()))
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Error(s) in loading state_dict for AnimaTransformer: "
+            f"missing={missing[:6]}, unexpected={unexpected[:6]}"
+        )
+
+    quantizer = quant_factory(model) if quant_factory is not None else None
+
+    # Pass 2: stream each tensor, cast immediately to `dtype`, and assign/quantize.
+    for path, keys in shard_keys:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            for idx, raw_k in enumerate(keys, start=1):
+                mapped = raw_k[len(prefix) :] if prefix else raw_k
+                tensor = reader.get_tensor(raw_k)
+                assign_streamed_tensor(
+                    model,
+                    mapped,
+                    tensor,
+                    expected_shape=expected_shapes[mapped],
+                    is_buffer=(mapped in buffer_keys),
+                    requires_grad=req_grad.get(mapped, True),
+                    dtype=dtype,
+                    quantizer=quantizer,
+                )
+                del tensor
+                if idx % 64 == 0:
+                    release_file_page_cache(path)
+        release_file_page_cache(path)
+
+    # Materialize non-persistent RoPE buffers (meta -> CPU FP32).
     model.pos_embedder.dim_spatial_range = model.pos_embedder._default_spatial_range(torch.device("cpu"))
     model.pos_embedder.dim_temporal_range = model.pos_embedder._default_temporal_range(torch.device("cpu"))
     if model.llm_adapter is not None:
         model.llm_adapter.rotary_emb.inv_freq = model.llm_adapter.rotary_emb._default_inv_freq(
             torch.device("cpu")
         )
-    return model.to(dtype=dtype)
+    if quantizer is not None:
+        return quantizer.finalize()
+    return model
 
 
 def load_llm_adapter(
@@ -202,7 +260,7 @@ def load_llm_adapter(
 
     adapter_state: dict[str, torch.Tensor] = {}
     for path in files:
-        with safe_open(str(path), framework="pt") as reader:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
             for key in reader.keys():
                 stripped = key
                 for prefix in ("net.", "model.diffusion_model.", "diffusion_model."):
@@ -210,7 +268,11 @@ def load_llm_adapter(
                         stripped = stripped[len(prefix) :]
                         break
                 if stripped.startswith("llm_adapter."):
-                    adapter_state[stripped[len("llm_adapter.") :]] = reader.get_tensor(key)
+                    t = reader.get_tensor(key)
+                    if t.is_floating_point() and t.dtype != dtype:
+                        t = t.to(dtype=dtype)
+                    adapter_state[stripped[len("llm_adapter.") :]] = t
+        release_file_page_cache(path)
 
     if not adapter_state:
         raise ValueError(f"No llm_adapter.* weights found in {source}")
@@ -241,8 +303,9 @@ def load_llm_adapter(
             layer_norm=False,
         )
     adapter.load_state_dict(adapter_state, strict=True, assign=True)
+    del adapter_state
     adapter.rotary_emb.inv_freq = adapter.rotary_emb._default_inv_freq(torch.device("cpu"))
-    return adapter.to(dtype=dtype)
+    return adapter
 
 
 def _qwen3_06b_config():
@@ -296,6 +359,8 @@ def _restore_qwen3_inv_freq(model: torch.nn.Module) -> None:
 def load_text_encoder(
     source: str | Path,
     dtype: torch.dtype = torch.bfloat16,
+    *,
+    quant_factory=None,
 ):
     """Load frozen Qwen3-0.6B text encoder from a single safetensors file or HF dir."""
     from transformers import Qwen3Model
@@ -318,35 +383,53 @@ def load_text_encoder(
     with torch.device("meta"):
         model = Qwen3Model(config)
 
-    raw_state = load_file(str(source))
-    # Strip optional `model.` prefix (ComfyUI/Forge single-file exports use `model.*`).
-    prefix = ""
-    for candidate in ("model.", "text_encoder.model.", "text_encoder."):
-        if f"{candidate}embed_tokens.weight" in raw_state:
-            prefix = candidate
-            break
+    expected_shapes, buffer_keys, _ = expected_state_layout(model)
+    with safe_open(str(source), framework="pt", device="cpu") as reader:
+        raw_keys = list(reader.keys())
+        prefix = ""
+        for candidate in ("model.", "text_encoder.model.", "text_encoder."):
+            if f"{candidate}embed_tokens.weight" in raw_keys:
+                prefix = candidate
+                break
 
-    state: dict[str, torch.Tensor] = {}
-    expected = set(model.state_dict().keys())
-    for key, tensor in raw_state.items():
-        if key in ("lm_head.weight", "model.lm_head.weight"):
-            continue
-        mapped = key[len(prefix) :] if prefix and key.startswith(prefix) else key
-        state[mapped] = tensor
+        key_map: list[tuple[str, str]] = []
+        mapped_set: set[str] = set()
+        for raw_k in raw_keys:
+            if raw_k in ("lm_head.weight", "model.lm_head.weight"):
+                continue
+            mapped = raw_k[len(prefix) :] if prefix and raw_k.startswith(prefix) else raw_k
+            key_map.append((raw_k, mapped))
+            mapped_set.add(mapped)
 
-    missing = sorted(expected - set(state.keys()))
-    extra = sorted(set(state.keys()) - expected)
-    if missing or extra:
-        raise ValueError(
-            f"Qwen3-0.6B checkpoint key mismatch at {source}: "
-            f"missing={missing[:6]}, extra={extra[:6]}"
-        )
+        missing = sorted(set(expected_shapes.keys()) - mapped_set)
+        extra = sorted(mapped_set - set(expected_shapes.keys()))
+        if missing or extra:
+            raise ValueError(
+                f"Qwen3-0.6B checkpoint key mismatch at {source}: "
+                f"missing={missing[:6]}, extra={extra[:6]}"
+            )
 
-    model.load_state_dict(state, strict=True, assign=True)
+        quantizer = quant_factory(model) if quant_factory is not None else None
+        for raw_k, mapped in key_map:
+            tensor = reader.get_tensor(raw_k)
+            assign_streamed_tensor(
+                model,
+                mapped,
+                tensor,
+                expected_shape=expected_shapes[mapped],
+                is_buffer=(mapped in buffer_keys),
+                requires_grad=False,
+                dtype=dtype,
+                quantizer=quantizer,
+            )
+            del tensor
+    release_file_page_cache(source)
+
     # Materialize all non-persistent rotary_emb buffers (inv_freq, original_inv_freq) on CPU FP32.
     if hasattr(model, "rotary_emb"):
         model.rotary_emb = type(model.rotary_emb)(config)
-    model = model.to(dtype=dtype)
+    if quantizer is not None:
+        model = quantizer.finalize()
     _restore_qwen3_inv_freq(model)
     return model.requires_grad_(False).eval()
 
@@ -402,6 +485,8 @@ def load_anima_components(
     vae_path: str | Path | None = None,
     tokenizer_path: str | Path | None = None,
     tokenizer_2_path: str | Path | None = None,
+    transformer_quant_factory=None,
+    text_encoder_quant_factory=None,
 ) -> AnimaComponents:
     """Load Anima transformer, Qwen3-0.6B, Wan2.1 VAE, and offline tokenizers."""
     root = Path(path)
@@ -409,7 +494,9 @@ def load_anima_components(
     llm_adapter = None
 
     if load_transformer_flag:
-        transformer = load_transformer(root, transformer_path, dtype=dtype)
+        transformer = load_transformer(
+            root, transformer_path, dtype=dtype, quant_factory=transformer_quant_factory
+        )
         llm_adapter = transformer.llm_adapter
     elif load_text_encoder_flag:
         # Lightweight load of just the 118 llm_adapter weights when caching text offline.
@@ -420,7 +507,9 @@ def load_anima_components(
     text_encoder = None
     if load_text_encoder_flag:
         te_src = Path(text_encoder_path) if text_encoder_path is not None else root / "text_encoder"
-        text_encoder = load_text_encoder(te_src, dtype=dtype)
+        text_encoder = load_text_encoder(
+            te_src, dtype=dtype, quant_factory=text_encoder_quant_factory
+        )
 
     tok_qwen = tok_t5 = None
     if load_tokenizers_flag:

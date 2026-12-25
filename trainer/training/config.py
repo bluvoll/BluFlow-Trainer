@@ -629,11 +629,18 @@ def validate_model_options(cfg):
         cfg.block_lr.validate_for_model(block_count_for_family(cfg.train.model_family))
     if cfg.train.moss_checkpoint_inside_compile and cfg.train.model_family != "moss_image":
         raise ValueError("train.moss_checkpoint_inside_compile requires MOSS-Image")
-    if cfg.quant.preset != "custom" and (
-            cfg.train.model_family not in ("moss_image", "anima") or not cfg.is_lora
-            or cfg.train.dtype != "bfloat16"):
-        raise ValueError("Quantization presets require MOSS or Anima BF16 adapter training; "
-                         "use quant.preset='custom' for full finetuning or other models")
+    if cfg.quant.preset != "custom":
+        allowed_dtypes = ("bfloat16", "float16") if cfg.quant.preset == "standard" else ("bfloat16",)
+        if (
+            cfg.train.model_family not in ("moss_image", "anima")
+            or not cfg.is_lora
+            or cfg.train.dtype not in allowed_dtypes
+        ):
+            raise ValueError(
+                "Quantization presets require MOSS or Anima adapter training "
+                "(BF16/FP16 for 'standard', BF16 for 'balanced'/'fast'); "
+                "use quant.preset='custom' for full finetuning or other models"
+            )
     if cfg.quant.frozen_matmul:
         supported_adapter = cfg.adapter.kind in ("lora", "lokr") or (
             cfg.adapter.kind == "lycoris_lora"

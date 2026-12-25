@@ -3,8 +3,9 @@
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 from importlib.metadata import PackageNotFoundError, version
-import json
 import hashlib
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +36,14 @@ def checkpoint_identity(path):
     with weights.open('rb') as handle:
         for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b''):
             digest.update(chunk)
+        # Drop hashed checkpoint bytes from the OS page cache immediately so low-RAM
+        # containers (e.g. Colab 12.7 GB VMs) do not hold gigabytes of stale file cache
+        # right before model weights are loaded.
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+                os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
     with safe_open(str(weights), framework='pt', device='cpu') as checkpoint:
         keys = list(checkpoint.keys())
         metadata = checkpoint.metadata() or {}

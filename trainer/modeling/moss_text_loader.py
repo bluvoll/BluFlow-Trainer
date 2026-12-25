@@ -7,6 +7,8 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from .stream_load import assign_streamed_tensor, expected_state_layout, release_file_page_cache
+
 
 @lru_cache(maxsize=8)
 def regular_hadamard(size):
@@ -78,7 +80,7 @@ def read_weight(reader, key, dtype):
     return out
 
 
-def load_single_text_encoder(source, config_source, dtype):
+def load_single_text_encoder(source, config_source, dtype, *, quant_factory=None):
     from accelerate import init_empty_weights
     from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
 
@@ -87,7 +89,8 @@ def load_single_text_encoder(source, config_source, dtype):
     config._attn_implementation = "sdpa"
     with init_empty_weights():
         model = Qwen3_5TextModel(config)
-    with safe_open(str(source), framework="pt") as reader:
+    expected_shapes, buffer_keys, _ = expected_state_layout(model)
+    with safe_open(str(source), framework="pt", device="cpu") as reader:
         keys = set(reader.keys())
         prefixes = ["model.language_model.", "language_model.", "model.", ""]
         prefix = next((p for p in prefixes if p + "embed_tokens.weight" in keys), None)
@@ -95,20 +98,12 @@ def load_single_text_encoder(source, config_source, dtype):
             raise ValueError(
                 "Qwen3.5 checkpoint has no recognized text embedding table"
             )
-        expected = model.state_dict()
+        expected_names = list(expected_shapes.keys())
         used = set()
-        for name, param in expected.items():
+        for name in expected_names:
             key = prefix + name
             if key not in keys:
                 raise ValueError(f"Qwen3.5 checkpoint is missing {key}")
-            value = read_weight(reader, key, dtype)
-            if value.shape != param.shape:
-                raise ValueError(
-                    f"{key}: expected {tuple(param.shape)}, got {tuple(value.shape)}"
-                )
-            parent, _, leaf = name.rpartition(".")
-            module = model.get_submodule(parent) if parent else model
-            setattr(module, leaf, torch.nn.Parameter(value, requires_grad=False))
             used.add(key)
             if name.endswith(".weight"):
                 used.update({key[:-7] + ".comfy_quant", key[:-7] + ".weight_scale"})
@@ -122,4 +117,23 @@ def load_single_text_encoder(source, config_source, dtype):
         }
         if extra:
             raise ValueError(f"Unexpected Qwen3.5 text tensors: {sorted(extra)[:10]}")
+
+        quantizer = quant_factory(model) if quant_factory is not None else None
+        for name in expected_names:
+            key = prefix + name
+            value = read_weight(reader, key, dtype)
+            assign_streamed_tensor(
+                model,
+                name,
+                value,
+                expected_shape=expected_shapes[name],
+                is_buffer=(name in buffer_keys),
+                requires_grad=False,
+                dtype=dtype,
+                quantizer=quantizer,
+            )
+            del value
+    release_file_page_cache(source)
+    if quantizer is not None:
+        model = quantizer.finalize()
     return model.requires_grad_(False).eval()

@@ -4,8 +4,9 @@ from dataclasses import fields
 import json
 from pathlib import Path
 import torch
-from safetensors.torch import load_file
+from safetensors import safe_open
 from .flux3 import Flux3, Flux3Params
+from .stream_load import assign_streamed_tensor, expected_state_layout, release_file_page_cache
 
 TEXT_TEMPLATE = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
 TEXT_LAYERS = (4, 8, 12, 16, 20, 24, 28, 32)
@@ -30,18 +31,42 @@ def load_transformer(root, source, dtype):
     )
     with torch.device("meta"):
         model = Flux3(Flux3Params(**args))
-    state = load_file(str(source))
-    for prefix in ("model.diffusion_model.", "diffusion_model."):
-        if state and all(k.startswith(prefix) for k in state):
-            state = {k[len(prefix) :]: v for k, v in state.items()}
-    if "ref_time_in.in_layer.weight" in state:
-        raise ValueError("Distilled Flux3 flow-map checkpoints are unsupported")
-    if any(v.dtype in (torch.float8_e4m3fn, torch.uint8) for v in state.values()):
-        raise ValueError(
-            "Prequantized Flux3 inference weights cannot be used as BF16 training weights"
-        )
-    model.load_state_dict(state, strict=True, assign=True)
-    model.to(dtype=dtype)
+    expected_shapes, buffer_keys, req_grad = expected_state_layout(model)
+    with safe_open(str(source), framework="pt", device="cpu") as reader:
+        raw_keys = list(reader.keys())
+        prefix = ""
+        for cand in ("model.diffusion_model.", "diffusion_model."):
+            if raw_keys and all(k.startswith(cand) for k in raw_keys):
+                prefix = cand
+                break
+        stripped = {k[len(prefix) :] if prefix else k for k in raw_keys}
+        if "ref_time_in.in_layer.weight" in stripped:
+            raise ValueError("Distilled Flux3 flow-map checkpoints are unsupported")
+        for k in raw_keys:
+            if reader.get_slice(k).get_dtype() in ("F8_E4M3", "U8"):
+                raise ValueError(
+                    "Prequantized Flux3 inference weights cannot be used as BF16 training weights"
+                )
+        missing = sorted(set(expected_shapes.keys()) - stripped)
+        unexpected = sorted(stripped - set(expected_shapes.keys()))
+        if missing or unexpected:
+            raise RuntimeError(
+                f"Error(s) in loading state_dict for Flux3: missing={missing[:6]}, unexpected={unexpected[:6]}"
+            )
+        for raw_k in raw_keys:
+            mapped = raw_k[len(prefix) :] if prefix else raw_k
+            tensor = reader.get_tensor(raw_k)
+            assign_streamed_tensor(
+                model,
+                mapped,
+                tensor,
+                expected_shape=expected_shapes[mapped],
+                is_buffer=(mapped in buffer_keys),
+                requires_grad=req_grad.get(mapped, True),
+                dtype=dtype,
+            )
+            del tensor
+    release_file_page_cache(source)
     return model
 
 

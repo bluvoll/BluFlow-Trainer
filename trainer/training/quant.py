@@ -308,17 +308,8 @@ def _install_differentiable_frozen_sdnq(module: nn.Module) -> nn.Module:
     return module
 
 
-def quantize_module(
-    module: nn.Module,
-    cfg: QuantConfig,
-    device: torch.device,
-    dtype: torch.dtype,
-    use_qmm: bool | None = None,
-) -> nn.Module:
-    """Quantize one module in place-ish (returns the converted module)."""
-    from sdnq import apply_sdnq_to_module
-    from sdnq.training import add_module_skip_keys, apply_sdnq_training_to_module
-
+def _apply_family_skip_keys(module: nn.Module, cfg: QuantConfig) -> QuantConfig:
+    """Return a copy of ``cfg`` augmented with architecture-specific protected skip keys."""
     if getattr(module, 'model_family', None) == 'flux3':
         # Conservative protection inspired by the package's FP8/NVFP4 exclusions.
         # Inference quantization recipes are not assumed to be training recipes.
@@ -327,15 +318,15 @@ def quantize_module(
                      'early_stream_modulations', 'single_stream_modulations',
                      'txt_mode_blocks', 'content_mode_blocks.image.0.',
                      'content_mode_blocks.image_cond']
-        protected += [f'single_blocks.{i}.' for i in range(max(0,depth-4),depth)]
+        protected += [f'single_blocks.{i}.' for i in range(max(0, depth - 4), depth)]
         cfg = replace(cfg, extra_skip=cfg.extra_skip + ["." + name.rstrip(".") + "." for name in protected])
     if getattr(module, 'model_family', None) == 'moss_image':
         # Protect conditioning, shared modulation, and boundary blocks initially.
         protected = ['video_embedder', 'text_embedder', 'time_embedding',
                      'shared_block_modulation', 'video_head_modulation',
                      'final_norm_video', 'final_linear_video', 'layers.0']
-        protected += [f'layers.{i}' for i in range(max(0, module.params.num_layers-2), module.params.num_layers)]
-        cfg = replace(cfg, extra_skip=cfg.extra_skip + ['.'+name+'.' for name in protected])
+        protected += [f'layers.{i}' for i in range(max(0, module.params.num_layers - 2), module.params.num_layers)]
+        cfg = replace(cfg, extra_skip=cfg.extra_skip + ['.' + name + '.' for name in protected])
     if getattr(module, 'model_family', None) == 'anima':
         # Protect patch/time/final projections, llm_adapter, and boundary DiT blocks.
         n_blocks = len(module.blocks) if hasattr(module, 'blocks') else module.params.num_blocks
@@ -343,6 +334,160 @@ def quantize_module(
                      'final_layer', 'llm_adapter', 'blocks.0']
         protected += [f'blocks.{i}' for i in range(max(0, n_blocks - 2), n_blocks)]
         cfg = replace(cfg, extra_skip=cfg.extra_skip + ['.' + name + '.' for name in protected])
+    if getattr(getattr(module, "params", None), "modulation_rank", 0):
+        cfg = replace(
+            cfg,
+            extra_skip=cfg.extra_skip + ["modulation_down", "img_mod", "txt_mod"],
+        )
+    if getattr(module, "region_interface", None) is not None:
+        cfg = replace(cfg, extra_skip=cfg.extra_skip + ["region_interface"])
+    return cfg
+
+
+def can_stream_quantize(
+    cfg: QuantConfig | None,
+    use_qmm: bool | None = None,
+    *,
+    rti_enabled: bool = False,
+) -> bool:
+    """Return True when ``cfg`` can quantize frozen SDNQ layers one-by-one during load."""
+    if cfg is None or rti_enabled:
+        return False
+    if cfg.mode != "frozen" or cfg.backend != "sdnq" or cfg.frozen_matmul:
+        return False
+    resolved_qmm = resolve_quantized_matmul(cfg, None) if use_qmm is None else bool(use_qmm)
+    return not resolved_qmm
+
+
+class StreamingSDNQQuantizer:
+    """Quantize frozen storage-only SDNQ layers as individual weights stream from disk.
+
+    Matches ``quantize_module`` layer-for-layer while holding at most one unquantized
+    layer weight in CPU RAM at a time (essential for 12.7 GB Colab T4 runtimes).
+    """
+
+    def __init__(
+        self,
+        module: nn.Module,
+        cfg: QuantConfig,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        from sdnq.training import add_module_skip_keys
+
+        self.module = module
+        self.device = torch.device(device)
+        self.dtype = dtype
+        prepared_cfg = _apply_family_skip_keys(module, cfg)
+        sdnq_cfg = build_sdnq_config(prepared_cfg, self.device, False, False)
+        self.module, self.sdnq_cfg = add_module_skip_keys(self.module, sdnq_cfg)
+
+    def assign_tensor(
+        self,
+        name: str,
+        tensor: torch.Tensor,
+        *,
+        is_buffer: bool = False,
+        requires_grad: bool = False,
+    ) -> None:
+        from sdnq.layers import SDNQLinear
+        from sdnq.quantizer import check_quant_is_allowed, sdnq_quantize_layer
+        from sdnq.utils import check_param_name_in
+
+        parent_path, _, leaf = name.rpartition(".")
+        sub = self.module.get_submodule(parent_path) if parent_path else self.module
+
+        if is_buffer:
+            sub._buffers[leaf] = tensor.to(device=self.device)
+            return
+
+        if leaf != "weight":
+            setattr(
+                sub,
+                leaf,
+                nn.Parameter(
+                    tensor.to(device=self.device, dtype=self.dtype),
+                    requires_grad=False,
+                ),
+            )
+            return
+
+        # Place weight temporarily on module so SDNQ's exact eligibility + layer quantizer run.
+        setattr(sub, "weight", nn.Parameter(tensor, requires_grad=False))
+        if (
+            check_param_name_in(name, self.sdnq_cfg.modules_to_not_convert) is None
+            and check_quant_is_allowed(
+                sub.__class__.__name__, sub.weight, self.sdnq_cfg, pre_quantized=False
+            )
+        ):
+            new_sub, self.sdnq_cfg = sdnq_quantize_layer(
+                sub, self.sdnq_cfg, torch_dtype=self.dtype, param_name=name
+            )
+            if parent_path:
+                gp_path, _, attr = parent_path.rpartition(".")
+                gp = self.module.get_submodule(gp_path) if gp_path else self.module
+                setattr(gp, attr, new_sub)
+            else:
+                self.module = new_sub
+            # Layers skipped inside sdnq_quantize_layer (e.g. Embedding / Conv) stay dense;
+            # move them straight to target device so they do not linger in CPU RAM.
+            if (
+                not isinstance(new_sub, SDNQLinear)
+                and hasattr(new_sub, "weight")
+                and isinstance(new_sub.weight, torch.Tensor)
+                and new_sub.weight.device != self.device
+            ):
+                setattr(
+                    new_sub,
+                    "weight",
+                    nn.Parameter(
+                        new_sub.weight.detach().to(device=self.device, dtype=self.dtype),
+                        requires_grad=False,
+                    ),
+                )
+        else:
+            if name not in self.sdnq_cfg.modules_to_not_convert:
+                self.sdnq_cfg.modules_to_not_convert.append(name)
+            setattr(
+                sub,
+                "weight",
+                nn.Parameter(
+                    tensor.to(device=self.device, dtype=self.dtype),
+                    requires_grad=False,
+                ),
+            )
+
+    def finalize(self) -> nn.Module:
+        """Move any remaining CPU buffers/params (e.g. FP32 RoPE tables) and install differentiable SDNQ."""
+        for sub in self.module.modules():
+            for bname, buf in list(sub._buffers.items()):
+                if buf is not None and buf.device.type != "meta" and buf.device != self.device:
+                    sub._buffers[bname] = buf.to(device=self.device)
+            for pname, param in list(sub._parameters.items()):
+                if param is not None and param.device.type != "meta" and param.device != self.device:
+                    sub._parameters[pname] = nn.Parameter(
+                        param.detach().to(device=self.device),
+                        requires_grad=param.requires_grad,
+                    )
+        self.module = _install_differentiable_frozen_sdnq(self.module)
+        self.module._bluflow_stream_quantized = True
+        return self.module
+
+
+def quantize_module(
+    module: nn.Module,
+    cfg: QuantConfig,
+    device: torch.device,
+    dtype: torch.dtype,
+    use_qmm: bool | None = None,
+) -> nn.Module:
+    """Quantize one module in place-ish (returns the converted module)."""
+    if getattr(module, "_bluflow_stream_quantized", False):
+        return module
+    from sdnq import apply_sdnq_to_module
+    from sdnq.training import add_module_skip_keys, apply_sdnq_training_to_module
+
+    cfg = _apply_family_skip_keys(module, cfg)
     is_training = cfg.mode == "training"
     if is_training and (resolve_quantized_matmul(cfg) if use_qmm is None else use_qmm):
         from .sdnq_compat import fix_training_tensor_detach
@@ -373,13 +518,6 @@ def quantize_module(
             UserWarning,
             stacklevel=2,
         )
-    if getattr(getattr(module, "params", None), "modulation_rank", 0):
-        cfg = replace(
-            cfg,
-            extra_skip=cfg.extra_skip + ["modulation_down", "img_mod", "txt_mod"],
-        )
-    if getattr(module, "region_interface", None) is not None:
-        cfg = replace(cfg, extra_skip=cfg.extra_skip + ["region_interface"])
     sdnq_cfg = build_sdnq_config(cfg, device, is_training or cfg.frozen_matmul, use_qmm)
 
     module, sdnq_cfg = add_module_skip_keys(module, sdnq_cfg)

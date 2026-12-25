@@ -5,9 +5,12 @@ from dataclasses import fields
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file
+from safetensors import safe_open
 
 from .moss_image import MOSSImage, MOSSParams
+from .stream_load import assign_streamed_tensor, expected_state_layout, release_file_page_cache
+
+_ALLOWED_SAFETENSORS_FLOAT_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 
 TEXT_TEMPLATE_VERSION = "moss-chat-thinking-v1"
 ASSETS = Path(__file__).with_name("assets") / "moss_image"
@@ -67,7 +70,7 @@ def _expected_shard_keys(source):
     return expected
 
 
-def load_transformer(root, source, dtype):
+def load_transformer(root, source, dtype, *, quant_factory=None):
     root = Path(root)
     config = json.loads(
         component_config(root, "transformer").read_text(encoding="utf-8")
@@ -79,54 +82,136 @@ def load_transformer(root, source, dtype):
         model = MOSSImage(params)
     weight_source = source or root / "transformer"
     expected_by_shard = _expected_shard_keys(weight_source)
-    state = {}
-    for path in weight_files(weight_source):
-        shard = load_file(str(path))
-        if expected_by_shard is not None:
-            expected_keys = expected_by_shard.get(path.resolve(), set())
-            actual_keys = set(shard.keys())
-            if actual_keys != expected_keys:
-                missing = sorted(expected_keys - actual_keys)
-                unexpected = sorted(actual_keys - expected_keys)
-                raise ValueError(
-                    f"MOSS shard {path.name} keys do not match index weight_map "
-                    f"(missing={missing[:4]}, unexpected={unexpected[:4]})"
-                )
-        if state.keys() & shard.keys():
-            raise ValueError("Duplicate tensor keys in MOSS shards")
-        state.update(shard)
-    for prefix in ("model.diffusion_model.", "diffusion_model."):
-        if state and all(k.startswith(prefix) for k in state):
-            state = {k[len(prefix) :]: v for k, v in state.items()}
+    files = weight_files(weight_source)
+
+    # Pass 1: inspect shard headers (0 weight bytes allocated in RAM).
+    all_raw_keys: set[str] = set()
+    shard_keys: list[tuple[Path, list[str]]] = []
+    for path in files:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            actual_keys = list(reader.keys())
+            if expected_by_shard is not None:
+                expected_keys = expected_by_shard.get(path.resolve(), set())
+                actual_set = set(actual_keys)
+                if actual_set != expected_keys:
+                    missing = sorted(expected_keys - actual_set)
+                    unexpected = sorted(actual_set - expected_keys)
+                    raise ValueError(
+                        f"MOSS shard {path.name} keys do not match index weight_map "
+                        f"(missing={missing[:4]}, unexpected={unexpected[:4]})"
+                    )
+            for k in actual_keys:
+                if k in all_raw_keys:
+                    raise ValueError("Duplicate tensor keys in MOSS shards")
+                if reader.get_slice(k).get_dtype() not in _ALLOWED_SAFETENSORS_FLOAT_DTYPES:
+                    raise ValueError("Load unquantized MOSS weights, then apply SDNQ")
+                all_raw_keys.add(k)
+            shard_keys.append((path, actual_keys))
+
+    prefix = ""
+    for cand in ("model.diffusion_model.", "diffusion_model."):
+        if all_raw_keys and all(k.startswith(cand) for k in all_raw_keys):
+            prefix = cand
             break
-    if any(
-        v.is_floating_point() is False or v.element_size() < 2 for v in state.values()
-    ):
-        raise ValueError("Load unquantized MOSS weights, then apply SDNQ")
-    # ComfyUI BF16 exports concatenate Q, K, V along the output dimension.
-    # Text-refiner qkv tensors are already native and must remain fused.
-    converted = 0
+
+    stripped_keys = {k[len(prefix) :] for k in all_raw_keys} if prefix else set(all_raw_keys)
+    qkv_split_keys: set[str] = set()
     for i in range(params.num_layers):
-        prefix = f"layers.{i}.proj."
-        key = prefix + "qkv.weight"
-        if key not in state:
-            continue
-        weight = state.pop(key)
-        if tuple(weight.shape) != (3 * params.dim, params.dim):
-            raise ValueError(f"{key}: expected {(3 * params.dim, params.dim)}, got {tuple(weight.shape)}")
-        for name, part in zip(("q", "k", "v"), weight.chunk(3, dim=0)):
-            target = prefix + name + ".weight"
-            if target in state:
-                raise ValueError(f"Ambiguous MOSS checkpoint: both {key} and {target}")
-            state[target] = part.clone()
-        converted += 1
+        qkv_prefix = f"layers.{i}.proj."
+        key = qkv_prefix + "qkv.weight"
+        if key in stripped_keys:
+            for name in ("q", "k", "v"):
+                target = qkv_prefix + name + ".weight"
+                if target in stripped_keys:
+                    raise ValueError(f"Ambiguous MOSS checkpoint: both {key} and {target}")
+            qkv_split_keys.add(key)
+
+    logical_keys = set(stripped_keys)
+    for key in qkv_split_keys:
+        logical_keys.remove(key)
+        qkv_prefix = key[: -len("qkv.weight")]
+        for name in ("q", "k", "v"):
+            logical_keys.add(qkv_prefix + name + ".weight")
+
+    expected_shapes, buffer_keys, req_grad = expected_state_layout(model)
+    has_rope_bands = "rope.bands" in logical_keys
+    if not has_rope_bands:
+        logical_keys.add("rope.bands")
+    missing = sorted(set(expected_shapes.keys()) - logical_keys)
+    unexpected = sorted(logical_keys - set(expected_shapes.keys()))
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Error(s) in loading state_dict for MOSSImage: "
+            f"missing={missing[:6]}, unexpected={unexpected[:6]}"
+        )
+
+    quantizer = quant_factory(model) if quant_factory is not None else None
+
+    # Pass 2: stream each tensor, cast per-tensor to `dtype`, and assign/quantize.
+    converted = 0
+    for path, keys in shard_keys:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            for idx, raw_k in enumerate(keys, start=1):
+                mapped = raw_k[len(prefix) :] if prefix else raw_k
+                if mapped in qkv_split_keys:
+                    weight = reader.get_tensor(raw_k)
+                    if tuple(weight.shape) != (3 * params.dim, params.dim):
+                        raise ValueError(
+                            f"{mapped}: expected {(3 * params.dim, params.dim)}, got {tuple(weight.shape)}"
+                        )
+                    qkv_prefix = mapped[: -len("qkv.weight")]
+                    for name, part in zip(("q", "k", "v"), weight.chunk(3, dim=0)):
+                        target = qkv_prefix + name + ".weight"
+                        chunk = part.to(dtype=dtype).contiguous()
+                        assign_streamed_tensor(
+                            model,
+                            target,
+                            chunk,
+                            expected_shape=expected_shapes[target],
+                            is_buffer=(target in buffer_keys),
+                            requires_grad=req_grad.get(target, True),
+                            dtype=dtype,
+                            quantizer=quantizer,
+                        )
+                        del chunk
+                    del weight
+                    converted += 1
+                else:
+                    tensor = reader.get_tensor(raw_k)
+                    # Keep rope.bands in FP32 when derived/loaded as float32; cast model weights to dtype.
+                    target_dtype = None if mapped == "rope.bands" else dtype
+                    assign_streamed_tensor(
+                        model,
+                        mapped,
+                        tensor,
+                        expected_shape=expected_shapes[mapped],
+                        is_buffer=(mapped in buffer_keys),
+                        requires_grad=req_grad.get(mapped, True),
+                        dtype=target_dtype,
+                        quantizer=quantizer,
+                    )
+                    del tensor
+                if idx % 64 == 0:
+                    release_file_page_cache(path)
+        release_file_page_cache(path)
+
     if converted:
         print(f"MOSS transformer: split fused Q/K/V weights in {converted} blocks into native training tensors")
-    # ComfyUI exports may omit this derived constant.
-    if "rope.bands" not in state:
-        state["rope.bands"] = model.rope._default_bands(torch.device("cpu"))
-    model.load_state_dict(state, strict=True, assign=True)
-    return model.to(dtype=dtype)
+    if not has_rope_bands:
+        bands = model.rope._default_bands(torch.device("cpu"))
+        assign_streamed_tensor(
+            model,
+            "rope.bands",
+            bands,
+            expected_shape=expected_shapes["rope.bands"],
+            is_buffer=True,
+            requires_grad=False,
+            dtype=None,
+            quantizer=quantizer,
+        )
+    if quantizer is not None:
+        return quantizer.finalize()
+    return model
 
 
 def format_prompt(tokenizer, prompt):

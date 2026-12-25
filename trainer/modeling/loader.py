@@ -5,10 +5,10 @@ import json
 from pathlib import Path
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file
 from .mage_flow import MageFlow, MageFlowParams
 from .batched import PROMPT_TEMPLATE_ENCODE, PROMPT_TEMPLATE_ENCODE_START_IDX
 from .mageflow_text import encode_text_hidden
+from .stream_load import assign_streamed_tensor, expected_state_layout, release_file_page_cache
 
 
 ASSETS = Path(__file__).with_name("assets")
@@ -105,13 +105,51 @@ def _load_single_text_encoder(path, dtype):
     config._attn_implementation = "sdpa"
     with init_empty_weights():
         encoder = Qwen3VLForConditionalGeneration(config)
-    state = load_file(str(path))
-    # ComfyUI omits the tied output head. All other weights must be present.
-    if "lm_head.weight" not in state and config.tie_word_embeddings:
-        state["lm_head.weight"] = state["model.language_model.embed_tokens.weight"]
-    encoder.load_state_dict(state, strict=True, assign=True)
+    expected_shapes, buffer_keys, _ = expected_state_layout(encoder)
+    with safe_open(str(path), framework="pt", device="cpu") as reader:
+        raw_keys = set(reader.keys())
+        need_tied_head = "lm_head.weight" not in raw_keys and bool(config.tie_word_embeddings)
+        effective_keys = set(raw_keys)
+        if need_tied_head:
+            effective_keys.add("lm_head.weight")
+        missing = sorted(set(expected_shapes.keys()) - effective_keys)
+        unexpected = sorted(effective_keys - set(expected_shapes.keys()))
+        if missing or unexpected:
+            raise RuntimeError(
+                f"Error(s) in loading state_dict for Qwen3VLForConditionalGeneration: "
+                f"missing={missing[:6]}, unexpected={unexpected[:6]}"
+            )
+        embed_weight = None
+        for key in reader.keys():
+            tensor = reader.get_tensor(key)
+            if tensor.is_floating_point() and tensor.dtype != dtype:
+                tensor = tensor.to(dtype=dtype)
+            if need_tied_head and key == "model.language_model.embed_tokens.weight":
+                embed_weight = tensor
+            assign_streamed_tensor(
+                encoder,
+                key,
+                tensor,
+                expected_shape=expected_shapes[key],
+                is_buffer=(key in buffer_keys),
+                requires_grad=False,
+                dtype=dtype,
+            )
+            del tensor
+        if need_tied_head and embed_weight is not None:
+            assign_streamed_tensor(
+                encoder,
+                "lm_head.weight",
+                embed_weight,
+                expected_shape=expected_shapes["lm_head.weight"],
+                is_buffer=False,
+                requires_grad=False,
+                dtype=dtype,
+            )
+            del embed_weight
+    release_file_page_cache(path)
     encoder.tie_weights()
-    return encoder.to(dtype=dtype)
+    return encoder
 
 
 @dataclass
@@ -140,6 +178,8 @@ def load_components(
     compressed_adaln_dtype="float32",
     flux2_vae=False,
     model_family="auto",
+    transformer_quant_factory=None,
+    text_encoder_quant_factory=None,
 ):
     path = Path(path)
     family = resolve_model_family(path, model_family, transformer_path=transformer_path)
@@ -158,6 +198,8 @@ def load_components(
             vae_path=vae_path,
             tokenizer_path=tokenizer_path,
             tokenizer_2_path=tokenizer_2_path,
+            transformer_quant_factory=transformer_quant_factory,
+            text_encoder_quant_factory=text_encoder_quant_factory,
         )
         return MageFlowComponents(
             transformer=comp.transformer,
@@ -174,7 +216,8 @@ def load_components(
         transformer = load_flux3(path, transformer_path, dtype)
     if family == 'moss_image' and load_transformer:
         from .moss_loader import load_transformer as load_moss
-        transformer = load_moss(path, transformer_path, dtype)
+        moss_kwargs = {"quant_factory": transformer_quant_factory} if transformer_quant_factory is not None else {}
+        transformer = load_moss(path, transformer_path, dtype, **moss_kwargs)
     if load_transformer and family not in ('flux3', 'moss_image'):
         source = Path(transformer_path) if transformer_path else path / "transformer"
         if source.is_file():
@@ -199,18 +242,42 @@ def load_components(
             raise ValueError("Only Mage-Flow patch_size=1 is supported")
         with torch.device("meta"):
             transformer = MageFlow(params)
-        state = load_file(str(weights))
-        for prefix in ("model.diffusion_model.", "diffusion_model."):
-            if state and all(k.startswith(prefix) for k in state):
-                state = {k[len(prefix):]: v for k, v in state.items()}
-                break
-        has_rti = any(k.startswith("region_interface.") for k in state)
-        if has_rti != bool(params.rti_size_buckets):
-            raise ValueError(
-                "RTI checkpoint metadata and state tensors disagree. Restore the checkpoint's "
-                "model_config (rti_size_buckets, rti_core_start, rti_core_end) before loading."
-            )
-        transformer.load_state_dict(state, strict=True, assign=True)
+        expected_shapes, buffer_keys, req_grad = expected_state_layout(transformer)
+        with safe_open(str(weights), framework="pt", device="cpu") as reader:
+            raw_keys = list(reader.keys())
+            prefix = ""
+            for cand in ("model.diffusion_model.", "diffusion_model."):
+                if raw_keys and all(k.startswith(cand) for k in raw_keys):
+                    prefix = cand
+                    break
+            stripped = {k[len(prefix) :] if prefix else k for k in raw_keys}
+            has_rti = any(k.startswith("region_interface.") for k in stripped)
+            if has_rti != bool(params.rti_size_buckets):
+                raise ValueError(
+                    "RTI checkpoint metadata and state tensors disagree. Restore the checkpoint's "
+                    "model_config (rti_size_buckets, rti_core_start, rti_core_end) before loading."
+                )
+            missing = sorted(set(expected_shapes.keys()) - stripped)
+            unexpected = sorted(stripped - set(expected_shapes.keys()))
+            if missing or unexpected:
+                raise RuntimeError(
+                    f"Error(s) in loading state_dict for MageFlow: "
+                    f"missing={missing[:6]}, unexpected={unexpected[:6]}"
+                )
+            for raw_k in raw_keys:
+                mapped = raw_k[len(prefix) :] if prefix else raw_k
+                tensor = reader.get_tensor(raw_k)
+                assign_streamed_tensor(
+                    transformer,
+                    mapped,
+                    tensor,
+                    expected_shape=expected_shapes[mapped],
+                    is_buffer=(mapped in buffer_keys),
+                    requires_grad=req_grad.get(mapped, True),
+                    dtype=dtype,
+                )
+                del tensor
+        release_file_page_cache(weights)
         # RoPE tables are ordinary attributes, so load_state_dict(assign=True) cannot
         # materialize those created inside the meta context.
         from .modules.mage_layers import MageFlowEmbedRope
@@ -221,7 +288,6 @@ def load_components(
         from .compressed_modulation import set_modulation_dtype
 
         set_modulation_dtype(transformer, getattr(torch, compressed_adaln_dtype))
-        transformer.to(dtype=dtype)
         transformer.configure_execution()
     encoder = tokenizer = vae = None
     encoder_source, tokenizer_source = text_sources(path, text_encoder_path, tokenizer_path)
@@ -232,7 +298,13 @@ def load_components(
         from transformers import AutoModel
         if encoder_source.is_file():
             from .moss_text_loader import load_single_text_encoder
-            encoder = load_single_text_encoder(encoder_source, component_config(path, 'text_encoder'), dtype)
+            te_kwargs = {"quant_factory": text_encoder_quant_factory} if text_encoder_quant_factory is not None else {}
+            encoder = load_single_text_encoder(
+                encoder_source,
+                component_config(path, 'text_encoder'),
+                dtype,
+                **te_kwargs,
+            )
         else:
             encoder = AutoModel.from_pretrained(encoder_source, torch_dtype=dtype,
                                                attn_implementation='sdpa', local_files_only=True)
