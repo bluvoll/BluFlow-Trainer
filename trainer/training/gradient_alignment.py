@@ -48,7 +48,8 @@ _MLP_PATTERN = re.compile(
 )
 _ATTN_PATTERN = re.compile(
     r"(^|\.)(self_attn|cross_attn|attn|q_proj|k_proj|v_proj|o_proj|output_proj|"
-    r"to_q|to_k|to_v|to_out|qkv|add_q_proj|add_k_proj|add_v_proj|to_add_out)(\.|_|$)",
+    r"to_q|to_k|to_v|to_out|qkv|add_q_proj|add_k_proj|add_v_proj|to_add_out|"
+    r"proj\.(?:q|k|v|o)|text_embedder\.blocks\.\d+\.proj)(\.|_|$)",
     re.IGNORECASE,
 )
 

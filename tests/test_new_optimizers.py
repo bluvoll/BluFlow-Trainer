@@ -1024,6 +1024,102 @@ class TestGradientAlignment(unittest.TestCase):
         finally:
             aligner.abort(model)
 
+    def test_target_selection_moss_and_anima_attn_no_regression(self):
+        from trainer.modeling.anima import AnimaParams, AnimaTransformer
+        from trainer.modeling.moss_image import MOSSImage, MOSSParams
+        from trainer.training.params import AdapterConfig, apply_adapter
+
+        # 1. MOSS LoRA (moss_train_text_refiner=False): 2 layers -> 4 attn + 2 mlp LoRA linears/layer
+        moss_no_tr = MOSSImage(
+            MOSSParams(dim=32, ffn_dim=64, num_heads=4, num_layers=2, text_dim=32, freq_dim=16, latent_channels=8)
+        )
+        apply_adapter(
+            moss_no_tr,
+            AdapterConfig(kind="lora", rank=4, alpha=4.0, dtype="float32", moss_train_text_refiner=False),
+        )
+        all_p, attn_p = select_target_parameters(moss_no_tr, "attn")
+        _, mlp_p = select_target_parameters(moss_no_tr, "mlp")
+        attn_ids = {id(p) for p in attn_p}
+        mlp_ids = {id(p) for p in mlp_p}
+        attn_names = [n for n, p in moss_no_tr.named_parameters() if id(p) in attn_ids]
+        mlp_names = [n for n, p in moss_no_tr.named_parameters() if id(p) in mlp_ids]
+
+        self.assertEqual(len(all_p), 2 * 6 * 2)
+        self.assertEqual(len(attn_p), 2 * 4 * 2)  # layers.{0,1}.proj.{q,k,v,o}.lora_{A,B}
+        self.assertEqual(len(mlp_p), 2 * 2 * 2)   # layers.{0,1}.proj.ffn_{up_gate,down}.lora_{A,B}
+        self.assertTrue(attn_ids.isdisjoint(mlp_ids))
+        self.assertFalse(any("ffn_" in n for n in attn_names))
+        self.assertTrue(all(any(f".proj.{c}." in n for c in ("q", "k", "v", "o")) for n in attn_names))
+        self.assertEqual(len(attn_names) + len(mlp_names), len(all_p))
+
+        # 2. MOSS LoRA (moss_train_text_refiner=True): also includes text_embedder.blocks.{0,1}.{qkv,proj}
+        moss_tr = MOSSImage(
+            MOSSParams(dim=32, ffn_dim=64, num_heads=4, num_layers=2, text_dim=32, freq_dim=16, latent_channels=8)
+        )
+        apply_adapter(
+            moss_tr,
+            AdapterConfig(kind="lora", rank=4, alpha=4.0, dtype="float32", moss_train_text_refiner=True),
+        )
+        all_tr, attn_tr = select_target_parameters(moss_tr, "attn")
+        _, mlp_tr = select_target_parameters(moss_tr, "mlp")
+        attn_tr_ids = {id(p) for p in attn_tr}
+        mlp_tr_ids = {id(p) for p in mlp_tr}
+        attn_tr_names = [n for n, p in moss_tr.named_parameters() if id(p) in attn_tr_ids]
+
+        self.assertEqual(len(attn_tr), (2 * 4 + 2 * 2) * 2)  # 8 joint + 4 text_refiner (qkv+proj)
+        self.assertEqual(len(mlp_tr), (2 * 2 + 2 * 3) * 2)   # 4 joint + 6 text_refiner (gate+up+down)
+        self.assertTrue(attn_tr_ids.isdisjoint(mlp_tr_ids))
+        self.assertFalse(any("ffn_" in n for n in attn_tr_names))
+        self.assertFalse(any(n.startswith("text_embedder.proj.") for n in attn_tr_names))
+        self.assertEqual(len(attn_tr) + len(mlp_tr), len(all_tr))
+
+        # 3. MOSS Full-FT: matches layers.*.proj.{q,k,v,o} + text_embedder.blocks.*.{qkv,proj}, never ffn_* or text_embedder.proj
+        with torch.device("meta"):
+            moss_full = MOSSImage(MOSSParams(num_layers=2))
+        _, attn_full = select_target_parameters(moss_full, "attn")
+        _, mlp_full = select_target_parameters(moss_full, "mlp")
+        attn_full_ids = {id(p) for p in attn_full}
+        mlp_full_ids = {id(p) for p in mlp_full}
+        attn_full_names = [n for n, p in moss_full.named_parameters() if id(p) in attn_full_ids]
+
+        self.assertEqual(len(attn_full), 2 * 4 + 2 * 4)  # 8 joint weights + 2*(qkv w/b + proj w/b)
+        self.assertTrue(attn_full_ids.isdisjoint(mlp_full_ids))
+        self.assertFalse(any("ffn_" in n for n in attn_full_names))
+        self.assertFalse(any(n.startswith("text_embedder.proj.") for n in attn_full_names))
+
+        # 4. Anima Full-FT & LoRA: no regression
+        with torch.device("meta"):
+            anima_full = AnimaTransformer(AnimaParams(num_blocks=2))
+        _, anima_attn = select_target_parameters(anima_full, "attn")
+        _, anima_mlp = select_target_parameters(anima_full, "mlp")
+        anima_attn_ids = {id(p) for p in anima_attn}
+        anima_mlp_ids = {id(p) for p in anima_mlp}
+        anima_attn_names = [n for n, p in anima_full.named_parameters() if id(p) in anima_attn_ids]
+        self.assertEqual(len(anima_attn), 96)
+        self.assertEqual(len(anima_mlp), 28)
+        self.assertTrue(anima_attn_ids.isdisjoint(anima_mlp_ids))
+        self.assertTrue(all((".self_attn." in n or ".cross_attn." in n) for n in anima_attn_names))
+
+        anima_lora = AnimaTransformer(
+            AnimaParams(
+                model_channels=64, num_heads=2, num_blocks=2,
+                crossattn_emb_channels=32, adaln_lora_dim=16,
+                llm_adapter_source_dim=32, llm_adapter_target_dim=32,
+                llm_adapter_model_dim=32, llm_adapter_num_layers=1,
+                llm_adapter_num_heads=2, llm_adapter_vocab_size=64,
+            )
+        )
+        apply_adapter(
+            anima_lora,
+            AdapterConfig(kind="lora", rank=4, alpha=4.0, dtype="float32", anima_train_llm_adapter=False),
+        )
+        all_al, attn_al = select_target_parameters(anima_lora, "attn")
+        _, mlp_al = select_target_parameters(anima_lora, "mlp")
+        self.assertEqual(len(attn_al), 2 * 8 * 2)  # 4 self_attn + 4 cross_attn linears per block
+        self.assertEqual(len(mlp_al), 2 * 2 * 2)   # layer1 + layer2 per block
+        self.assertTrue({id(p) for p in attn_al}.isdisjoint({id(p) for p in mlp_al}))
+        self.assertEqual(len(attn_al) + len(mlp_al), len(all_al))
+
     def test_t3_mathematically_increases_gradient_alignment_inner_product(self):
         # Coupled quadratic losses L_A(theta) = 0.5 (theta - a)^T H (theta - a),
         # L_Q(theta) = 0.5 (theta - q)^T H (theta - q) with SPD Hessian H.
@@ -1214,6 +1310,225 @@ class TestGradientAlignment(unittest.TestCase):
                     torch.testing.assert_close(
                         r0["grads"][name], r1["grads"][name], atol=1e-6, rtol=1e-6
                     )
+
+
+class TestTrainerRiemannLOICalibration(unittest.TestCase):
+    """CPU unit tests for Trainer._apply_riemann_loi full-checkpoint override & grad_align batch split."""
+
+    @staticmethod
+    def _make_moss_harness(
+        *,
+        batches: list[dict],
+        grad_align: str,
+        grad_align_steps: int = 2,
+        gradient_accumulation_steps: int = 1,
+        gradient_checkpointing: bool = True,
+        checkpoint_blocks: list[int] | None = None,
+        pack_mode: str = "samples",
+        zero_offset: bool = False,
+        base_model: nn.Module | None = None,
+    ):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from trainer.data.dataset import DatasetConfig
+        from trainer.modeling.moss_image import MOSSImage, MOSSParams
+        from trainer.training.config import Config, FlowConfig, TrainConfig
+        from trainer.training.flow import flow_loss
+        from trainer.training.flow_rng import FlowRNG
+        from trainer.training.params import AdapterConfig, apply_adapter
+        from trainer.training.quant import QuantConfig
+        from trainer.training.train import Trainer
+
+        if base_model is None:
+            torch.manual_seed(321)
+            model = MOSSImage(
+                MOSSParams(dim=32, ffn_dim=64, num_heads=4, num_layers=3, text_dim=32, freq_dim=16, latent_channels=8)
+            )
+            apply_adapter(
+                model,
+                AdapterConfig(kind="lora", rank=4, alpha=4.0, dtype="float32", init="riemann_loi", moss_train_text_refiner=False),
+            )
+        else:
+            model = copy.deepcopy(base_model)
+        model.configure_execution(
+            gradient_checkpointing=gradient_checkpointing,
+            checkpoint_blocks=checkpoint_blocks,
+            compile_mode=None,
+            attention_backend="sdpa",
+        )
+
+        trainer = Trainer.__new__(Trainer)
+        trainer.cfg = Config(
+            train=TrainConfig(
+                model_family="moss_image",
+                batch_size=max(len(b["captions"]) for b in batches),
+                gradient_accumulation_steps=gradient_accumulation_steps,
+                pack_resolutions=True,
+                pack_mode=pack_mode,
+                gradient_checkpointing=gradient_checkpointing,
+                checkpoint_blocks=checkpoint_blocks,
+                grad_align=grad_align,
+                grad_align_steps=grad_align_steps,
+                seed=42,
+            ),
+            dataset=DatasetConfig(path="/tmp"),
+            flow=FlowConfig(timestep_sample_method="logit_normal", shift=1.0),
+            optimizer=OptimizerConfig(
+                kind="riemannion",
+                lr=1e-3,
+                riemann_loi_batches=len(batches),
+                riemann_loi_scale=1e-3,
+                riemann_loi_zero_offset=zero_offset,
+            ),
+            adapter=AdapterConfig(
+                kind="lora", rank=4, alpha=4.0, dtype="float32", init="riemann_loi", moss_train_text_refiner=False
+            ),
+            quant=QuantConfig(mode="none"),
+        )
+        trainer.accelerator = SimpleNamespace(
+            device=torch.device("cpu"),
+            process_index=0,
+            num_processes=1,
+            is_main_process=False,
+            no_sync=lambda _m: nullcontext(),
+            print=lambda *_a, **_kw: None,
+            unwrap_model=lambda m, keep_torch_compile=False: m,
+        )
+        trainer.transformer = model
+        trainer.optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+        trainer.flow_rng = FlowRNG(42, 0, 1, torch.device("cpu"))
+        trainer.sampler = SimpleNamespace(set_epoch=lambda _e: None)
+        trainer.loader = batches
+        trainer._last_step_weight = None
+        trainer.dtype = torch.float32
+        trainer._flow_patch_size = 1
+        trainer.hf_patch = None
+        trainer.paired_texture = None
+        trainer.adversarial = None
+        trainer.perceptual = None
+        trainer.preserver = None
+        trainer.slider = None
+        trainer.self_flow_ema = None
+        trainer.rti_interface = None
+        trainer.keymask_matcher = None
+        trainer.phase = None
+
+        seen_batch_sizes: list[int] = []
+        seen_ckpt_blocks: list[set[int]] = []
+
+        def _fake_encode(captions):
+            rows = [trainer._caption_lookup[c] for c in captions]
+            h = torch.stack(rows, dim=0)
+            m = torch.ones((len(rows), h.shape[1]), dtype=torch.bool)
+            return h, m
+
+        trainer._encode = _fake_encode
+        trainer._caption_lookup = {}
+        for b in batches:
+            for c, emb in zip(b["captions"], b["_embs"]):
+                trainer._caption_lookup[c] = emb
+
+        orig_step = Trainer._step.__get__(trainer, Trainer)
+
+        def _recording_step(batch):
+            seen_batch_sizes.append(len(batch["captions"]))
+            seen_ckpt_blocks.append(set(model.checkpoint_blocks))
+            return orig_step(batch)
+
+        trainer._step = _recording_step
+        return trainer, model, seen_batch_sizes, seen_ckpt_blocks
+
+    @staticmethod
+    def _make_packed_batches(n_batches: int, bs: int, hws: list[tuple[int, int]]):
+        g = torch.Generator().manual_seed(777)
+        batches = []
+        for bi in range(n_batches):
+            xs = [torch.randn((1, 8, 1, *hws[i % len(hws)]), generator=g) for i in range(bs)]
+            embs = [torch.randn((6, 32), generator=g) for _ in range(bs)]
+            caps = [f"b{bi}_s{i}" for i in range(bs)]
+            batches.append({
+                "latents": xs,
+                "captions": caps,
+                "paths": [f"/tmp/{c}.png" for c in caps],
+                "_embs": embs,
+            })
+        return batches
+
+    def test_loi_forces_full_checkpointing_and_splits_nexus_batches_with_exact_parity(self):
+        # Odd batch size bs=7 (split 4+3 under Nexus K=2) with partial checkpoint_blocks=[0]
+        batches = self._make_packed_batches(
+            n_batches=2, bs=7, hws=[(4, 4), (4, 6), (6, 4), (4, 4), (4, 6), (6, 4), (4, 4)]
+        )
+        t_ref, m_ref, sizes_ref, ckpts_ref = self._make_moss_harness(
+            batches=batches,
+            grad_align="none",
+            gradient_checkpointing=True,
+            checkpoint_blocks=[0],
+        )
+        t_split, m_split, sizes_split, ckpts_split = self._make_moss_harness(
+            batches=batches,
+            grad_align="nexus",
+            grad_align_steps=2,
+            gradient_checkpointing=True,
+            checkpoint_blocks=[0],
+            base_model=m_ref,
+        )
+
+        t_ref._apply_riemann_loi()
+        t_split._apply_riemann_loi()
+
+        # Full checkpointing was forced during LOI (all 3 blocks) and restored to {0} afterward
+        self.assertEqual(ckpts_ref, [{0, 1, 2}, {0, 1, 2}])
+        self.assertEqual(ckpts_split, [{0, 1, 2}] * 4)
+        self.assertEqual(m_ref.checkpoint_blocks, {0})
+        self.assertEqual(m_split.checkpoint_blocks, {0})
+
+        # Unsplit ran [7, 7]; Nexus K=2 split ran [4, 3, 4, 3]
+        self.assertEqual(sizes_ref, [7, 7])
+        self.assertEqual(sizes_split, [4, 3, 4, 3])
+        self.assertEqual(t_split.riemann_loi_summary["skipped_layers"], 0)
+        self.assertEqual(t_split.riemann_loi_summary["compensated_layers"], 18)
+
+        # Exact mathematical parity of LOI factors & compensated base weights
+        for p_ref, p_sp in zip(discover_lora_pairs(m_ref), discover_lora_pairs(m_split)):
+            torch.testing.assert_close(p_sp.param_a, p_ref.param_a, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(p_sp.param_b, p_ref.param_b, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(
+                p_sp.base_layer.weight, p_ref.base_layer.weight, atol=1e-5, rtol=1e-5
+            )
+
+    def test_loi_token_packing_split_parity_and_accum_no_split_and_ckpt_off(self):
+        # Unequal spatial token counts (16 vs 36 vs 24 vs 16 vs 36) under pack_mode='tokens'
+        batches = self._make_packed_batches(
+            n_batches=1, bs=5, hws=[(4, 4), (6, 6), (4, 6), (4, 4), (6, 6)]
+        )
+        t_ref, m_ref, _, _ = self._make_moss_harness(
+            batches=batches, grad_align="none", pack_mode="tokens", gradient_checkpointing=True
+        )
+        t_tok, m_tok, sizes_tok, _ = self._make_moss_harness(
+            batches=batches, grad_align="nexus", grad_align_steps=2,
+            pack_mode="tokens", gradient_checkpointing=True, base_model=m_ref,
+        )
+        t_ref._apply_riemann_loi()
+        t_tok._apply_riemann_loi()
+        self.assertEqual(sizes_tok, [3, 2])
+        for p_ref, p_sp in zip(discover_lora_pairs(m_ref), discover_lora_pairs(m_tok)):
+            torch.testing.assert_close(p_sp.param_a, p_ref.param_a, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(p_sp.param_b, p_ref.param_b, atol=1e-5, rtol=1e-5)
+
+        # When gradient_accumulation_steps > 1, batches are already micro-batches and must NOT split;
+        # and when gradient_checkpointing=False, checkpoint_blocks stays empty.
+        t_acc, m_acc, sizes_acc, ckpts_acc = self._make_moss_harness(
+            batches=batches,
+            grad_align="nexus",
+            grad_align_steps=2,
+            gradient_accumulation_steps=2,
+            gradient_checkpointing=False,
+        )
+        t_acc._apply_riemann_loi()
+        self.assertEqual(sizes_acc, [5])
+        self.assertEqual(ckpts_acc, [set()])
+        self.assertEqual(m_acc.checkpoint_blocks, set())
 
 
 @unittest.skipUnless(

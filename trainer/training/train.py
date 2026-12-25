@@ -1164,6 +1164,7 @@ class Trainer:
         unwrapped = self._unwrap(self.transformer)
         saved_block_forward = getattr(unwrapped, "block_forward", None)
         saved_compiled_main = getattr(unwrapped, "_compiled_main_blocks", None)
+        saved_checkpoint_blocks = getattr(unwrapped, "checkpoint_blocks", None)
         if saved_block_forward is not None:
             for attr in ("blocks", "layers"):
                 seq = getattr(unwrapped, attr, None)
@@ -1176,8 +1177,15 @@ class Trainer:
                 orig_fn = getattr(saved_block_forward, "_orig_mod", None)
                 if orig_fn is not None:
                     unwrapped.block_forward = orig_fn
+        if cfg.train.gradient_checkpointing and isinstance(saved_checkpoint_blocks, set):
+            for attr in ("blocks", "layers", "transformer_blocks"):
+                seq = getattr(unwrapped, attr, None)
+                if seq is not None and len(seq) > 0:
+                    unwrapped.checkpoint_blocks = set(range(len(seq)))
+                    break
 
         saved_flow_rng = self.flow_rng
+        saved_last_step_weight = getattr(self, "_last_step_weight", None)
         self.flow_rng = FlowRNG(
             cfg.train.seed + 99991,
             acc.process_index,
@@ -1185,6 +1193,46 @@ class Trainer:
             acc.device,
         )
         fork_devices = [acc.device] if acc.device.type == "cuda" else []
+        align_splits = (
+            (2 if cfg.train.grad_align == "t3" else int(cfg.train.grad_align_steps))
+            if (cfg.train.grad_align != "none" and cfg.train.gradient_accumulation_steps == 1)
+            else 1
+        )
+        token_packing = bool(cfg.train.pack_resolutions and cfg.train.pack_mode == "tokens")
+
+        def _calib_backward(batch: dict) -> None:
+            if align_splits <= 1 or len(batch["captions"]) < align_splits:
+                self._last_step_weight = None
+                loss, _ = self._step(batch)
+                loss.backward()
+                return
+            subs = _split_batch(batch, align_splits)
+            if token_packing:
+                sub_weights: list[float] = []
+                for sub in subs:
+                    if sub.get("mask") is not None:
+                        sub_weights.append(
+                            sum(float(m.clamp(min=0.0).sum().item()) for m in sub["mask"])
+                        )
+                    elif "latents" in sub:
+                        sub_weights.append(
+                            float(sum(x.shape[-2] * x.shape[-1] for x in sub["latents"]))
+                        )
+                    elif "pixels" in sub:
+                        sub_weights.append(
+                            float(sum(x.shape[-2] * x.shape[-1] for x in sub["pixels"]))
+                        )
+                    else:
+                        sub_weights.append(float(len(sub["captions"])))
+            else:
+                sub_weights = [float(len(sub["captions"])) for sub in subs]
+            total_w = sum(sub_weights)
+            n_subs = float(len(subs))
+            for sub, sub_w in zip(subs, sub_weights):
+                self._last_step_weight = None
+                loss, _ = self._step(sub)
+                scale = (sub_w * n_subs / total_w) if total_w > 0.0 else 1.0
+                (loss * scale).backward()
 
         def _calib(_model=None):
             self.transformer.train()
@@ -1196,8 +1244,7 @@ class Trainer:
                 try:
                     with acc.no_sync(self.transformer):
                         for batch in islice(self.loader, n_batches):
-                            loss, _ = self._step(batch)
-                            loss.backward()
+                            _calib_backward(batch)
                 finally:
                     if hasattr(self.loader, "end"):
                         self.loader.end()
@@ -1221,8 +1268,7 @@ class Trainer:
                 try:
                     with acc.no_sync(self.transformer):
                         for batch in islice(calib_loader, n_batches):
-                            loss, _ = self._step(batch)
-                            loss.backward()
+                            _calib_backward(batch)
                 finally:
                     self.stage_index = -1
                     self.stage_cursor = 0
@@ -1246,7 +1292,10 @@ class Trainer:
                 unwrapped.block_forward = saved_block_forward
             if saved_compiled_main is not None:
                 unwrapped._compiled_main_blocks = saved_compiled_main
+            if saved_checkpoint_blocks is not None:
+                unwrapped.checkpoint_blocks = saved_checkpoint_blocks
             self.flow_rng = saved_flow_rng
+            self._last_step_weight = saved_last_step_weight
             self.optimizer.zero_grad(set_to_none=True)
 
         self.riemann_loi_summary = summary
