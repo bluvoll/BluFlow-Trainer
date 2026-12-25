@@ -345,17 +345,16 @@ class Trainer:
                     self.accelerator.wait_for_everyone()
         if self.dtype in (torch.bfloat16, torch.float16) and self.accelerator.device.type == "cuda":
             from .custom_kernels import is_builtin_disabled
-            if not is_builtin_disabled("unlocked_fp32_linear"):
-                from .unlocked_fp32_linear import install_unlocked_fp32_linear
-                for rank in range(self.accelerator.num_processes):
-                    if self.accelerator.process_index == rank:
-                        install_unlocked_fp32_linear(
-                            self.accelerator.device,
-                            dtypes=(self.dtype,),
-                            printer=self.accelerator.print,
-                        )
-                    if self.accelerator.num_processes > 1:
-                        self.accelerator.wait_for_everyone()
+            from .unlocked_fp32_linear import install_unlocked_fp32_linear
+            for rank in range(self.accelerator.num_processes):
+                if self.accelerator.process_index == rank and not is_builtin_disabled("unlocked_fp32_linear"):
+                    install_unlocked_fp32_linear(
+                        self.accelerator.device,
+                        dtypes=(self.dtype,),
+                        printer=self.accelerator.print,
+                    )
+                if self.accelerator.num_processes > 1:
+                    self.accelerator.wait_for_everyone()
         from .int8_calibration import prepare as prepare_int8, prepare_training
         if cfg.quant.frozen_matmul and cfg.train.model_family == "anima":
             from sdnq.kernel_wrappers import use_contiguous_int8_mm

@@ -148,19 +148,25 @@ def _time_cuda_ms(
     warmup: int = 4,
     iters: int = 12,
     device_index: int = 0,
+    repeats: int = 3,
 ) -> float:
     with torch.cuda.device(device_index):
         for _ in range(warmup):
             fn()
         torch.cuda.synchronize(device_index)
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        for _ in range(iters):
-            fn()
-        end.record()
-        torch.cuda.synchronize(device_index)
-        return start.elapsed_time(end) / max(iters, 1)
+        samples: list[float] = []
+        sub_iters = max(iters // max(repeats, 1), 2)
+        for _ in range(max(repeats, 1)):
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(sub_iters):
+                fn()
+            end.record()
+            torch.cuda.synchronize(device_index)
+            samples.append(start.elapsed_time(end) / float(sub_iters))
+        samples.sort()
+        return samples[len(samples) // 2]
 
 
 def verify_fp32_accum(
@@ -458,23 +464,37 @@ class KernelContext:
         dt = dtype or self.dtype
         m_size = int(m if m is not None else (4096 if self.sm_count >= 48 else 2048))
         expected_tf, _ = self.expected_locked_tflops()
-        flops = 2.0 * m_size * n * k
+        # Probe both MLP up (K->N) and down (N->K) when called with default DiT dimensions so
+        # desktop compositor jitter on a single shape never causes false skips on display GPUs.
+        paired = (n == 8192 and k == 2048)
+        flops = (4.0 if paired else 2.0) * m_size * n * k
 
         with torch.cuda.device(self.device_index), torch.no_grad():
             x = torch.randn((m_size, k), device=self.device, dtype=dt)
             w = torch.randn((n, k), device=self.device, dtype=dt)
+            if paired:
+                x2 = torch.randn((m_size, n), device=self.device, dtype=dt)
+                w2 = torch.randn((k, n), device=self.device, dtype=dt)
+            else:
+                x2 = w2 = None
             prev_fp16_acc = getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
             if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
                 torch.backends.cuda.matmul.allow_fp16_accumulation = False
             try:
+                if paired:
+                    cb_fn = lambda: (ORIG_F_LINEAR(x, w, None), ORIG_F_LINEAR(x2, w2, None))
+                    cu_fn = lambda: (linear_fn(x, w, None), linear_fn(x2, w2, None))
+                else:
+                    cb_fn = lambda: ORIG_F_LINEAR(x, w, None)
+                    cu_fn = lambda: linear_fn(x, w, None)
                 cb_ms = _time_cuda_ms(
-                    lambda: ORIG_F_LINEAR(x, w, None),
+                    cb_fn,
                     warmup=warmup,
                     iters=iters,
                     device_index=self.device_index,
                 )
                 custom_ms = _time_cuda_ms(
-                    lambda: linear_fn(x, w, None),
+                    cu_fn,
                     warmup=warmup,
                     iters=iters,
                     device_index=self.device_index,
@@ -482,7 +502,7 @@ class KernelContext:
             finally:
                 if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
                     torch.backends.cuda.matmul.allow_fp16_accumulation = prev_fp16_acc
-                del x, w
+                del x, w, x2, w2
 
         cb_tf = (flops / (cb_ms * 1e-3)) / 1e12
         custom_tf = (flops / (custom_ms * 1e-3)) / 1e12
