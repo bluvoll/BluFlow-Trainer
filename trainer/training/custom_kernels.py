@@ -66,6 +66,7 @@ BUILTIN_NAMES = frozenset(
         "unlocked_fp32_linear",
         "sm89_kernels",
         "anima_kernels",
+        "universal_fusions",
     }
 )
 
@@ -310,7 +311,8 @@ class KernelContext:
     def disable_builtin(self, name: str) -> None:
         """Disable a built-in trainer kernel suite for this run.
 
-        Valid names: ``"unlocked_fp32_linear"``, ``"sm89_kernels"``, ``"anima_kernels"``.
+        Valid names: ``"unlocked_fp32_linear"``, ``"sm89_kernels"``, ``"anima_kernels"``,
+        ``"universal_fusions"``.
         """
         if name not in BUILTIN_NAMES:
             raise ValueError(
@@ -707,6 +709,13 @@ def uninstall_custom_kernels() -> None:
     F.linear = ORIG_F_LINEAR
     F.scaled_dot_product_attention = ORIG_SDPA
 
+    uf_mod = sys.modules.get("trainer.training.universal_fusions")
+    if uf_mod is not None:
+        try:
+            uf_mod.uninstall_universal_fusions()
+        except Exception as exc:
+            print(f"[custom_kernels:universal_fusions] cleanup warning: {exc}", flush=True)
+
 
 def install_custom_kernels(
     device: torch.device | int,
@@ -923,21 +932,47 @@ def apply_custom_kernel_model_hooks(
     transformer: Any,
     text_encoder: Any = None,
     *,
+    device: Optional[torch.device | int] = None,
     strict: Optional[bool] = None,
     printer: Optional[Callable[[str], None]] = None,
 ) -> None:
-    """Run all registered ``on_model_ready`` hooks before ``torch.compile``."""
-    if not _MODEL_HOOKS or _ACTIVE_CONTEXT is None:
-        return
-    emit = printer or _ACTIVE_CONTEXT._printer
+    """Run all registered ``on_model_ready`` hooks before ``torch.compile``.
+
+    Higher-priority user plugins execute first; afterwards, the built-in
+    universal SM 7.5+ memory-bound fusion layer activates automatically unless
+    superseded by a user plugin or disabled via ``BLUFLOW_UNIVERSAL_FUSIONS=0``
+    / ``ctx.disable_builtin("universal_fusions")``.
+    """
+    emit = printer or (_ACTIVE_CONTEXT._printer if _ACTIVE_CONTEXT is not None else (lambda msg: print(msg, flush=True)))
     strict_mode = _is_strict(strict)
-    for plugin_name, hook_fn in list(_MODEL_HOOKS):
-        _ACTIVE_CONTEXT._current_plugin = plugin_name
+    if _MODEL_HOOKS and _ACTIVE_CONTEXT is not None:
+        for plugin_name, hook_fn in list(_MODEL_HOOKS):
+            _ACTIVE_CONTEXT._current_plugin = plugin_name
+            try:
+                hook_fn(_ACTIVE_CONTEXT, transformer, text_encoder)
+            except Exception as exc:
+                emit(
+                    f"[custom_kernels] FAILED in {plugin_name}.on_model_ready: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                if strict_mode:
+                    raise
+                traceback.print_exc()
+
+    if not is_builtin_disabled("universal_fusions"):
+        eff_device = device if device is not None else (_ACTIVE_CONTEXT.device if _ACTIVE_CONTEXT is not None else None)
         try:
-            hook_fn(_ACTIVE_CONTEXT, transformer, text_encoder)
+            from .universal_fusions import apply_universal_fusions
+
+            apply_universal_fusions(
+                transformer,
+                text_encoder,
+                device=eff_device,
+                printer=emit,
+            )
         except Exception as exc:
             emit(
-                f"[custom_kernels] FAILED in {plugin_name}.on_model_ready: "
+                f"[custom_kernels] FAILED in universal_fusions.apply_universal_fusions: "
                 f"{type(exc).__name__}: {exc}"
             )
             if strict_mode:

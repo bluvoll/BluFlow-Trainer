@@ -960,6 +960,7 @@ class Trainer:
         apply_custom_kernel_model_hooks(
             self.transformer,
             self.text_encoder,
+            device=self.accelerator.device,
             printer=self.accelerator.print,
         )
 
