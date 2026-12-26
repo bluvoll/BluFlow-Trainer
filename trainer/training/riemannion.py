@@ -2658,6 +2658,123 @@ class _LOICaptureFn(torch.autograd.Function):
         return grad_out, None, None
 
 
+def _available_host_ram_bytes() -> Optional[int]:
+    """Return currently available host RAM in bytes, or ``None`` if unavailable."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return None
+
+
+def _run_loi_calib_pass(model: nn.Module, calib_batches_fn: Callable) -> None:
+    """Execute one calibration pass over ``calib_batches_fn`` with clean gradients."""
+    model.zero_grad(set_to_none=True)
+    sig = inspect.signature(calib_batches_fn)
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    result = calib_batches_fn(model) if len(pos_params) >= 1 else calib_batches_fn()
+    if isinstance(result, torch.Tensor):
+        result.backward()
+    elif result is not None and not isinstance(result, (int, float, str, bytes, dict)):
+        for item in result:
+            if isinstance(item, torch.Tensor):
+                item.backward()
+
+
+def _apply_loi_svd_to_pair(
+    pair: LoRAPair,
+    U: Optional[torch.Tensor],
+    Vh: Optional[torch.Tensor],
+    *,
+    r_eff: int,
+    lora_scale: float,
+    scale_factor: float,
+    compensate_base: bool,
+    zero_offset: bool,
+    ddp_broadcast: bool,
+    is_dist: bool,
+    is_rank0: bool,
+) -> tuple[bool, bool]:
+    """Write Theorem 5.1 / zero-offset LOI factors to ``pair`` and broadcast in DDP.
+
+    Returns ``(did_compensate, did_zero_offset)``.
+    """
+    p_a = pair.param_a
+    p_b = pair.param_b
+    can_compensate = compensate_base and _is_unquantized_dense_linear(pair.base_layer)
+    did_compensate = False
+    did_zero_offset = False
+
+    if is_rank0 or not ddp_broadcast:
+        assert U is not None and Vh is not None
+        if zero_offset:
+            V_1 = Vh[:r_eff, :].T  # (n, r_eff)
+            factor = math.sqrt(scale_factor / lora_scale)
+            p_b.data.zero_()
+            p_a.data.zero_()
+            p_a.data[:r_eff, :].copy_((V_1.T * factor).to(device=p_a.device, dtype=p_a.dtype))
+            did_zero_offset = True
+        else:
+            U_1 = U[:, :r_eff]  # (m, r_eff)
+            if Vh.shape[0] >= 2 * r_eff:
+                # Exact Theorem 5.1 disjoint top-2r subspace pairing.
+                V_2 = Vh[r_eff : 2 * r_eff, :].T
+            else:
+                # Small-matrix fallback when min(m, n) < 2r: use all disjoint vectors
+                # beyond r first, then pad cleanly from the remaining top vectors.
+                tail = Vh[r_eff:, :].T
+                need = r_eff - tail.shape[1]
+                V_2 = torch.cat([tail, Vh[:need, :].T], dim=1)
+
+            sigma_init = torch.full((r_eff,), float(scale_factor), device=U.device, dtype=U.dtype)
+            _write_balanced_factors(p_a, p_b, U_1, sigma_init, V_2, lora_scale)
+
+            if can_compensate and pair.base_layer is not None:
+                delta_w = lora_scale * (
+                    p_b.detach().to(dtype=torch.float32) @ p_a.detach().to(dtype=torch.float32)
+                )
+                w_base = pair.base_layer.weight
+                w_new = (
+                    w_base.detach().to(dtype=torch.float32)
+                    - delta_w.to(device=w_base.device)
+                ).to(dtype=w_base.dtype)
+                w_base.data.copy_(w_new)
+                did_compensate = True
+            elif compensate_base and not can_compensate:
+                warnings.warn(
+                    f"apply_riemann_loi: base layer {pair.name!r} is quantized or non-dense; "
+                    "skipping base weight compensation (set zero_offset=True for exact "
+                    "zero perturbation on quantized bases).",
+                    UserWarning,
+                    stacklevel=3,
+                )
+    else:
+        did_zero_offset = zero_offset
+        did_compensate = (not zero_offset) and can_compensate
+
+    if ddp_broadcast and is_dist:
+        _ddp_broadcast_tensor(p_a, src=0)
+        _ddp_broadcast_tensor(p_b, src=0)
+        if did_compensate and pair.base_layer is not None:
+            _ddp_broadcast_tensor(pair.base_layer.weight, src=0)
+
+    return did_compensate, did_zero_offset
+
+
 def apply_riemann_loi(
     model: nn.Module,
     calib_batches_fn: Callable,
@@ -2673,6 +2790,8 @@ def apply_riemann_loi(
     ddp_broadcast: bool = True,
     adapter_name: str = "default",
     seed: int = 0,
+    low_ram: bool | str = "auto",
+    loss_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Apply Section 5 Locally Optimal Initialization (LOI) from arXiv:2507.12142v2.
 
@@ -2692,12 +2811,17 @@ def apply_riemann_loi(
       exactly while step 1 captures the top-``r`` gradient subspace.
     - Broadcasts rank-0 initialized tensors across DDP ranks when ``ddp_broadcast=True``
       so all ranks start bit-identical.
+    - When ``low_ram`` is enabled (explicitly ``True``, or ``"auto"`` when dense FP32
+      gradient storage would exceed 35% of available host RAM), runs a streaming 2-pass
+      randomized sketch (``Y = G @ Omega``, ``Q = qr(Y)``, ``B = Q.T @ G``) that never
+      materializes full ``(m, n)`` gradient matrices on CPU or GPU.
 
     Args:
         model: Adapted model (PEFT, LyCORIS, custom LoRA, or DDP-wrapped).
         calib_batches_fn: Callable ``()`` or ``(model)`` that runs forward/backward passes
             on calibration batches (may call ``.backward()`` internally or return/yield
-            scalar loss tensors which this function differentiates).
+            scalar loss tensors which this function differentiates). Must be deterministic
+            across repeated calls when ``low_ram`` streaming 2-pass sketching is active.
         rank: Optional LoRA rank (validated/fallback against module's ``lora_A.shape[0]``).
         alpha: Optional LoRA alpha (fallback scaling ``alpha / rank`` if module has no
             ``.scaling`` attribute).
@@ -2707,7 +2831,7 @@ def apply_riemann_loi(
             to preserve exact step-0 outputs (default: ``True``).
         zero_offset: Force exact zero initial adapter ``lora_B = 0`` with ``lora_A``
             aligned to ``V_{1:r}^T`` without modifying base weights (default: ``False``).
-        num_power_iters: Power iterations for randomized SVD (default: ``4``).
+        num_power_iters: Power iterations for dense randomized SVD (default: ``4``).
         oversample: Oversampling columns for randomized SVD (default: ``8``).
         use_randomized_svd: Use Halko-Martinsson-Tropp randomized SVD on large layers
             (default: ``True``; small layers always use exact SVD).
@@ -2715,10 +2839,16 @@ def apply_riemann_loi(
             to all DDP ranks (default: ``True``).
         adapter_name: PEFT adapter name (default: ``"default"``).
         seed: Deterministic RNG seed for randomized SVD sketching (default: ``0``).
+        low_ram: ``"auto"`` (default), ``True``, or ``False``. Uses 2-pass streaming
+            randomized sketching instead of dense ``(m, n)`` FP32 CPU accumulation when
+            ``True`` or when ``"auto"`` detects dense storage exceeds 35% of available RAM.
+        loss_scale: Positive gradient scale factor applied by caller during calibration
+            backward (e.g., FP16 GradScaler scale). Gradients are unscaled by
+            ``1 / loss_scale`` before norm checks and SVD (default: ``1.0``).
 
     Returns:
         Summary dict with ``layers_initialized``, ``compensated_layers``,
-        ``zero_offset_layers``, and ``skipped_layers``.
+        ``zero_offset_layers``, ``skipped_layers``, and ``low_ram``.
     """
     if scale_factor <= 0.0 or not math.isfinite(scale_factor):
         raise ValueError(f"scale_factor must be finite and positive, got {scale_factor!r}")
@@ -2726,6 +2856,15 @@ def apply_riemann_loi(
         raise ValueError(f"rank must be a positive integer or None, got {rank!r}")
     if alpha is not None and (alpha <= 0.0 or not math.isfinite(alpha)):
         raise ValueError(f"alpha must be finite and positive or None, got {alpha!r}")
+    if not (isinstance(low_ram, bool) or low_ram == "auto"):
+        raise ValueError(f"low_ram must be True, False, or 'auto', got {low_ram!r}")
+    if (
+        isinstance(loss_scale, bool)
+        or not isinstance(loss_scale, (int, float))
+        or loss_scale <= 0.0
+        or not math.isfinite(loss_scale)
+    ):
+        raise ValueError(f"loss_scale must be finite and positive, got {loss_scale!r}")
 
     fallback_scale = (float(alpha) / float(rank)) if (alpha is not None and rank is not None) else 1.0
     pairs = discover_lora_pairs(model, adapter_name=adapter_name, default_scale=fallback_scale)
@@ -2735,12 +2874,294 @@ def apply_riemann_loi(
             "compensated_layers": 0,
             "zero_offset_layers": 0,
             "skipped_layers": 0,
+            "low_ram": False,
         }
 
-    pair_by_name = {pair.name: pair for pair in pairs}
+    is_dist = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    is_rank0 = (not is_dist) or (dist.get_rank() == 0)
+
+    est_dense_bytes = sum(
+        int(pair.param_b.shape[0]) * int(pair.param_a.shape[1]) * 4
+        for pair in pairs
+        if pair.module is not None
+    )
+    if low_ram is True:
+        use_low_ram = True
+    elif low_ram is False:
+        use_low_ram = False
+    else:
+        avail_ram = _available_host_ram_bytes()
+        use_low_ram = bool(
+            use_randomized_svd
+            and avail_ram is not None
+            and est_dense_bytes > avail_ram * 0.35
+        )
+        if is_dist:
+            flag_dev = (
+                torch.cuda.current_device()
+                if dist.get_backend() == "nccl"
+                else torch.device("cpu")
+            )
+            flag = torch.tensor([1 if use_low_ram else 0], dtype=torch.int32, device=flag_dev)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            use_low_ram = bool(flag.item())
+
+    inv_loss_scale = 1.0 / float(loss_scale)
+    oversample_eff = max(0, int(oversample))
+
+    def _pair_spec(pair: LoRAPair) -> tuple[int, int, int, int, float]:
+        m_dim, r_full = pair.param_b.shape
+        n_dim = pair.param_a.shape[1]
+        r_target = min(rank if rank is not None else r_full, r_full)
+        r_eff = min(r_target, m_dim, n_dim)
+        k_sketch = min(2 * r_eff + oversample_eff, m_dim, n_dim)
+        s = pair.scale
+        if alpha is not None and pair.module is not None and not hasattr(pair.module, "scaling"):
+            s = float(alpha) / float(r_target)
+        return m_dim, n_dim, r_eff, k_sketch, s
+
+    def _wrap_capture_hook(accumulate_fn: Callable[[torch.Tensor, torch.Tensor], None]):
+        def _fwd_hook(_mod: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
+            if not inputs or not isinstance(inputs[0], torch.Tensor):
+                return None
+            if isinstance(output, tuple):
+                if not output or not isinstance(output[0], torch.Tensor) or not output[0].requires_grad:
+                    return None
+                wrapped = _LOICaptureFn.apply(output[0], inputs[0].detach(), accumulate_fn)
+                return (wrapped, *output[1:])
+            if not isinstance(output, torch.Tensor) or not output.requires_grad:
+                return None
+            return _LOICaptureFn.apply(output, inputs[0].detach(), accumulate_fn)
+
+        return _fwd_hook
+
+    layers_initialized = 0
+    compensated_layers = 0
+    zero_offset_layers = 0
+    skipped_layers = 0
+
+    if use_low_ram:
+        # 2-pass streaming randomized sketch: never materializes (m_i, n_i) matrices.
+        y_accum: dict[str, torch.Tensor] = {}
+        hit_counts_p1: dict[str, int] = {pair.name: 0 for pair in pairs}
+        hooks: list[torch.utils.hooks.RemovableHandle] = []
+
+        def _make_pass1_hook(layer_idx: int, layer_name: str, out_dim: int, in_dim: int, k_sketch: int):
+            def _accumulate_p1(grad_out: torch.Tensor, x_bwd: torch.Tensor) -> None:
+                with torch.no_grad():
+                    go2d = grad_out.detach().reshape(-1, out_dim)
+                    x2d = x_bwd.detach().reshape(-1, in_dim)
+                    n_tokens = go2d.shape[0]
+                    if x2d.shape[0] != n_tokens or n_tokens == 0:
+                        return
+                    gen = torch.Generator(device="cpu")
+                    gen.manual_seed(int(seed) + layer_idx * 1009)
+                    omega = torch.randn((in_dim, k_sketch), dtype=torch.float32, generator=gen)
+                    if go2d.device.type != "cpu":
+                        omega = omega.to(device=go2d.device)
+                    chunk_size = 4096
+                    y_mat = torch.zeros((out_dim, k_sketch), device=go2d.device, dtype=torch.float32)
+                    for start in range(0, n_tokens, chunk_size):
+                        end = min(start + chunk_size, n_tokens)
+                        go_chunk = go2d[start:end].to(dtype=torch.float32)
+                        x_chunk = x2d[start:end].to(device=go2d.device, dtype=torch.float32)
+                        x_omega = x_chunk @ omega
+                        y_mat.addmm_(go_chunk.T, x_omega, alpha=inv_loss_scale)
+                    del omega
+                    y_cpu = y_mat.to(device="cpu", dtype=torch.float32) if go2d.device.type != "cpu" else y_mat
+                    del y_mat
+                    if layer_name not in y_accum:
+                        y_accum[layer_name] = y_cpu
+                    else:
+                        y_accum[layer_name].add_(y_cpu)
+                    hit_counts_p1[layer_name] += 1
+
+            return _wrap_capture_hook(_accumulate_p1)
+
+        specs = [_pair_spec(pair) for pair in pairs]
+        for idx, (pair, (m_dim, n_dim, _r_eff, k_sketch, _s)) in enumerate(zip(pairs, specs)):
+            if pair.module is None or k_sketch <= 0:
+                continue
+            hooks.append(
+                pair.module.register_forward_hook(
+                    _make_pass1_hook(idx, pair.name, m_dim, n_dim, k_sketch)
+                )
+            )
+
+        fork_devices = (
+            sorted({p.param_b.device.index for p in pairs if p.param_b.device.type == "cuda"})
+            if torch.cuda.is_available()
+            else []
+        )
+        try:
+            # Fork PyTorch RNG around Pass 1 so Pass 2 replays identical random draws
+            # if calib_batches_fn samples noise/timesteps via PyTorch RNG.
+            with torch.random.fork_rng(devices=fork_devices):
+                _run_loi_calib_pass(model, calib_batches_fn)
+        finally:
+            for h in hooks:
+                h.remove()
+            hooks.clear()
+            model.zero_grad(set_to_none=True)
+
+        # Build thin orthonormal range bases Q_i (m_i, k_sketch) on CPU FP32 and free Y_i.
+        q_map: dict[str, Optional[torch.Tensor]] = {}
+        with torch.no_grad():
+            for pair, (m_dim, _n_dim, _r_eff, k_sketch, _s) in zip(pairs, specs):
+                if pair.module is None or k_sketch <= 0:
+                    q_map[pair.name] = None
+                    continue
+                y_cpu = y_accum.pop(pair.name, None)
+                if y_cpu is None:
+                    if is_dist:
+                        y_cpu = torch.zeros((m_dim, k_sketch), dtype=torch.float32)
+                    else:
+                        q_map[pair.name] = None
+                        continue
+                else:
+                    if hit_counts_p1[pair.name] > 1:
+                        y_cpu.div_(float(hit_counts_p1[pair.name]))
+                if is_dist:
+                    _ddp_all_reduce_avg(y_cpu)
+                y_norm = float(y_cpu.norm().item())
+                if y_norm <= 1e-12 or not math.isfinite(y_norm):
+                    del y_cpu
+                    q_map[pair.name] = None
+                    continue
+                q_cpu, _ = torch.linalg.qr(y_cpu, mode="reduced")
+                q_map[pair.name] = q_cpu.contiguous()
+                del y_cpu
+        y_accum.clear()
+
+        # Pass 2: accumulate projected sketches B_i = Q_i^T G_i of shape (k_sketch, n_i).
+        b_accum: dict[str, torch.Tensor] = {}
+        hit_counts_p2: dict[str, int] = {pair.name: 0 for pair in pairs}
+
+        def _make_pass2_hook(layer_name: str, out_dim: int, in_dim: int, k_sketch: int):
+            def _accumulate_p2(grad_out: torch.Tensor, x_bwd: torch.Tensor) -> None:
+                q_cpu = q_map.get(layer_name)
+                if q_cpu is None:
+                    return
+                with torch.no_grad():
+                    go2d = grad_out.detach().reshape(-1, out_dim)
+                    x2d = x_bwd.detach().reshape(-1, in_dim)
+                    n_tokens = go2d.shape[0]
+                    if x2d.shape[0] != n_tokens or n_tokens == 0:
+                        return
+                    q_dev = q_cpu.to(device=go2d.device, dtype=torch.float32) if go2d.device.type != "cpu" else q_cpu
+                    chunk_size = 4096
+                    b_mat = torch.zeros((k_sketch, in_dim), device=go2d.device, dtype=torch.float32)
+                    for start in range(0, n_tokens, chunk_size):
+                        end = min(start + chunk_size, n_tokens)
+                        go_chunk = go2d[start:end].to(dtype=torch.float32)
+                        x_chunk = x2d[start:end].to(device=go2d.device, dtype=torch.float32)
+                        qt_go = (go_chunk @ q_dev).T
+                        b_mat.addmm_(qt_go, x_chunk, alpha=inv_loss_scale)
+                    del q_dev
+                    b_cpu = b_mat.to(device="cpu", dtype=torch.float32) if go2d.device.type != "cpu" else b_mat
+                    del b_mat
+                    if layer_name not in b_accum:
+                        b_accum[layer_name] = b_cpu
+                    else:
+                        b_accum[layer_name].add_(b_cpu)
+                    hit_counts_p2[layer_name] += 1
+
+            return _wrap_capture_hook(_accumulate_p2)
+
+        any_active_p2 = any(q is not None for q in q_map.values())
+        if any_active_p2:
+            for pair, (m_dim, n_dim, _r_eff, k_sketch, _s) in zip(pairs, specs):
+                if pair.module is None or q_map.get(pair.name) is None:
+                    continue
+                hooks.append(
+                    pair.module.register_forward_hook(
+                        _make_pass2_hook(pair.name, m_dim, n_dim, k_sketch)
+                    )
+                )
+            try:
+                _run_loi_calib_pass(model, calib_batches_fn)
+            finally:
+                for h in hooks:
+                    h.remove()
+                hooks.clear()
+                model.zero_grad(set_to_none=True)
+
+        with torch.no_grad():
+            for pair, (m_dim, n_dim, r_eff, k_sketch, s) in zip(pairs, specs):
+                q_cpu = q_map.pop(pair.name, None)
+                b_cpu = b_accum.pop(pair.name, None)
+                if q_cpu is None:
+                    skipped_layers += 1
+                    continue
+                if b_cpu is None:
+                    if is_dist:
+                        b_cpu = torch.zeros((k_sketch, n_dim), dtype=torch.float32)
+                    else:
+                        del q_cpu
+                        skipped_layers += 1
+                        continue
+                else:
+                    if hit_counts_p2[pair.name] > 1:
+                        b_cpu.div_(float(hit_counts_p2[pair.name]))
+
+                if is_dist:
+                    _ddp_all_reduce_avg(b_cpu)
+
+                b_norm = float(b_cpu.norm().item())
+                if b_norm <= 1e-12 or not math.isfinite(b_norm):
+                    del q_cpu, b_cpu
+                    skipped_layers += 1
+                    continue
+
+                U_out: Optional[torch.Tensor] = None
+                Vh_out: Optional[torch.Tensor] = None
+                if is_rank0 or not ddp_broadcast:
+                    q_dev = q_cpu.to(device=pair.param_b.device, dtype=torch.float32)
+                    b_dev = b_cpu.to(device=pair.param_b.device, dtype=torch.float32)
+                    u_b, s_vals, vh_full = torch.linalg.svd(b_dev, full_matrices=False)
+                    u_full = q_dev @ u_b
+                    k_req = min(2 * r_eff, min(m_dim, n_dim), s_vals.shape[0])
+                    U_out, _S, Vh_out = svd_canonical_sign(
+                        u_full[:, :k_req], s_vals[:k_req], vh_full[:k_req, :]
+                    )
+                    del q_dev, b_dev, u_b, s_vals, vh_full, u_full
+
+                did_compensate, did_zero_offset = _apply_loi_svd_to_pair(
+                    pair,
+                    U_out,
+                    Vh_out,
+                    r_eff=r_eff,
+                    lora_scale=s,
+                    scale_factor=scale_factor,
+                    compensate_base=compensate_base,
+                    zero_offset=zero_offset,
+                    ddp_broadcast=ddp_broadcast,
+                    is_dist=is_dist,
+                    is_rank0=is_rank0,
+                )
+                layers_initialized += 1
+                if did_compensate:
+                    compensated_layers += 1
+                if did_zero_offset:
+                    zero_offset_layers += 1
+                del q_cpu, b_cpu, U_out, Vh_out
+
+        q_map.clear()
+        b_accum.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        return {
+            "layers_initialized": layers_initialized,
+            "compensated_layers": compensated_layers,
+            "zero_offset_layers": zero_offset_layers,
+            "skipped_layers": skipped_layers,
+            "low_ram": True,
+        }
+
     grad_accum: dict[str, torch.Tensor] = {}
     hit_counts: dict[str, int] = {pair.name: 0 for pair in pairs}
-    hooks: list[torch.utils.hooks.RemovableHandle] = []
+    hooks = []
 
     def _make_forward_hook(layer_name: str, out_dim: int, in_dim: int):
         def _accumulate(grad_out: torch.Tensor, x_bwd: torch.Tensor) -> None:
@@ -2771,19 +3192,7 @@ def apply_riemann_loi(
                     grad_accum[layer_name].add_(g_cpu)
                 hit_counts[layer_name] += 1
 
-        def _fwd_hook(_mod: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
-            if not inputs or not isinstance(inputs[0], torch.Tensor):
-                return None
-            if isinstance(output, tuple):
-                if not output or not isinstance(output[0], torch.Tensor) or not output[0].requires_grad:
-                    return None
-                wrapped = _LOICaptureFn.apply(output[0], inputs[0].detach(), _accumulate)
-                return (wrapped, *output[1:])
-            if not isinstance(output, torch.Tensor) or not output.requires_grad:
-                return None
-            return _LOICaptureFn.apply(output, inputs[0].detach(), _accumulate)
-
-        return _fwd_hook
+        return _wrap_capture_hook(_accumulate)
 
     for pair in pairs:
         if pair.module is None:
@@ -2793,46 +3202,16 @@ def apply_riemann_loi(
         hooks.append(pair.module.register_forward_hook(_make_forward_hook(pair.name, m_dim, n_dim)))
 
     try:
-        model.zero_grad(set_to_none=True)
-        sig = inspect.signature(calib_batches_fn)
-        pos_params = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        result = calib_batches_fn(model) if len(pos_params) >= 1 else calib_batches_fn()
-        if isinstance(result, torch.Tensor):
-            result.backward()
-        elif result is not None and not isinstance(result, (int, float, str, bytes, dict)):
-            for item in result:
-                if isinstance(item, torch.Tensor):
-                    item.backward()
+        _run_loi_calib_pass(model, calib_batches_fn)
     finally:
         for h in hooks:
             h.remove()
         model.zero_grad(set_to_none=True)
 
-    is_dist = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
-    is_rank0 = (not is_dist) or (dist.get_rank() == 0)
-
-    layers_initialized = 0
-    compensated_layers = 0
-    zero_offset_layers = 0
-    skipped_layers = 0
-
     with torch.no_grad():
         for idx, pair in enumerate(pairs):
-            p_a = pair.param_a
+            m_dim, n_dim, r_eff, _k_sketch, s = _pair_spec(pair)
             p_b = pair.param_b
-            m_dim, r_full = p_b.shape
-            n_dim = p_a.shape[1]
-            r_target = min(rank if rank is not None else r_full, r_full)
-            r_eff = min(r_target, m_dim, n_dim)
-
-            # Resolve PEFT scale: prefer explicit module scaling; fall back to alpha / rank.
-            s = pair.scale
-            if alpha is not None and pair.module is not None and not hasattr(pair.module, "scaling"):
-                s = float(alpha) / float(r_target)
 
             G_cpu = grad_accum.pop(pair.name, None)
             if G_cpu is None:
@@ -2847,6 +3226,9 @@ def apply_riemann_loi(
                 G = G_cpu.to(device=p_b.device, dtype=torch.float32)
                 del G_cpu
 
+            if loss_scale != 1.0:
+                G.div_(float(loss_scale))
+
             if is_dist:
                 _ddp_all_reduce_avg(G)
 
@@ -2856,15 +3238,13 @@ def apply_riemann_loi(
                 skipped_layers += 1
                 continue
 
-            can_compensate = compensate_base and _is_unquantized_dense_linear(pair.base_layer)
-            did_compensate = False
-            did_zero_offset = False
-
+            U_out = None
+            Vh_out = None
             if is_rank0 or not ddp_broadcast:
                 gen = torch.Generator(device=G.device)
                 gen.manual_seed(int(seed) + idx * 1009)
                 k_req = min(2 * r_eff, min(m_dim, n_dim))
-                U, _S, Vh = _top_k_svd(
+                U_out, _S, Vh_out = _top_k_svd(
                     G,
                     k_req,
                     use_randomized=use_randomized_svd,
@@ -2873,63 +3253,26 @@ def apply_riemann_loi(
                     generator=gen,
                 )
 
-                if zero_offset:
-                    V_1 = Vh[:r_eff, :].T  # (n, r_eff)
-                    factor = math.sqrt(scale_factor / s)
-                    p_b.data.zero_()
-                    p_a.data.zero_()
-                    p_a.data[:r_eff, :].copy_((V_1.T * factor).to(device=p_a.device, dtype=p_a.dtype))
-                    did_zero_offset = True
-                else:
-                    U_1 = U[:, :r_eff]  # (m, r_eff)
-                    if Vh.shape[0] >= 2 * r_eff:
-                        # Exact Theorem 5.1 disjoint top-2r subspace pairing.
-                        V_2 = Vh[r_eff : 2 * r_eff, :].T
-                    else:
-                        # Small-matrix fallback when min(m, n) < 2r: use all disjoint vectors
-                        # beyond r first, then pad cleanly from the remaining top vectors.
-                        tail = Vh[r_eff:, :].T
-                        need = r_eff - tail.shape[1]
-                        V_2 = torch.cat([tail, Vh[:need, :].T], dim=1)
-
-                    sigma_init = torch.full((r_eff,), float(scale_factor), device=G.device, dtype=G.dtype)
-                    _write_balanced_factors(p_a, p_b, U_1, sigma_init, V_2, s)
-
-                    if can_compensate and pair.base_layer is not None:
-                        delta_w = s * (
-                            p_b.detach().to(dtype=torch.float32) @ p_a.detach().to(dtype=torch.float32)
-                        )
-                        w_base = pair.base_layer.weight
-                        w_new = (
-                            w_base.detach().to(dtype=torch.float32)
-                            - delta_w.to(device=w_base.device)
-                        ).to(dtype=w_base.dtype)
-                        w_base.data.copy_(w_new)
-                        did_compensate = True
-                    elif compensate_base and not can_compensate:
-                        warnings.warn(
-                            f"apply_riemann_loi: base layer {pair.name!r} is quantized or non-dense; "
-                            "skipping base weight compensation (set zero_offset=True for exact "
-                            "zero perturbation on quantized bases).",
-                            UserWarning,
-                            stacklevel=2,
-                        )
-            else:
-                did_zero_offset = zero_offset
-                did_compensate = (not zero_offset) and can_compensate
-
-            if ddp_broadcast and is_dist:
-                _ddp_broadcast_tensor(p_a, src=0)
-                _ddp_broadcast_tensor(p_b, src=0)
-                if did_compensate and pair.base_layer is not None:
-                    _ddp_broadcast_tensor(pair.base_layer.weight, src=0)
+            did_compensate, did_zero_offset = _apply_loi_svd_to_pair(
+                pair,
+                U_out,
+                Vh_out,
+                r_eff=r_eff,
+                lora_scale=s,
+                scale_factor=scale_factor,
+                compensate_base=compensate_base,
+                zero_offset=zero_offset,
+                ddp_broadcast=ddp_broadcast,
+                is_dist=is_dist,
+                is_rank0=is_rank0,
+            )
 
             layers_initialized += 1
             if did_compensate:
                 compensated_layers += 1
             if did_zero_offset:
                 zero_offset_layers += 1
-            del G
+            del G, U_out, Vh_out
 
     grad_accum.clear()
     if torch.cuda.is_available():
@@ -2940,4 +3283,5 @@ def apply_riemann_loi(
         "compensated_layers": compensated_layers,
         "zero_offset_layers": zero_offset_layers,
         "skipped_layers": skipped_layers,
+        "low_ram": False,
     }

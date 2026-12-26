@@ -69,7 +69,7 @@ def export_checkpoint(model, dest, stem, cfg, dtype, step, *, runtime=None):
     if cfg.is_lora and hasattr(model, "_lycoris_config"):
         from ..training.lycoris import lycoris_state_dict
 
-        state = {k: v.detach().to("cpu", torch.float32 if k.endswith((".alpha", ".dora_scale")) else dtype).contiguous()
+        state = {k: v.detach().cpu().to(torch.float32 if k.endswith((".alpha", ".dora_scale")) else dtype).contiguous()
                  for k, v in lycoris_state_dict(model).items()}
         metadata["adapter_config"] = json.dumps(model._lycoris_config)
         metadata["adapter_format"] = "lycoris_lora_native"
@@ -80,7 +80,7 @@ def export_checkpoint(model, dest, stem, cfg, dtype, step, *, runtime=None):
 
         state = get_peft_model_state_dict(model)
         state = {
-            "diffusion_model." + k: v.detach().to("cpu", dtype).contiguous()
+            "diffusion_model." + k: v.detach().cpu().to(dtype).contiguous()
             for k, v in state.items()
         }
         adapter_cfg = model.peft_config["default"]
@@ -131,7 +131,7 @@ def export_checkpoint(model, dest, stem, cfg, dtype, step, *, runtime=None):
             from ..training.quant import dequantize_state_dict
 
             state = dequantize_state_dict(state, dtype, device="cpu")
-        state = {k: v.detach().to("cpu", dtype).contiguous() for k, v in state.items()}
+        state = {k: v.detach().cpu().to(dtype).contiguous() for k, v in state.items()}
         state.update(keep_fp32)
         config = asdict(model.params)
         if family == 'moss_image':

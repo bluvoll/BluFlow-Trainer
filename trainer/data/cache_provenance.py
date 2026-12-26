@@ -8,6 +8,8 @@ import tempfile
 import time
 import warnings
 
+from ..modeling.stream_load import release_file_page_cache
+
 _WINDOWS = os.name == 'nt'
 
 
@@ -16,6 +18,7 @@ def file_sha256(path):
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(4 * 1024 * 1024), b''):
             h.update(chunk)
+    release_file_page_cache(path)
     return h.hexdigest()
 
 

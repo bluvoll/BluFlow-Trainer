@@ -241,6 +241,7 @@ class GradientAligner:
 
         # Active step state (populated between begin_* and finish_*; always cleared on finish/abort).
         self._active_phase: Optional[str] = None
+        self._active_model: Optional[nn.Module] = None
         self._all_trainable: list[nn.Parameter] = []
         self._selected: list[nn.Parameter] = []
         self._non_selected: list[nn.Parameter] = []
@@ -253,6 +254,9 @@ class GradientAligner:
         self._nexus_u_sum: dict[nn.Parameter, torch.Tensor] = {}
         self._non_selected_grad_sum: dict[nn.Parameter, torch.Tensor] = {}
         self._inner_step_count: int = 0
+        # Non-finite gradient diagnostics (preserved across finish_* until next begin_*/abort/_clear_state).
+        self.had_nonfinite: bool = False
+        self.last_nonfinite_names: list[str] = []
         # Backward-overlapped async DDP gradient sync state
         self._grads_already_synced: bool = False
         self._overlap_active: bool = False
@@ -564,7 +568,7 @@ class GradientAligner:
                 norms = torch._foreach_norm(grads, 2.0)
                 sq_sum += float(torch.stack(norms).square().sum().item())
             else:
-                norms = torch._foreach_norm(grads, 2.0)
+                norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
                 sq_sum += float(torch.stack(norms).to(dtype=torch.float64).square().sum().item())
 
         if _is_distributed():
@@ -575,6 +579,8 @@ class GradientAligner:
                 sq_t.div_(float(dist.get_world_size()))
             sq_sum = float(sq_t.item())
 
+        if not math.isfinite(sq_sum):
+            return sq_sum
         return math.sqrt(max(0.0, sq_sum))
 
     @torch.no_grad()
@@ -600,8 +606,24 @@ class GradientAligner:
             for dsts, srcs in by_dt.values():
                 torch._foreach_copy_(dsts, srcs)
 
-    def _clear_state(self) -> None:
+    def _record_nonfinite(self, model: Optional[nn.Module]) -> list[str]:
+        from .step_safety import nonfinite_names
+
+        bad = (
+            nonfinite_names(_unwrap_model(model).named_parameters())
+            if model is not None
+            else []
+        )
+        if not self.had_nonfinite:
+            self.had_nonfinite = True
+            self.last_nonfinite_names = bad
+        elif not self.last_nonfinite_names and bad:
+            self.last_nonfinite_names = bad
+        return bad
+
+    def _clear_state(self, *, reset_nonfinite: bool = True) -> None:
         self._active_phase = None
+        self._active_model = None
         self._all_trainable = []
         self._selected = []
         self._non_selected = []
@@ -613,6 +635,9 @@ class GradientAligner:
         self._non_selected_grad_sum.clear()
         self._inner_step_count = 0
         self._grads_already_synced = False
+        if reset_nonfinite:
+            self.had_nonfinite = False
+            self.last_nonfinite_names = []
 
     @torch.no_grad()
     def abort(self, model: Optional[nn.Module] = None) -> None:
@@ -620,7 +645,7 @@ class GradientAligner:
         try:
             self._restore_original_params()
         finally:
-            self._clear_state()
+            self._clear_state(reset_nonfinite=True)
 
     # ------------------------------------------------------------------
     # T³ (First-Order Training-Time Testing)
@@ -649,22 +674,29 @@ class GradientAligner:
         selected_ids = {id(p) for p in selected}
         non_selected = [p for p in all_trainable if id(p) not in selected_ids]
 
+        self.had_nonfinite = False
+        self.last_nonfinite_names = []
+
         if not self._consume_synced_flag() and self._should_sync_grads(m):
             self._sync_grads_ddp(all_trainable)
 
         g_norm = self.global_grad_norm(selected)
+        is_finite = math.isfinite(g_norm)
+        if not is_finite:
+            self._record_nonfinite(m)
 
         orig_params: dict[nn.Parameter, torch.Tensor] = {}
         support_grads: dict[nn.Parameter, torch.Tensor] = {}
-        for p in all_trainable:
-            if p.grad is not None:
-                support_grads[p] = p.grad.detach().to(dtype=_work_dtype(p)).clone()
+        if is_finite:
+            for p in all_trainable:
+                if p.grad is not None:
+                    support_grads[p] = p.grad.detach().to(dtype=_work_dtype(p)).clone()
 
         for p in selected:
             orig_params[p] = p.detach().clone()
 
         shifted = False
-        if g_norm > self.eps and self.eta > 0.0:
+        if is_finite and g_norm > self.eps and self.eta > 0.0:
             scale = self.eta / g_norm
             for p in selected:
                 ga = support_grads.get(p)
@@ -679,6 +711,7 @@ class GradientAligner:
             p.grad = None
 
         self._active_phase = "t3"
+        self._active_model = m
         self._all_trainable = all_trainable
         self._selected = selected
         self._non_selected = non_selected
@@ -691,6 +724,7 @@ class GradientAligner:
             "grad_norm_support": g_norm,
             "shifted": shifted,
             "shifted_params": len(selected),
+            "had_nonfinite": self.had_nonfinite,
         }
 
     # Convenient alias
@@ -713,52 +747,67 @@ class GradientAligner:
                 self._sync_grads_ddp(self._all_trainable)
 
             q_norm = self.global_grad_norm(self._selected)
+            if not math.isfinite(q_norm):
+                self._record_nonfinite(m)
 
-            # Diagnostic inner product / cosine similarity between g_A and g_Q over selected P.
-            dot = 0.0
-            for p in self._selected:
-                ga = self._support_grads.get(p)
-                if ga is not None and p.grad is not None:
-                    dot += float(
-                        torch.sum(
-                            ga.to(dtype=torch.float64) * p.grad.detach().to(dtype=torch.float64)
-                        ).item()
-                    )
-            if _is_distributed():
-                comm_dev = _collective_device(self._selected)
-                dot_t = torch.tensor(dot, device=comm_dev, dtype=torch.float64)
-                dist.all_reduce(dot_t, op=dist.ReduceOp.SUM)
-                if self.distributed_mode == "ddp":
-                    dot_t.div_(float(dist.get_world_size()))
-                dot = float(dot_t.item())
+            if self.had_nonfinite:
+                for p in self._all_trainable:
+                    p.grad = None
+                info = {
+                    "mode": "t3",
+                    "grad_norm_support": self._support_norm,
+                    "grad_norm_query": q_norm,
+                    "grad_dot": 0.0,
+                    "grad_cosine": 0.0,
+                    "had_nonfinite": True,
+                }
+            else:
+                # Diagnostic inner product / cosine similarity between g_A and g_Q over selected P.
+                dot = 0.0
+                for p in self._selected:
+                    ga = self._support_grads.get(p)
+                    if ga is not None and p.grad is not None:
+                        dot += float(
+                            torch.sum(
+                                ga.to(dtype=torch.float64) * p.grad.detach().to(dtype=torch.float64)
+                            ).item()
+                        )
+                if _is_distributed():
+                    comm_dev = _collective_device(self._selected)
+                    dot_t = torch.tensor(dot, device=comm_dev, dtype=torch.float64)
+                    dist.all_reduce(dot_t, op=dist.ReduceOp.SUM)
+                    if self.distributed_mode == "ddp":
+                        dot_t.div_(float(dist.get_world_size()))
+                    dot = float(dot_t.item())
 
-            denom = self._support_norm * q_norm
-            cosine = (dot / denom) if denom > self.eps else 0.0
+                denom = self._support_norm * q_norm
+                cosine = (dot / denom) if denom > self.eps else 0.0
 
-            for p in self._all_trainable:
-                wdtype = _work_dtype(p)
-                ga = self._support_grads.get(p)
-                gq = p.grad.detach().to(dtype=wdtype) if p.grad is not None else None
-                if ga is not None and gq is not None:
-                    merged = 0.5 * (ga + gq)
-                elif ga is not None:
-                    merged = 0.5 * ga
-                elif gq is not None:
-                    merged = 0.5 * gq
-                else:
-                    continue
-                p.grad = merged.to(device=p.device, dtype=p.dtype)
+                for p in self._all_trainable:
+                    wdtype = _work_dtype(p)
+                    ga = self._support_grads.get(p)
+                    gq = p.grad.detach().to(dtype=wdtype) if p.grad is not None else None
+                    if ga is not None and gq is not None:
+                        merged = 0.5 * (ga + gq)
+                    elif ga is not None:
+                        merged = 0.5 * ga
+                    elif gq is not None:
+                        merged = 0.5 * gq
+                    else:
+                        continue
+                    p.grad = merged.to(device=p.device, dtype=p.dtype)
 
-            info = {
-                "mode": "t3",
-                "grad_norm_support": self._support_norm,
-                "grad_norm_query": q_norm,
-                "grad_dot": dot,
-                "grad_cosine": cosine,
-            }
+                info = {
+                    "mode": "t3",
+                    "grad_norm_support": self._support_norm,
+                    "grad_norm_query": q_norm,
+                    "grad_dot": dot,
+                    "grad_cosine": cosine,
+                    "had_nonfinite": False,
+                }
         finally:
             self._restore_original_params()
-            self._clear_state()
+            self._clear_state(reset_nonfinite=False)
         return info
 
     # Convenient alias
@@ -795,7 +844,11 @@ class GradientAligner:
             else:
                 orig_params[p] = p.detach().clone()
 
+        self.had_nonfinite = False
+        self.last_nonfinite_names = []
+
         self._active_phase = "nexus"
+        self._active_model = m
         self._all_trainable = all_trainable
         self._selected = selected
         self._non_selected = non_selected
@@ -832,8 +885,11 @@ class GradientAligner:
         )
 
         g_norm = self.global_grad_norm(self._selected)
+        is_finite = math.isfinite(g_norm)
+        if not is_finite:
+            self._record_nonfinite(m)
         need_shift = (self._inner_step_count + 1) < self.inner_steps
-        if g_norm > self.eps and self.eta > 0.0:
+        if is_finite and not self.had_nonfinite and g_norm > self.eps and self.eta > 0.0:
             inv_norm = 1.0 / g_norm
             gamma = self.eta
             inv_norm_cache: dict[torch.device, torch.Tensor] = {}
@@ -842,7 +898,14 @@ class GradientAligner:
                     continue
                 is_sdnq = _is_sdnq_tensor(p)
                 wdtype = _work_dtype(p)
-                acc_dtype = p.dtype if (is_sdnq or (p.dtype == torch.bfloat16 and p.numel() >= 65536)) else wdtype
+                acc_dtype = (
+                    p.dtype
+                    if (
+                        (is_sdnq and p.dtype != torch.float16)
+                        or (p.dtype == torch.bfloat16 and p.numel() >= 65536)
+                    )
+                    else wdtype
+                )
                 first_step = p not in self._nexus_u_sum
 
                 if p in self._orig_sdnq_raw:
@@ -904,13 +967,14 @@ class GradientAligner:
                     p_shifted = _dequant_work(self._orig_params[p], wdtype) - gamma * u_total
                     _write_trial_param(p, p_shifted)
 
-        for p in self._non_selected:
-            if p.grad is not None:
-                g_work = p.grad.detach().to(dtype=_work_dtype(p))
-                if p not in self._non_selected_grad_sum:
-                    self._non_selected_grad_sum[p] = g_work.clone()
-                else:
-                    self._non_selected_grad_sum[p].add_(g_work)
+        if is_finite and not self.had_nonfinite:
+            for p in self._non_selected:
+                if p.grad is not None:
+                    g_work = p.grad.detach().to(dtype=_work_dtype(p))
+                    if p not in self._non_selected_grad_sum:
+                        self._non_selected_grad_sum[p] = g_work.clone()
+                    else:
+                        self._non_selected_grad_sum[p].add_(g_work)
 
         for p in self._all_trainable:
             p.grad = None
@@ -920,6 +984,7 @@ class GradientAligner:
             "mode": "nexus",
             "inner_step": self._inner_step_count,
             "grad_norm": g_norm,
+            "had_nonfinite": self.had_nonfinite,
         }
 
     @torch.no_grad()
@@ -929,41 +994,59 @@ class GradientAligner:
         """
         if self._active_phase != "nexus":
             raise RuntimeError("finish_nexus() called without an active begin_nexus() phase")
+        m = model if model is not None else (
+            self._active_model if self._active_model is not None else self.model
+        )
         try:
             self._restore_original_params()
             k_steps = self._inner_step_count
-            gamma = self.eta
-            inv_k = (1.0 / float(k_steps)) if k_steps > 0 else 0.0
+            if self.had_nonfinite:
+                for p in self._all_trainable:
+                    p.grad = None
+                info = {
+                    "mode": "nexus",
+                    "inner_steps": k_steps,
+                    "pseudo_grad_norm": float("nan"),
+                    "had_nonfinite": True,
+                }
+            else:
+                gamma = self.eta
+                inv_k = (1.0 / float(k_steps)) if k_steps > 0 else 0.0
 
-            inplace_by_dt: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
-            for p in self._selected:
-                u_sum = self._nexus_u_sum.pop(p, None)
-                if k_steps > 0 and gamma > 0.0 and u_sum is not None:
-                    if u_sum.dtype == p.dtype and u_sum.device == p.device:
-                        inplace_by_dt.setdefault((p.device, p.dtype), []).append(u_sum)
-                        p.grad = u_sum
+                inplace_by_dt: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+                for p in self._selected:
+                    u_sum = self._nexus_u_sum.pop(p, None)
+                    if k_steps > 0 and gamma > 0.0 and u_sum is not None:
+                        if u_sum.dtype == p.dtype and u_sum.device == p.device:
+                            inplace_by_dt.setdefault((p.device, p.dtype), []).append(u_sum)
+                            p.grad = u_sum
+                        else:
+                            pseudo = u_sum.to(dtype=_work_dtype(p)) * inv_k
+                            p.grad = pseudo.to(device=p.device, dtype=p.dtype)
                     else:
-                        pseudo = u_sum.to(dtype=_work_dtype(p)) * inv_k
-                        p.grad = pseudo.to(device=p.device, dtype=p.dtype)
-                else:
-                    p.grad = torch.zeros(p.shape, device=p.device, dtype=p.dtype)
-            for tensors in inplace_by_dt.values():
-                torch._foreach_mul_(tensors, inv_k)
+                        p.grad = torch.zeros(p.shape, device=p.device, dtype=p.dtype)
+                for tensors in inplace_by_dt.values():
+                    torch._foreach_mul_(tensors, inv_k)
 
-            for p in self._non_selected:
-                g_sum = self._non_selected_grad_sum.get(p)
-                if g_sum is not None and k_steps > 0:
-                    p.grad = (g_sum / float(k_steps)).to(device=p.device, dtype=p.dtype)
+                for p in self._non_selected:
+                    g_sum = self._non_selected_grad_sum.get(p)
+                    if g_sum is not None and k_steps > 0:
+                        p.grad = (g_sum / float(k_steps)).to(device=p.device, dtype=p.dtype)
 
-            pseudo_norm = self.global_grad_norm(self._selected)
-            info = {
-                "mode": "nexus",
-                "inner_steps": k_steps,
-                "pseudo_grad_norm": pseudo_norm,
-            }
+                pseudo_norm = self.global_grad_norm(self._selected)
+                if not math.isfinite(pseudo_norm):
+                    self._record_nonfinite(m)
+                    for p in self._all_trainable:
+                        p.grad = None
+                info = {
+                    "mode": "nexus",
+                    "inner_steps": k_steps,
+                    "pseudo_grad_norm": pseudo_norm,
+                    "had_nonfinite": self.had_nonfinite,
+                }
         finally:
             self._restore_original_params()
-            self._clear_state()
+            self._clear_state(reset_nonfinite=False)
         return info
 
     # ------------------------------------------------------------------

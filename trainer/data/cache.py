@@ -164,6 +164,21 @@ def image_to_tensor(img: Image.Image) -> torch.Tensor:
     return x.unsqueeze(0).unsqueeze(2)
 
 
+def supports_cuda_bf16(device: torch.device | str) -> bool:
+    """Return True iff ``device`` is a CUDA GPU with native BF16 support (SM >= 8.0)."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    try:
+        if not torch.cuda.is_bf16_supported():
+            return False
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        major, _minor = torch.cuda.get_device_capability(idx)
+        return major >= 8
+    except Exception:
+        return False
+
+
 class LatentCacher:
     """Encode VAE posterior means for Mage-VAE, FLUX.2, or Anima Wan2.1/Qwen-Image."""
 
@@ -171,7 +186,7 @@ class LatentCacher:
         self,
         vae,
         device: torch.device | str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype | None = None,
         flux2_vae: bool = False,
         provenance: dict | None = None,
         cache_validation: str = "warn",
@@ -194,7 +209,15 @@ class LatentCacher:
             raise ValueError("Cannot combine flux2_vae with Anima Wan2.1 VAE")
         self.vae = vae.to(device).eval()
         self.device = torch.device(device)
-        self.dtype = dtype
+        self.dtype = (
+            dtype
+            if dtype is not None
+            else (
+                torch.bfloat16
+                if (not flux2_vae and not is_anima and supports_cuda_bf16(device))
+                else torch.float32
+            )
+        )
         self.flux2_vae = flux2_vae
         self.is_anima = is_anima
         self.model_family = "anima" if is_anima else model_family

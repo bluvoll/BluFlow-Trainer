@@ -581,6 +581,15 @@ SPEC: dict[str, Spec] = {
         "bfloat16 on Ada/Ampere. float32 is for debugging only.",
         lambda: F.ChoiceEditor(["bfloat16", "float16", "float32"]),
     ),
+    "train.save_dtype": _spec(
+        "Export precision",
+        "Dtype written to exported .safetensors checkpoints / LoRAs (converted on CPU at save time). "
+        "Leave on auto to match train.dtype, or set bfloat16 on FP16/Turing runs to emit standard BF16 LoRAs.",
+        lambda: F.ChoiceEditor(
+            ["auto (match train.dtype)", "bfloat16", "float16", "float32"],
+            [None, "bfloat16", "float16", "float32"],
+        ),
+    ),
     "train.compressed_adaln_dtype": _spec(
         "Compressed AdaLN precision",
         "Only compressed Mage-Flow: precision of the shared projection and per-block heads. "
@@ -1797,6 +1806,7 @@ LAYOUT: list[tuple[str, list[tuple[str, list[str]]]]] = [
                     "train.activation_offload_prefetch",
                     "train.nonfinite_patience",
                     "train.dtype",
+                    "train.save_dtype",
                     "train.compressed_adaln_dtype",
                     "train.gradient_checkpointing",
                     "train.pack_resolutions",

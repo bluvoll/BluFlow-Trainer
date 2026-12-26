@@ -42,7 +42,6 @@ dependencies = [
     "toml",
     "einops",
     "loguru",
-    "openvino>=2026.3.0",
     # torch.compile's inductor backend shells out to a C++ compiler and imports setuptools to do
     # it. Without this, `train.compile` dies at the first step with a bare
     # "ModuleNotFoundError: No module named 'setuptools'" from inside InductorError.
@@ -54,6 +53,7 @@ convrot = ["comfy-kitchen==0.2.37"]
 perceptual = ["lpips==0.1.4"]
 # Cosine optimal-transport noise pairing (models/trainer.py:39). CPU fallback is scipy.
 ot = ["scipy"]
+cpu-sdnq = ["openvino>=2026.3.0"]
 gui = [
     "pyside6>=6.11.1",
 ]
@@ -77,4 +77,13 @@ build-backend = "setuptools.build_meta"
 include = ["trainer*"]
 
 [tool.setuptools.package-data]
-trainer = ["modeling/LICENSE.*", "modeling/modules/LICENSE.*", "modeling/assets/*.json", "modeling/assets/qwen3vl4b/*", "modeling/assets/moss_image/*", "gui/LICENSE.*"]
+trainer = [
+    "modeling/LICENSE.*",
+    "modeling/modules/LICENSE.*",
+    "modeling/assets/*.json",
+    "modeling/assets/qwen3vl4b/*",
+    "modeling/assets/moss_image/*",
+    "modeling/assets/anima/*",
+    "modeling/assets/anima/*/*",
+    "gui/LICENSE.*",
+]

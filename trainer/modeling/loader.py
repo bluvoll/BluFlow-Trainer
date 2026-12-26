@@ -180,6 +180,7 @@ def load_components(
     model_family="auto",
     transformer_quant_factory=None,
     text_encoder_quant_factory=None,
+    text_encoder_dtype=None,
 ):
     path = Path(path)
     family = resolve_model_family(path, model_family, transformer_path=transformer_path)
@@ -200,6 +201,7 @@ def load_components(
             tokenizer_2_path=tokenizer_2_path,
             transformer_quant_factory=transformer_quant_factory,
             text_encoder_quant_factory=text_encoder_quant_factory,
+            text_encoder_dtype=text_encoder_dtype,
         )
         return MageFlowComponents(
             transformer=comp.transformer,
@@ -290,31 +292,50 @@ def load_components(
         set_modulation_dtype(transformer, getattr(torch, compressed_adaln_dtype))
         transformer.configure_execution()
     encoder = tokenizer = vae = None
+    te_dtype = text_encoder_dtype if text_encoder_dtype is not None else dtype
     encoder_source, tokenizer_source = text_sources(path, text_encoder_path, tokenizer_path)
     if family == 'moss_image':
         from .moss_loader import component_config, text_sources as moss_text_sources
         encoder_source, tokenizer_source = moss_text_sources(path, text_encoder_path, tokenizer_path)
     if load_text_encoder and family == 'moss_image':
-        from transformers import AutoModel
         if encoder_source.is_file():
             from .moss_text_loader import load_single_text_encoder
             te_kwargs = {"quant_factory": text_encoder_quant_factory} if text_encoder_quant_factory is not None else {}
             encoder = load_single_text_encoder(
                 encoder_source,
                 component_config(path, 'text_encoder'),
-                dtype,
+                te_dtype,
                 **te_kwargs,
             )
+        elif (
+            (text_encoder_quant_factory is not None or te_dtype == torch.float16 or dtype == torch.float16)
+            and encoder_source.is_dir()
+            and (
+                (encoder_source / "model.safetensors").is_file()
+                or (encoder_source / "model.safetensors.index.json").is_file()
+            )
+        ):
+            from .moss_text_loader import load_streaming_qwen35_dir
+            cfg_path = encoder_source / "config.json"
+            if not cfg_path.is_file():
+                cfg_path = component_config(path, 'text_encoder')
+            encoder = load_streaming_qwen35_dir(
+                encoder_source,
+                te_dtype,
+                config_source=cfg_path,
+                quant_factory=text_encoder_quant_factory,
+            )
         else:
-            encoder = AutoModel.from_pretrained(encoder_source, torch_dtype=dtype,
+            from transformers import AutoModel
+            encoder = AutoModel.from_pretrained(encoder_source, torch_dtype=te_dtype,
                                                attn_implementation='sdpa', local_files_only=True)
         encoder.requires_grad_(False).eval()
     if load_text_encoder and family != 'moss_image':
         from transformers import Qwen3VLForConditionalGeneration
 
-        encoder = (_load_single_text_encoder(encoder_source, dtype) if encoder_source.is_file()
+        encoder = (_load_single_text_encoder(encoder_source, te_dtype) if encoder_source.is_file()
                    else Qwen3VLForConditionalGeneration.from_pretrained(
-                       encoder_source, torch_dtype=dtype, attn_implementation="sdpa"))
+                       encoder_source, torch_dtype=te_dtype, attn_implementation="sdpa"))
         encoder.requires_grad_(False).eval()
     if load_tokenizers:
         from transformers import AutoTokenizer
@@ -323,15 +344,16 @@ def load_components(
             tokenizer_source, padding_side="right", local_files_only=True
         )
     if load_vae:
+        vae_dtype = torch.float32 if (family in ("flux3", "moss_image") or dtype == torch.float16) else dtype
         if flux2_vae or family in ("flux3", "moss_image"):
             from .flux2_vae_loader import load_flux2_vae
             source = Path(vae_path) if vae_path else path / "vae"
-            vae = load_flux2_vae(source, torch.float32 if family in ("flux3", "moss_image") else dtype)
+            vae = load_flux2_vae(source, vae_dtype)
         else:
             from .modules.mage_vae import MageVAE
             vae = MageVAE(str(vae_path or path / "vae/diffusion_pytorch_model.safetensors"), sample_posterior=False)
             del vae.decoder_model
-        vae.requires_grad_(False).eval().to(dtype=torch.float32 if family in ("flux3", "moss_image") else dtype)
+        vae.requires_grad_(False).eval().to(dtype=vae_dtype)
     return MageFlowComponents(transformer, encoder, vae, tokenizer, family)
 
 
@@ -345,6 +367,7 @@ def encode_prompts(
     embedding_only=False,
     run_llm_adapter=True,
     pad_to_512=False,
+    dtype=None,
 ):
     if components.model_family == 'anima':
         from .anima_loader import encode_prompts as encode_anima
@@ -355,13 +378,30 @@ def encode_prompts(
             max_length=max_length,
             run_llm_adapter=run_llm_adapter,
             pad_to_512=pad_to_512,
+            dtype=dtype,
         )
     if components.model_family == 'moss_image':
         from .moss_loader import encode_prompts as encode_moss
-        return encode_moss(components, prompts, device, max_length)
+        out_hidden, out_mask = encode_moss(components, prompts, device, max_length)
+        if dtype is not None and out_hidden.dtype != dtype:
+            out_hidden = out_hidden.to(dtype=dtype)
+        if not bool(torch.isfinite(out_hidden).all()):
+            raise FloatingPointError(
+                f"MOSS text encoder produced non-finite hidden states (dtype={out_hidden.dtype}); "
+                "FP16 overflow detected — load the text encoder in float32/bfloat16."
+            )
+        return out_hidden, out_mask
     if components.model_family == 'flux3':
         from .flux3_loader import encode_prompts as encode_flux3
-        return encode_flux3(components, prompts, device, max_length)
+        out_hidden, out_mask = encode_flux3(components, prompts, device, max_length)
+        if dtype is not None and out_hidden.dtype != dtype:
+            out_hidden = out_hidden.to(dtype=dtype)
+        if not bool(torch.isfinite(out_hidden).all()):
+            raise FloatingPointError(
+                f"Text encoder produced non-finite hidden states (dtype={out_hidden.dtype}); "
+                "FP16 overflow detected — load the text encoder in float32/bfloat16."
+            )
+        return out_hidden, out_mask
     tokens = components.tokenizer(
         [PROMPT_TEMPLATE_ENCODE.format(p) for p in prompts],
         padding=True,
@@ -372,4 +412,12 @@ def encode_prompts(
     ids, mask = tokens.input_ids.to(device), tokens.attention_mask.to(device)
     hidden = encode_text_hidden(components.text_encoder, ids, mask, embedding_only=embedding_only)
     offset = PROMPT_TEMPLATE_ENCODE_START_IDX
-    return hidden[:, offset:].contiguous(), mask[:, offset:].bool().contiguous()
+    out_hidden = hidden[:, offset:].contiguous()
+    if dtype is not None and out_hidden.dtype != dtype:
+        out_hidden = out_hidden.to(dtype=dtype)
+    if not bool(torch.isfinite(out_hidden).all()):
+        raise FloatingPointError(
+            f"Text encoder produced non-finite hidden states (dtype={out_hidden.dtype}); "
+            "FP16 overflow detected — load the text encoder in float32/bfloat16."
+        )
+    return out_hidden, mask[:, offset:].bool().contiguous()

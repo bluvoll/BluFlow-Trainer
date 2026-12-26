@@ -24,12 +24,14 @@ Kernels provided (all with exact PyTorch fallbacks on CPU / Windows / <SM89 / no
 Environment controls:
   - ``BLUFLOW_ANIMA_KERNELS=0`` (or ``BLUFLOW_SM89_KERNELS=0``): disable Triton kernels
     and force exact PyTorch fallbacks.
-  - ``BLUFLOW_ANIMA_KERNELS=1``: enable Triton kernels on any CUDA GPU with Triton.
+  - ``BLUFLOW_ANIMA_KERNELS=1``: enable Triton kernels on SM 8.0+ CUDA GPUs with Triton
+    (SM < 8.0 falls back to exact PyTorch implementations to respect Turing's 64 KB SMEM limit).
 """
 from __future__ import annotations
 
 import os
 from typing import Optional
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -83,26 +85,37 @@ def _next_pow2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
+_SM_CAP_CACHE: dict[int, tuple[int, int]] = {}
 _SM89_PLUS_CACHE: dict[int, bool] = {}
+_WARNED_SM_LT_80: set[int] = set()
+
+
+def _device_capability(device_index: int) -> tuple[int, int]:
+    cap = _SM_CAP_CACHE.get(device_index)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(device_index)
+        _SM_CAP_CACHE[device_index] = cap
+        _SM89_PLUS_CACHE[device_index] = cap >= (8, 9)
+    return cap
 
 
 def _is_sm89_plus(device_index: int) -> bool:
     cached = _SM89_PLUS_CACHE.get(device_index)
     if cached is None:
-        cached = torch.cuda.get_device_capability(device_index) >= (8, 9)
+        cached = _device_capability(device_index) >= (8, 9)
         _SM89_PLUS_CACHE[device_index] = cached
     return cached
 
 
 def warmup_anima_kernels_cache(device: torch.device) -> None:
-    """Populate SM89+ device capability cache outside ``torch.compile`` tracing."""
+    """Populate SM capability cache outside ``torch.compile`` tracing."""
     if device.type == "cuda":
         idx = device.index if device.index is not None else torch.cuda.current_device()
-        _is_sm89_plus(idx)
+        _device_capability(idx)
 
 
 def anima_kernels_enabled(device: torch.device) -> bool:
-    """Return True when SM89+ Triton kernels should be used for ``device``."""
+    """Return True when SM89+ (or forced SM80+) Triton kernels should be used for ``device``."""
     if not _HAS_TRITON or device.type != "cuda":
         return False
     from .custom_kernels import is_builtin_disabled
@@ -112,12 +125,24 @@ def anima_kernels_enabled(device: torch.device) -> bool:
     flag = os.environ.get("BLUFLOW_ANIMA_KERNELS", "").strip().lower()
     if flag in ("0", "false", "off", "no"):
         return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cap = _device_capability(idx)
     if flag in ("1", "true", "on", "yes"):
+        if cap < (8, 0):
+            if idx not in _WARNED_SM_LT_80:
+                _WARNED_SM_LT_80.add(idx)
+                warnings.warn(
+                    f"BLUFLOW_ANIMA_KERNELS=1 ignored on cuda:{idx} (SM {cap[0]}.{cap[1]} < 8.0): "
+                    "Anima Flash Cross-Attention Triton kernels require >= 96 KB shared memory "
+                    "(SM 8.0+); falling back to exact PyTorch implementations.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            return False
         return True
     sm89_flag = os.environ.get("BLUFLOW_SM89_KERNELS", "").strip().lower()
     if sm89_flag in ("0", "false", "off", "no"):
         return False
-    idx = device.index if device.index is not None else torch.cuda.current_device()
     return _is_sm89_plus(idx)
 
 
@@ -774,87 +799,88 @@ if _HAS_TRITON:
 
         delta = torch.empty((H, total_q), device=q3.device, dtype=torch.float32)
         PRE_BM = 64
-        wrap_triton(_flash_cross_attn_bwd_preprocess_kernel)[((total_q + PRE_BM - 1) // PRE_BM, H)](
-            o3, do3, delta,
-            o3.stride(0), o3.stride(1),
-            do3.stride(0), do3.stride(1),
-            total_q,
-            D=D, EVEN_D=EVEN_D, BLOCK_M=PRE_BM, BLOCK_D=BLOCK_D, num_warps=4,
-        )
-
-        if need_dq:
-            if is_fp32:
-                BM_Q, BN_Q, nw_q, ns_q = 32, 32, 4, 2
-            else:
-                BM_Q, BN_Q, nw_q, ns_q = 128, 64, 8, 2
-            wrap_triton(_flash_cross_attn_bwd_dq_kernel)[((mq + BM_Q - 1) // BM_Q, B * H)](
-                q3, k3, v3, do3, lse, delta, dq, cu_q, cu_kv,
-                q3.stride(0), q3.stride(1),
-                k3.stride(0), k3.stride(1),
-                v3.stride(0), v3.stride(1),
+        with torch.cuda.device(q3.device):
+            wrap_triton(_flash_cross_attn_bwd_preprocess_kernel)[((total_q + PRE_BM - 1) // PRE_BM, H)](
+                o3, do3, delta,
+                o3.stride(0), o3.stride(1),
                 do3.stride(0), do3.stride(1),
-                dq.stride(0), dq.stride(1),
-                total_q, fixed_lq, fixed_lkv,
-                float(scale), qk_scale,
-                H=H, D=D,
-                IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
-                IS_FP32=is_fp32, EVEN_D=EVEN_D,
-                BLOCK_M=BM_Q, BLOCK_N=BN_Q, BLOCK_D=BLOCK_D,
-                num_warps=nw_q, num_stages=ns_q,
+                total_q,
+                D=D, EVEN_D=EVEN_D, BLOCK_M=PRE_BM, BLOCK_D=BLOCK_D, num_warps=4,
             )
 
-        if need_dk or need_dv:
-            if is_fp32:
-                BM_KV, BN_KV, nw_kv, ns_kv = 32, 32, 4, 2
-            else:
-                BM_KV, BN_KV, nw_kv, ns_kv = 64, 128, 8, 2
-            n_kv_blocks = (mkv + BN_KV - 1) // BN_KV
-            dk_target = dk if need_dk else torch.empty_like(k3)
-            dv_target = dv if need_dv else torch.empty_like(v3)
+            if need_dq:
+                if is_fp32:
+                    BM_Q, BN_Q, nw_q, ns_q = 32, 32, 4, 2
+                else:
+                    BM_Q, BN_Q, nw_q, ns_q = 128, 64, 8, 2
+                wrap_triton(_flash_cross_attn_bwd_dq_kernel)[((mq + BM_Q - 1) // BM_Q, B * H)](
+                    q3, k3, v3, do3, lse, delta, dq, cu_q, cu_kv,
+                    q3.stride(0), q3.stride(1),
+                    k3.stride(0), k3.stride(1),
+                    v3.stride(0), v3.stride(1),
+                    do3.stride(0), do3.stride(1),
+                    dq.stride(0), dq.stride(1),
+                    total_q, fixed_lq, fixed_lkv,
+                    float(scale), qk_scale,
+                    H=H, D=D,
+                    IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
+                    IS_FP32=is_fp32, EVEN_D=EVEN_D,
+                    BLOCK_M=BM_Q, BLOCK_N=BN_Q, BLOCK_D=BLOCK_D,
+                    num_warps=nw_q, num_stages=ns_q,
+                )
 
-            if use_split_q:
-                num_splits = 4
-                p_dk = torch.empty((num_splits, total_kv, H, D), device=k3.device, dtype=torch.float32)
-                p_dv = torch.empty((num_splits, total_kv, H, D), device=v3.device, dtype=torch.float32)
-                wrap_triton(_flash_cross_attn_bwd_dkdv_kernel)[(n_kv_blocks, B * H, num_splits)](
-                    q3, k3, v3, do3, lse, delta, p_dk, p_dv, cu_q, cu_kv,
-                    q3.stride(0), q3.stride(1),
-                    k3.stride(0), k3.stride(1),
-                    v3.stride(0), v3.stride(1),
-                    do3.stride(0), do3.stride(1),
-                    p_dk.stride(0), p_dk.stride(1), p_dk.stride(2),
-                    p_dv.stride(0), p_dv.stride(1), p_dv.stride(2),
-                    total_q, fixed_lq, fixed_lkv,
-                    float(scale), qk_scale, num_splits,
-                    H=H, D=D,
-                    IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
-                    IS_FP32=is_fp32, EVEN_D=EVEN_D,
-                    BLOCK_M=BM_KV, BLOCK_N=BN_KV, BLOCK_D=BLOCK_D,
-                    num_warps=nw_kv, num_stages=ns_kv,
-                )
-                numel = total_kv * H * D
-                BLOCK_E = 1024
-                wrap_triton(_reduce_split_pair_kernel)[((numel + BLOCK_E - 1) // BLOCK_E,)](
-                    p_dk, p_dv, dk_target, dv_target,
-                    num_splits, numel, BLOCK_E=BLOCK_E, num_warps=4,
-                )
-            else:
-                wrap_triton(_flash_cross_attn_bwd_dkdv_kernel)[(n_kv_blocks, B * H, 1)](
-                    q3, k3, v3, do3, lse, delta, dk_target, dv_target, cu_q, cu_kv,
-                    q3.stride(0), q3.stride(1),
-                    k3.stride(0), k3.stride(1),
-                    v3.stride(0), v3.stride(1),
-                    do3.stride(0), do3.stride(1),
-                    0, dk_target.stride(0), dk_target.stride(1),
-                    0, dv_target.stride(0), dv_target.stride(1),
-                    total_q, fixed_lq, fixed_lkv,
-                    float(scale), qk_scale, 1,
-                    H=H, D=D,
-                    IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
-                    IS_FP32=is_fp32, EVEN_D=EVEN_D,
-                    BLOCK_M=BM_KV, BLOCK_N=BN_KV, BLOCK_D=BLOCK_D,
-                    num_warps=nw_kv, num_stages=ns_kv,
-                )
+            if need_dk or need_dv:
+                if is_fp32:
+                    BM_KV, BN_KV, nw_kv, ns_kv = 32, 32, 4, 2
+                else:
+                    BM_KV, BN_KV, nw_kv, ns_kv = 64, 128, 8, 2
+                n_kv_blocks = (mkv + BN_KV - 1) // BN_KV
+                dk_target = dk if need_dk else torch.empty_like(k3)
+                dv_target = dv if need_dv else torch.empty_like(v3)
+
+                if use_split_q:
+                    num_splits = 4
+                    p_dk = torch.empty((num_splits, total_kv, H, D), device=k3.device, dtype=torch.float32)
+                    p_dv = torch.empty((num_splits, total_kv, H, D), device=v3.device, dtype=torch.float32)
+                    wrap_triton(_flash_cross_attn_bwd_dkdv_kernel)[(n_kv_blocks, B * H, num_splits)](
+                        q3, k3, v3, do3, lse, delta, p_dk, p_dv, cu_q, cu_kv,
+                        q3.stride(0), q3.stride(1),
+                        k3.stride(0), k3.stride(1),
+                        v3.stride(0), v3.stride(1),
+                        do3.stride(0), do3.stride(1),
+                        p_dk.stride(0), p_dk.stride(1), p_dk.stride(2),
+                        p_dv.stride(0), p_dv.stride(1), p_dv.stride(2),
+                        total_q, fixed_lq, fixed_lkv,
+                        float(scale), qk_scale, num_splits,
+                        H=H, D=D,
+                        IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
+                        IS_FP32=is_fp32, EVEN_D=EVEN_D,
+                        BLOCK_M=BM_KV, BLOCK_N=BN_KV, BLOCK_D=BLOCK_D,
+                        num_warps=nw_kv, num_stages=ns_kv,
+                    )
+                    numel = total_kv * H * D
+                    BLOCK_E = 1024
+                    wrap_triton(_reduce_split_pair_kernel)[((numel + BLOCK_E - 1) // BLOCK_E,)](
+                        p_dk, p_dv, dk_target, dv_target,
+                        num_splits, numel, BLOCK_E=BLOCK_E, num_warps=4,
+                    )
+                else:
+                    wrap_triton(_flash_cross_attn_bwd_dkdv_kernel)[(n_kv_blocks, B * H, 1)](
+                        q3, k3, v3, do3, lse, delta, dk_target, dv_target, cu_q, cu_kv,
+                        q3.stride(0), q3.stride(1),
+                        k3.stride(0), k3.stride(1),
+                        v3.stride(0), v3.stride(1),
+                        do3.stride(0), do3.stride(1),
+                        0, dk_target.stride(0), dk_target.stride(1),
+                        0, dv_target.stride(0), dv_target.stride(1),
+                        total_q, fixed_lq, fixed_lkv,
+                        float(scale), qk_scale, 1,
+                        H=H, D=D,
+                        IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
+                        IS_FP32=is_fp32, EVEN_D=EVEN_D,
+                        BLOCK_M=BM_KV, BLOCK_N=BN_KV, BLOCK_D=BLOCK_D,
+                        num_warps=nw_kv, num_stages=ns_kv,
+                    )
 
         return (
             dq.view_as(q) if need_dq else dq,
@@ -915,22 +941,23 @@ if _HAS_TRITON:
         else:
             BM, BN, nw, ns = 128, 64, 8, 3
 
-        wrap_triton(_flash_cross_attn_fwd_kernel)[((mq + BM - 1) // BM, B * H)](
-            q3, k3, v3, out3, lse, cu_q, cu_kv, pad_t,
-            q3.stride(0), q3.stride(1),
-            k3.stride(0), k3.stride(1),
-            v3.stride(0), v3.stride(1),
-            out3.stride(0), out3.stride(1),
-            total_q, fixed_lq, fixed_lkv,
-            int(pad_count_scalar),
-            float(scale) * _LOG2E,
-            H=H, D=D,
-            IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
-            HAS_PAD_TENSOR=has_pad_tensor,
-            IS_FP32=is_fp32, EVEN_D=EVEN_D,
-            BLOCK_M=BM, BLOCK_N=BN, BLOCK_D=BLOCK_D,
-            num_warps=nw, num_stages=ns,
-        )
+        with torch.cuda.device(q3.device):
+            wrap_triton(_flash_cross_attn_fwd_kernel)[((mq + BM - 1) // BM, B * H)](
+                q3, k3, v3, out3, lse, cu_q, cu_kv, pad_t,
+                q3.stride(0), q3.stride(1),
+                k3.stride(0), k3.stride(1),
+                v3.stride(0), v3.stride(1),
+                out3.stride(0), out3.stride(1),
+                total_q, fixed_lq, fixed_lkv,
+                int(pad_count_scalar),
+                float(scale) * _LOG2E,
+                H=H, D=D,
+                IS_VARLEN_Q=is_varlen_q, IS_VARLEN_KV=is_varlen_kv,
+                HAS_PAD_TENSOR=has_pad_tensor,
+                IS_FP32=is_fp32, EVEN_D=EVEN_D,
+                BLOCK_M=BM, BLOCK_N=BN, BLOCK_D=BLOCK_D,
+                num_warps=nw, num_stages=ns,
+            )
         return out3.view_as(q), lse
 
     def _flash_cross_attn_setup_context(ctx, inputs, output):
@@ -1454,26 +1481,27 @@ if _HAS_TRITON:
         pdqw = torch.empty((num_ctas, D), device=q.device, dtype=torch.float32) if need_dqw else q3
         pdkw = torch.empty((num_ctas, D), device=k.device, dtype=torch.float32) if need_dkw else k3
 
-        wrap_triton(_qk_rmsnorm_rope3d_bwd_kernel)[(num_m_blocks, num_h_blocks)](
-            q3, k3, dqo3, dko3, c2, s2, qw, kw,
-            dq if need_dq else q3,
-            dk if need_dk else k3,
-            pdqw, pdkw,
-            q3.stride(0), q3.stride(1),
-            k3.stride(0), k3.stride(1),
-            dqo3.stride(0), dqo3.stride(1),
-            dko3.stride(0), dko3.stride(1),
-            c2.stride(0), s2.stride(0),
-            dq.stride(0) if need_dq else 0, dq.stride(1) if need_dq else 0,
-            dk.stride(0) if need_dk else 0, dk.stride(1) if need_dk else 0,
-            M, cos_seq_len, float(eps), rows_per_cta,
-            H=H, D=D, HALF_D=half_d,
-            HAS_COS_MOD=has_mod,
-            NEED_DQ=need_dq, NEED_DK=need_dk,
-            NEED_DQW=need_dqw, NEED_DKW=need_dkw,
-            BLOCK_H=BLOCK_H, BLOCK_HALF=BLOCK_HALF, EVEN_HALF=EVEN_HALF,
-            num_warps=4,
-        )
+        with torch.cuda.device(q3.device):
+            wrap_triton(_qk_rmsnorm_rope3d_bwd_kernel)[(num_m_blocks, num_h_blocks)](
+                q3, k3, dqo3, dko3, c2, s2, qw, kw,
+                dq if need_dq else q3,
+                dk if need_dk else k3,
+                pdqw, pdkw,
+                q3.stride(0), q3.stride(1),
+                k3.stride(0), k3.stride(1),
+                dqo3.stride(0), dqo3.stride(1),
+                dko3.stride(0), dko3.stride(1),
+                c2.stride(0), s2.stride(0),
+                dq.stride(0) if need_dq else 0, dq.stride(1) if need_dq else 0,
+                dk.stride(0) if need_dk else 0, dk.stride(1) if need_dk else 0,
+                M, cos_seq_len, float(eps), rows_per_cta,
+                H=H, D=D, HALF_D=half_d,
+                HAS_COS_MOD=has_mod,
+                NEED_DQ=need_dq, NEED_DK=need_dk,
+                NEED_DQW=need_dqw, NEED_DKW=need_dkw,
+                BLOCK_H=BLOCK_H, BLOCK_HALF=BLOCK_HALF, EVEN_HALF=EVEN_HALF,
+                num_warps=4,
+            )
 
         if need_dqw:
             dqw = pdqw.sum(dim=0).to(qw.dtype)
@@ -1511,19 +1539,20 @@ if _HAS_TRITON:
         BLOCK_HALF = max(16, _next_pow2(half_d))
         EVEN_HALF = half_d == BLOCK_HALF
         BLOCK_H = min(8, _next_pow2(H))
-        wrap_triton(_qk_rmsnorm_rope3d_fwd_kernel)[(M, (H + BLOCK_H - 1) // BLOCK_H)](
-            q3, k3, c2, s2, qw, kw, qo3, ko3,
-            q3.stride(0), q3.stride(1),
-            k3.stride(0), k3.stride(1),
-            c2.stride(0), s2.stride(0),
-            qo3.stride(0), qo3.stride(1),
-            ko3.stride(0), ko3.stride(1),
-            cos_seq_len, float(eps),
-            H=H, D=D, HALF_D=half_d,
-            HAS_COS_MOD=has_mod,
-            BLOCK_H=BLOCK_H, BLOCK_HALF=BLOCK_HALF, EVEN_HALF=EVEN_HALF,
-            num_warps=4,
-        )
+        with torch.cuda.device(q3.device):
+            wrap_triton(_qk_rmsnorm_rope3d_fwd_kernel)[(M, (H + BLOCK_H - 1) // BLOCK_H)](
+                q3, k3, c2, s2, qw, kw, qo3, ko3,
+                q3.stride(0), q3.stride(1),
+                k3.stride(0), k3.stride(1),
+                c2.stride(0), s2.stride(0),
+                qo3.stride(0), qo3.stride(1),
+                ko3.stride(0), ko3.stride(1),
+                cos_seq_len, float(eps),
+                H=H, D=D, HALF_D=half_d,
+                HAS_COS_MOD=has_mod,
+                BLOCK_H=BLOCK_H, BLOCK_HALF=BLOCK_HALF, EVEN_HALF=EVEN_HALF,
+                num_warps=4,
+            )
         return qo3.view_as(q), ko3.view_as(k)
 
     def _qk_rmsnorm_rope3d_setup_context(ctx, inputs, output):
@@ -1823,19 +1852,20 @@ if _HAS_TRITON:
         pdqw = torch.empty((128, D), device=q.device, dtype=torch.float32) if need_dqw else q2
         pdkw = torch.empty((64, D), device=k.device, dtype=torch.float32) if need_dkw else k2
 
-        wrap_triton(_qk_rmsnorm_bwd_kernel)[(q_ctas + k_ctas,)](
-            q2, k2, dqo2, dko2, qw, kw,
-            dq if need_dq else q2,
-            dk if need_dk else k2,
-            pdqw, pdkw,
-            mq, mk, q_ctas, q_rows_per_cta, k_rows_per_cta,
-            float(eps),
-            D=D,
-            NEED_DQ=need_dq, NEED_DK=need_dk,
-            NEED_DQW=need_dqw, NEED_DKW=need_dkw,
-            BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D,
-            num_warps=4,
-        )
+        with torch.cuda.device(q2.device):
+            wrap_triton(_qk_rmsnorm_bwd_kernel)[(q_ctas + k_ctas,)](
+                q2, k2, dqo2, dko2, qw, kw,
+                dq if need_dq else q2,
+                dk if need_dk else k2,
+                pdqw, pdkw,
+                mq, mk, q_ctas, q_rows_per_cta, k_rows_per_cta,
+                float(eps),
+                D=D,
+                NEED_DQ=need_dq, NEED_DK=need_dk,
+                NEED_DQW=need_dqw, NEED_DKW=need_dkw,
+                BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D,
+                num_warps=4,
+            )
 
         if need_dqw:
             dqw = pdqw.sum(dim=0).to(qw.dtype)
@@ -1871,12 +1901,13 @@ if _HAS_TRITON:
         BLOCK_R = 8 if BLOCK_D <= 256 else 4
         q_blocks = (mq + BLOCK_R - 1) // BLOCK_R
         k_blocks = (mk + BLOCK_R - 1) // BLOCK_R
-        wrap_triton(_qk_rmsnorm_fwd_kernel)[(q_blocks + k_blocks,)](
-            q2, k2, qw, kw, qo2, ko2,
-            mq, mk, q_blocks, float(eps),
-            D=D, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D,
-            num_warps=4,
-        )
+        with torch.cuda.device(q2.device):
+            wrap_triton(_qk_rmsnorm_fwd_kernel)[(q_blocks + k_blocks,)](
+                q2, k2, qw, kw, qo2, ko2,
+                mq, mk, q_blocks, float(eps),
+                D=D, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D,
+                num_warps=4,
+            )
         return qo2.view_as(q), ko2.view_as(k)
 
     def _qk_rmsnorm_setup_context(ctx, inputs, output):
@@ -2457,88 +2488,89 @@ if _HAS_TRITON:
         dyc = dy.contiguous()
         scc = scale.contiguous()
 
-        if mode == 0:
-            if x.ndim == 3:
-                B, L = x.shape[0], x.shape[1]
-            else:
-                B, L = 1, x.shape[0]
-            x3 = xc.reshape(B, L, D)
-            dy3 = dyc.reshape(B, L, D)
-            sc2 = scc.reshape(B, D)
-            dx3 = dx.reshape(B, L, D) if need_dx else x3
+        with torch.cuda.device(x.device):
+            if mode == 0:
+                if x.ndim == 3:
+                    B, L = x.shape[0], x.shape[1]
+                else:
+                    B, L = 1, x.shape[0]
+                x3 = xc.reshape(B, L, D)
+                dy3 = dyc.reshape(B, L, D)
+                sc2 = scc.reshape(B, D)
+                dx3 = dx.reshape(B, L, D) if need_dx else x3
 
-            if need_dshift or need_dscale:
-                num_chunks = 128
-                rows_per_cta = (L + num_chunks - 1) // num_chunks
-            else:
-                rows_per_cta = 4
-                num_chunks = (L + rows_per_cta - 1) // rows_per_cta
+                if need_dshift or need_dscale:
+                    num_chunks = 128
+                    rows_per_cta = (L + num_chunks - 1) // num_chunks
+                else:
+                    rows_per_cta = 4
+                    num_chunks = (L + rows_per_cta - 1) // rows_per_cta
 
-            pdsh = torch.empty((B, num_chunks, D), device=x.device, dtype=torch.float32) if need_dshift else x3
-            pdsc = torch.empty((B, num_chunks, D), device=x.device, dtype=torch.float32) if need_dscale else x3
+                pdsh = torch.empty((B, num_chunks, D), device=x.device, dtype=torch.float32) if need_dshift else x3
+                pdsc = torch.empty((B, num_chunks, D), device=x.device, dtype=torch.float32) if need_dscale else x3
 
-            wrap_triton(_adaln_ln_bwd_batched_kernel)[(num_chunks, B)](
-                x3, dy3, sc2, mean, rstd, dx3, pdsh, pdsc,
-                L, num_chunks,
-                x3.stride(0), x3.stride(1),
-                dy3.stride(0), dy3.stride(1),
-                sc2.stride(0),
-                dx3.stride(0), dx3.stride(1),
-                rows_per_cta,
-                D=D,
-                NEED_DX=need_dx, NEED_DSHIFT=need_dshift, NEED_DSCALE=need_dscale,
-                BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-            RED_BD = 256
-            if need_dshift:
-                dsh2 = dsh.reshape(B, D)
-                wrap_triton(_reduce_batch_chunks_kernel)[(B, (D + RED_BD - 1) // RED_BD)](
-                    pdsh, dsh2, num_chunks, D=D, BLOCK_D=RED_BD, num_warps=4,
+                wrap_triton(_adaln_ln_bwd_batched_kernel)[(num_chunks, B)](
+                    x3, dy3, sc2, mean, rstd, dx3, pdsh, pdsc,
+                    L, num_chunks,
+                    x3.stride(0), x3.stride(1),
+                    dy3.stride(0), dy3.stride(1),
+                    sc2.stride(0),
+                    dx3.stride(0), dx3.stride(1),
+                    rows_per_cta,
+                    D=D,
+                    NEED_DX=need_dx, NEED_DSHIFT=need_dshift, NEED_DSCALE=need_dscale,
+                    BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
                 )
-            if need_dscale:
-                dsc2 = dsc.reshape(B, D)
-                wrap_triton(_reduce_batch_chunks_kernel)[(B, (D + RED_BD - 1) // RED_BD)](
-                    pdsc, dsc2, num_chunks, D=D, BLOCK_D=RED_BD, num_warps=4,
+                RED_BD = 256
+                if need_dshift:
+                    dsh2 = dsh.reshape(B, D)
+                    wrap_triton(_reduce_batch_chunks_kernel)[(B, (D + RED_BD - 1) // RED_BD)](
+                        pdsh, dsh2, num_chunks, D=D, BLOCK_D=RED_BD, num_warps=4,
+                    )
+                if need_dscale:
+                    dsc2 = dsc.reshape(B, D)
+                    wrap_triton(_reduce_batch_chunks_kernel)[(B, (D + RED_BD - 1) // RED_BD)](
+                        pdsc, dsc2, num_chunks, D=D, BLOCK_D=RED_BD, num_warps=4,
+                    )
+            elif mode == 1:
+                M = x.numel() // D
+                x2 = xc.reshape(M, D)
+                dy2 = dyc.reshape(M, D)
+                sc2 = scc.reshape(M, D)
+                dx2 = dx.reshape(M, D) if need_dx else x2
+                dsh2 = dsh.reshape(M, D) if need_dshift else x2
+                dsc2 = dsc.reshape(M, D) if need_dscale else x2
+                wrap_triton(_adaln_ln_bwd_pertoken_kernel)[(M,)](
+                    x2, dy2, sc2, mean, rstd, dx2, dsh2, dsc2,
+                    x2.stride(0), dy2.stride(0), sc2.stride(0),
+                    dx2.stride(0), dsh2.stride(0), dsc2.stride(0),
+                    D=D,
+                    NEED_DX=need_dx, NEED_DSHIFT=need_dshift, NEED_DSCALE=need_dscale,
+                    BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
                 )
-        elif mode == 1:
-            M = x.numel() // D
-            x2 = xc.reshape(M, D)
-            dy2 = dyc.reshape(M, D)
-            sc2 = scc.reshape(M, D)
-            dx2 = dx.reshape(M, D) if need_dx else x2
-            dsh2 = dsh.reshape(M, D) if need_dshift else x2
-            dsc2 = dsc.reshape(M, D) if need_dscale else x2
-            wrap_triton(_adaln_ln_bwd_pertoken_kernel)[(M,)](
-                x2, dy2, sc2, mean, rstd, dx2, dsh2, dsc2,
-                x2.stride(0), dy2.stride(0), sc2.stride(0),
-                dx2.stride(0), dsh2.stride(0), dsc2.stride(0),
-                D=D,
-                NEED_DX=need_dx, NEED_DSHIFT=need_dshift, NEED_DSCALE=need_dscale,
-                BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-        else:
-            N = x.numel() // D
-            B = scale.numel() // D
-            x2 = xc.reshape(N, D)
-            dy2 = dyc.reshape(N, D)
-            sc2 = scc.reshape(B, D)
-            dx2 = dx.reshape(N, D) if need_dx else x2
-            sid = sample_ids.to(torch.int32).contiguous().reshape(N)
-            dsh_fp32 = torch.zeros((B, D), device=x.device, dtype=torch.float32) if need_dshift else x2
-            dsc_fp32 = torch.zeros((B, D), device=x.device, dtype=torch.float32) if need_dscale else x2
-            rows_per_cta = 32
-            wrap_triton(_adaln_ln_bwd_packed_kernel)[((N + rows_per_cta - 1) // rows_per_cta,)](
-                x2, dy2, sc2, sid, mean, rstd, dx2, dsh_fp32, dsc_fp32,
-                N, x2.stride(0), dy2.stride(0), sc2.stride(0), dx2.stride(0),
-                rows_per_cta,
-                D=D,
-                NEED_DX=need_dx, NEED_DSHIFT=need_dshift, NEED_DSCALE=need_dscale,
-                BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-            if need_dshift:
-                dsh = dsh_fp32.to(shift.dtype).reshape_as(shift)
-            if need_dscale:
-                dsc = dsc_fp32.to(scale.dtype).reshape_as(scale)
+            else:
+                N = x.numel() // D
+                B = scale.numel() // D
+                x2 = xc.reshape(N, D)
+                dy2 = dyc.reshape(N, D)
+                sc2 = scc.reshape(B, D)
+                dx2 = dx.reshape(N, D) if need_dx else x2
+                sid = sample_ids.to(torch.int32).contiguous().reshape(N)
+                dsh_fp32 = torch.zeros((B, D), device=x.device, dtype=torch.float32) if need_dshift else x2
+                dsc_fp32 = torch.zeros((B, D), device=x.device, dtype=torch.float32) if need_dscale else x2
+                rows_per_cta = 32
+                wrap_triton(_adaln_ln_bwd_packed_kernel)[((N + rows_per_cta - 1) // rows_per_cta,)](
+                    x2, dy2, sc2, sid, mean, rstd, dx2, dsh_fp32, dsc_fp32,
+                    N, x2.stride(0), dy2.stride(0), sc2.stride(0), dx2.stride(0),
+                    rows_per_cta,
+                    D=D,
+                    NEED_DX=need_dx, NEED_DSHIFT=need_dshift, NEED_DSCALE=need_dscale,
+                    BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
+                if need_dshift:
+                    dsh = dsh_fp32.to(shift.dtype).reshape_as(shift)
+                if need_dscale:
+                    dsc = dsc_fp32.to(scale.dtype).reshape_as(scale)
 
         return dx, dsh, dsc
 
@@ -2566,51 +2598,52 @@ if _HAS_TRITON:
         shc = shift.contiguous()
         scc = scale.contiguous()
 
-        if mode == 0:
-            if x.ndim == 3:
-                B, L = x.shape[0], x.shape[1]
+        with torch.cuda.device(x.device):
+            if mode == 0:
+                if x.ndim == 3:
+                    B, L = x.shape[0], x.shape[1]
+                else:
+                    B, L = 1, x.shape[0]
+                x3 = xc.reshape(B, L, D)
+                sh2 = shc.reshape(B, D)
+                sc2 = scc.reshape(B, D)
+                y3 = y.reshape(B, L, D)
+                rows_per_cta = 4
+                wrap_triton(_adaln_ln_fwd_batched_kernel)[((L + rows_per_cta - 1) // rows_per_cta, B)](
+                    x3, sh2, sc2, y3, mean, rstd, L,
+                    x3.stride(0), x3.stride(1),
+                    sh2.stride(0), sc2.stride(0),
+                    y3.stride(0), y3.stride(1),
+                    float(eps), rows_per_cta,
+                    D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
+            elif mode == 1:
+                M = M_total
+                x2 = xc.reshape(M, D)
+                sh2 = shc.reshape(M, D)
+                sc2 = scc.reshape(M, D)
+                y2 = y.reshape(M, D)
+                wrap_triton(_adaln_ln_fwd_pertoken_kernel)[(M,)](
+                    x2, sh2, sc2, y2, mean, rstd,
+                    x2.stride(0), sh2.stride(0), sc2.stride(0), y2.stride(0),
+                    float(eps),
+                    D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
             else:
-                B, L = 1, x.shape[0]
-            x3 = xc.reshape(B, L, D)
-            sh2 = shc.reshape(B, D)
-            sc2 = scc.reshape(B, D)
-            y3 = y.reshape(B, L, D)
-            rows_per_cta = 4
-            wrap_triton(_adaln_ln_fwd_batched_kernel)[((L + rows_per_cta - 1) // rows_per_cta, B)](
-                x3, sh2, sc2, y3, mean, rstd, L,
-                x3.stride(0), x3.stride(1),
-                sh2.stride(0), sc2.stride(0),
-                y3.stride(0), y3.stride(1),
-                float(eps), rows_per_cta,
-                D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-        elif mode == 1:
-            M = M_total
-            x2 = xc.reshape(M, D)
-            sh2 = shc.reshape(M, D)
-            sc2 = scc.reshape(M, D)
-            y2 = y.reshape(M, D)
-            wrap_triton(_adaln_ln_fwd_pertoken_kernel)[(M,)](
-                x2, sh2, sc2, y2, mean, rstd,
-                x2.stride(0), sh2.stride(0), sc2.stride(0), y2.stride(0),
-                float(eps),
-                D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-        else:
-            N = M_total
-            B = scale.numel() // D
-            x2 = xc.reshape(N, D)
-            sh2 = shc.reshape(B, D)
-            sc2 = scc.reshape(B, D)
-            y2 = y.reshape(N, D)
-            sid = sample_ids.to(torch.int32).contiguous().reshape(N)
-            rows_per_cta = 8
-            wrap_triton(_adaln_ln_fwd_packed_kernel)[((N + rows_per_cta - 1) // rows_per_cta,)](
-                x2, sh2, sc2, sid, y2, mean, rstd, N,
-                x2.stride(0), sh2.stride(0), sc2.stride(0), y2.stride(0),
-                float(eps), rows_per_cta,
-                D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
+                N = M_total
+                B = scale.numel() // D
+                x2 = xc.reshape(N, D)
+                sh2 = shc.reshape(B, D)
+                sc2 = scc.reshape(B, D)
+                y2 = y.reshape(N, D)
+                sid = sample_ids.to(torch.int32).contiguous().reshape(N)
+                rows_per_cta = 8
+                wrap_triton(_adaln_ln_fwd_packed_kernel)[((N + rows_per_cta - 1) // rows_per_cta,)](
+                    x2, sh2, sc2, sid, y2, mean, rstd, N,
+                    x2.stride(0), sh2.stride(0), sc2.stride(0), y2.stride(0),
+                    float(eps), rows_per_cta,
+                    D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
         return y, mean, rstd
 
     def _adaln_layernorm_setup_context(ctx, inputs, output):
@@ -2958,70 +2991,71 @@ if _HAS_TRITON:
         gc = gate.contiguous()
         dyc = dy.contiguous()
 
-        if mode == 0:
-            if out.ndim == 3:
-                B, L = out.shape[0], out.shape[1]
-            else:
-                B, L = 1, out.shape[0]
-            dy3 = dyc.reshape(B, L, D)
-            o3 = oc.reshape(B, L, D)
-            g2 = gc.reshape(B, D)
-            do3 = dout.reshape(B, L, D) if need_dout else o3
+        with torch.cuda.device(out.device):
+            if mode == 0:
+                if out.ndim == 3:
+                    B, L = out.shape[0], out.shape[1]
+                else:
+                    B, L = 1, out.shape[0]
+                dy3 = dyc.reshape(B, L, D)
+                o3 = oc.reshape(B, L, D)
+                g2 = gc.reshape(B, D)
+                do3 = dout.reshape(B, L, D) if need_dout else o3
 
-            if need_dgate:
-                num_chunks = 128
-                rows_per_cta = (L + num_chunks - 1) // num_chunks
-            else:
-                rows_per_cta = 4
-                num_chunks = (L + rows_per_cta - 1) // rows_per_cta
+                if need_dgate:
+                    num_chunks = 128
+                    rows_per_cta = (L + num_chunks - 1) // num_chunks
+                else:
+                    rows_per_cta = 4
+                    num_chunks = (L + rows_per_cta - 1) // rows_per_cta
 
-            pdg = torch.empty((B, num_chunks, D), device=out.device, dtype=torch.float32) if need_dgate else o3
-            wrap_triton(_res_gate_bwd_batched_kernel)[(num_chunks, B)](
-                dy3, o3, g2, do3, pdg, L, num_chunks,
-                dy3.stride(0), dy3.stride(1),
-                o3.stride(0), o3.stride(1),
-                g2.stride(0),
-                do3.stride(0), do3.stride(1),
-                rows_per_cta,
-                D=D, NEED_DOUT=need_dout, NEED_DGATE=need_dgate,
-                BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-            if need_dgate:
-                RED_BD = 256
-                dg2 = dgate.reshape(B, D)
-                wrap_triton(_reduce_batch_chunks_kernel)[(B, (D + RED_BD - 1) // RED_BD)](
-                    pdg, dg2, num_chunks, D=D, BLOCK_D=RED_BD, num_warps=4,
+                pdg = torch.empty((B, num_chunks, D), device=out.device, dtype=torch.float32) if need_dgate else o3
+                wrap_triton(_res_gate_bwd_batched_kernel)[(num_chunks, B)](
+                    dy3, o3, g2, do3, pdg, L, num_chunks,
+                    dy3.stride(0), dy3.stride(1),
+                    o3.stride(0), o3.stride(1),
+                    g2.stride(0),
+                    do3.stride(0), do3.stride(1),
+                    rows_per_cta,
+                    D=D, NEED_DOUT=need_dout, NEED_DGATE=need_dgate,
+                    BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
                 )
-        elif mode == 1:
-            numel = oc.numel()
-            BLOCK_E = 1024
-            wrap_triton(_res_gate_bwd_pertoken_kernel)[((numel + BLOCK_E - 1) // BLOCK_E,)](
-                dyc, oc, gc,
-                dout if need_dout else oc,
-                dgate if need_dgate else gc,
-                numel,
-                NEED_DOUT=need_dout, NEED_DGATE=need_dgate,
-                BLOCK_E=BLOCK_E, num_warps=4,
-            )
-        else:
-            N = out.numel() // D
-            B = gate.numel() // D
-            dy2 = dyc.reshape(N, D)
-            o2 = oc.reshape(N, D)
-            g2 = gc.reshape(B, D)
-            do2 = dout.reshape(N, D) if need_dout else o2
-            sid = sample_ids.to(torch.int32).contiguous().reshape(N)
-            dg_fp32 = torch.zeros((B, D), device=out.device, dtype=torch.float32) if need_dgate else o2
-            rows_per_cta = 32
-            wrap_triton(_res_gate_bwd_packed_kernel)[((N + rows_per_cta - 1) // rows_per_cta,)](
-                dy2, o2, g2, sid, do2, dg_fp32, N,
-                dy2.stride(0), o2.stride(0), g2.stride(0), do2.stride(0),
-                rows_per_cta,
-                D=D, NEED_DOUT=need_dout, NEED_DGATE=need_dgate,
-                BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-            if need_dgate:
-                dgate = dg_fp32.to(gate.dtype).reshape_as(gate)
+                if need_dgate:
+                    RED_BD = 256
+                    dg2 = dgate.reshape(B, D)
+                    wrap_triton(_reduce_batch_chunks_kernel)[(B, (D + RED_BD - 1) // RED_BD)](
+                        pdg, dg2, num_chunks, D=D, BLOCK_D=RED_BD, num_warps=4,
+                    )
+            elif mode == 1:
+                numel = oc.numel()
+                BLOCK_E = 1024
+                wrap_triton(_res_gate_bwd_pertoken_kernel)[((numel + BLOCK_E - 1) // BLOCK_E,)](
+                    dyc, oc, gc,
+                    dout if need_dout else oc,
+                    dgate if need_dgate else gc,
+                    numel,
+                    NEED_DOUT=need_dout, NEED_DGATE=need_dgate,
+                    BLOCK_E=BLOCK_E, num_warps=4,
+                )
+            else:
+                N = out.numel() // D
+                B = gate.numel() // D
+                dy2 = dyc.reshape(N, D)
+                o2 = oc.reshape(N, D)
+                g2 = gc.reshape(B, D)
+                do2 = dout.reshape(N, D) if need_dout else o2
+                sid = sample_ids.to(torch.int32).contiguous().reshape(N)
+                dg_fp32 = torch.zeros((B, D), device=out.device, dtype=torch.float32) if need_dgate else o2
+                rows_per_cta = 32
+                wrap_triton(_res_gate_bwd_packed_kernel)[((N + rows_per_cta - 1) // rows_per_cta,)](
+                    dy2, o2, g2, sid, do2, dg_fp32, N,
+                    dy2.stride(0), o2.stride(0), g2.stride(0), do2.stride(0),
+                    rows_per_cta,
+                    D=D, NEED_DOUT=need_dout, NEED_DGATE=need_dgate,
+                    BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
+                if need_dgate:
+                    dgate = dg_fp32.to(gate.dtype).reshape_as(gate)
 
         return dout, dgate
 
@@ -3044,42 +3078,43 @@ if _HAS_TRITON:
         oc = out.contiguous()
         gc = gate.contiguous()
 
-        if mode == 0:
-            if x.ndim == 3:
-                B, L = x.shape[0], x.shape[1]
+        with torch.cuda.device(x.device):
+            if mode == 0:
+                if x.ndim == 3:
+                    B, L = x.shape[0], x.shape[1]
+                else:
+                    B, L = 1, x.shape[0]
+                x3 = xc.reshape(B, L, D)
+                o3 = oc.reshape(B, L, D)
+                g2 = gc.reshape(B, D)
+                y3 = y.reshape(B, L, D)
+                wrap_triton(_res_gate_fwd_batched_kernel)[(L, B)](
+                    x3, o3, g2, y3,
+                    x3.stride(0), x3.stride(1),
+                    o3.stride(0), o3.stride(1),
+                    g2.stride(0),
+                    y3.stride(0), y3.stride(1),
+                    D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
+            elif mode == 1:
+                numel = xc.numel()
+                BLOCK_E = 1024
+                wrap_triton(_res_gate_fwd_pertoken_kernel)[((numel + BLOCK_E - 1) // BLOCK_E,)](
+                    xc, oc, gc, y, numel, BLOCK_E=BLOCK_E, num_warps=4,
+                )
             else:
-                B, L = 1, x.shape[0]
-            x3 = xc.reshape(B, L, D)
-            o3 = oc.reshape(B, L, D)
-            g2 = gc.reshape(B, D)
-            y3 = y.reshape(B, L, D)
-            wrap_triton(_res_gate_fwd_batched_kernel)[(L, B)](
-                x3, o3, g2, y3,
-                x3.stride(0), x3.stride(1),
-                o3.stride(0), o3.stride(1),
-                g2.stride(0),
-                y3.stride(0), y3.stride(1),
-                D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
-        elif mode == 1:
-            numel = xc.numel()
-            BLOCK_E = 1024
-            wrap_triton(_res_gate_fwd_pertoken_kernel)[((numel + BLOCK_E - 1) // BLOCK_E,)](
-                xc, oc, gc, y, numel, BLOCK_E=BLOCK_E, num_warps=4,
-            )
-        else:
-            N = x.numel() // D
-            B = gate.numel() // D
-            x2 = xc.reshape(N, D)
-            o2 = oc.reshape(N, D)
-            g2 = gc.reshape(B, D)
-            y2 = y.reshape(N, D)
-            sid = sample_ids.to(torch.int32).contiguous().reshape(N)
-            wrap_triton(_res_gate_fwd_packed_kernel)[(N,)](
-                x2, o2, g2, sid, y2,
-                x2.stride(0), o2.stride(0), g2.stride(0), y2.stride(0),
-                D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
-            )
+                N = x.numel() // D
+                B = gate.numel() // D
+                x2 = xc.reshape(N, D)
+                o2 = oc.reshape(N, D)
+                g2 = gc.reshape(B, D)
+                y2 = y.reshape(N, D)
+                sid = sample_ids.to(torch.int32).contiguous().reshape(N)
+                wrap_triton(_res_gate_fwd_packed_kernel)[(N,)](
+                    x2, o2, g2, sid, y2,
+                    x2.stride(0), o2.stride(0), g2.stride(0), y2.stride(0),
+                    D=D, BLOCK_D=BLOCK_D, EVEN_D=EVEN_D, num_warps=nw,
+                )
         return y
 
     def _res_gate_setup_context(ctx, inputs, output):

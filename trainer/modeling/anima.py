@@ -170,16 +170,55 @@ def _sdpa_zero_pad_folded_single(
     ``log(pad_count)``, which contributes ``pad_count * exp(0) = pad_count`` to
     the softmax denominator and ``0`` to the numerator -- mathematically identical
     to ``pad_count`` zero-padded tokens at ``O(L_real + 1)`` cost.
+
+    Pads the extended K/V sequence length and ``attn_bias`` to a multiple of 8
+    with ``-inf`` tail bias slots so PyTorch's MemEfficient SDPA kernel stays
+    aligned on SM 7.5+ instead of falling back to slow ``O(N^2)`` Math SDPA.
     """
     if pad_count <= 0:
         return F.scaled_dot_product_attention(q_1hld, k_1hsd, v_1hsd)
     b, h, s, d = k_1hsd.shape
-    zeros = k_1hsd.new_zeros((b, h, 1, d))
+    s_aligned = ((s + 8) // 8) * 8
+    pad_slots = s_aligned - s
+    zeros = k_1hsd.new_zeros((b, h, pad_slots, d))
     k_ext = torch.cat((k_1hsd, zeros), dim=2)
     v_ext = torch.cat((v_1hsd, zeros), dim=2)
-    attn_bias = q_1hld.new_zeros((1, 1, 1, s + 1))
-    attn_bias[..., -1] = math.log(float(pad_count))
+    attn_bias = q_1hld.new_zeros((1, 1, 1, s_aligned))
+    attn_bias[..., s] = math.log(float(pad_count))
+    if pad_slots > 1:
+        attn_bias[..., s + 1 :] = float("-inf")
     return F.scaled_dot_product_attention(q_1hld, k_ext, v_ext, attn_mask=attn_bias)
+
+
+def _sdpa_zero_pad_folded_batched(
+    q_bhsd: torch.Tensor,
+    k_bhsd: torch.Tensor,
+    v_bhsd: torch.Tensor,
+    pad_counts: torch.Tensor,
+) -> torch.Tensor:
+    """Tensor-driven, 8-aligned zero-pad folded SDPA (avoids Dynamo recompiles per caption length)."""
+    b, h, s, d = k_bhsd.shape
+    s_aligned = ((s + 8) // 8) * 8
+    pad_slots = s_aligned - s
+    zeros = k_bhsd.new_zeros((b, h, pad_slots, d))
+    k_ext = torch.cat((k_bhsd, zeros), dim=2)
+    v_ext = torch.cat((v_bhsd, zeros), dim=2)
+
+    neg_inf = float("-inf")
+    pc = pad_counts.to(device=q_bhsd.device)
+    pad_f = pc.to(dtype=torch.float32)
+    summary_bias = torch.where(
+        pc > 0,
+        torch.log(pad_f.clamp(min=1.0)),
+        torch.full_like(pad_f, neg_inf),
+    ).to(dtype=q_bhsd.dtype).view(b, 1, 1, 1)
+    pos = torch.arange(s_aligned, device=q_bhsd.device).view(1, 1, 1, s_aligned)
+    attn_bias = torch.where(
+        pos < s,
+        q_bhsd.new_zeros(()),
+        torch.where(pos == s, summary_bias, q_bhsd.new_full((), neg_inf)),
+    )
+    return F.scaled_dot_product_attention(q_bhsd, k_ext, v_ext, attn_mask=attn_bias)
 
 
 def _torch_cross_attn(
@@ -192,6 +231,7 @@ def _torch_cross_attn(
     q_lengths: tuple[int, ...],
     kv_lengths: tuple[int, ...],
     pad_counts_tuple: tuple[int, ...] | None,
+    pad_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact PyTorch cross-attention supporting batched, packed, and zero-pad folding."""
     if not q_packed and not kv_packed:
@@ -200,6 +240,9 @@ def _torch_cross_attn(
         q_bhsd = q.transpose(1, 2)
         k_bhsd = k.transpose(1, 2)
         v_bhsd = v.transpose(1, 2)
+        if pad_counts is not None:
+            out = _sdpa_zero_pad_folded_batched(q_bhsd, k_bhsd, v_bhsd, pad_counts)
+            return out.transpose(1, 2).reshape(b, l_q, h * d)
         if pad_counts_tuple is None or all(p == 0 for p in pad_counts_tuple):
             out = F.scaled_dot_product_attention(q_bhsd, k_bhsd, v_bhsd)
             return out.transpose(1, 2).reshape(b, l_q, h * d)
@@ -208,14 +251,18 @@ def _torch_cross_attn(
             p0 = pad_counts_tuple[0]
             out = _sdpa_zero_pad_folded_single(q_bhsd, k_bhsd, v_bhsd, p0)
             return out.transpose(1, 2).reshape(b, l_q, h * d)
-        # Per-sample pad_counts with equal S_kv -> single batched SDPA with per-sample bias.
+        # Per-sample pad_counts with equal S_kv -> single batched 8-aligned SDPA with per-sample bias.
         s = k_bhsd.shape[2]
-        zeros = k_bhsd.new_zeros((b, h, 1, d))
+        s_aligned = ((s + 8) // 8) * 8
+        pad_slots = s_aligned - s
+        zeros = k_bhsd.new_zeros((b, h, pad_slots, d))
         k_ext = torch.cat((k_bhsd, zeros), dim=2)
         v_ext = torch.cat((v_bhsd, zeros), dim=2)
-        attn_bias = q_bhsd.new_zeros((b, 1, 1, s + 1))
+        attn_bias = q_bhsd.new_zeros((b, 1, 1, s_aligned))
         for idx, p in enumerate(pad_counts_tuple):
-            attn_bias[idx, 0, 0, -1] = math.log(float(p)) if p > 0 else float("-inf")
+            attn_bias[idx, 0, 0, s] = math.log(float(p)) if p > 0 else float("-inf")
+        if pad_slots > 1:
+            attn_bias[..., s + 1 :] = float("-inf")
         out = F.scaled_dot_product_attention(q_bhsd, k_ext, v_ext, attn_mask=attn_bias)
         return out.transpose(1, 2).reshape(b, l_q, h * d)
 
@@ -231,15 +278,23 @@ def _torch_cross_attn(
         k_parts = [k[i] for i in range(k.shape[0])]
         v_parts = [v[i] for i in range(v.shape[0])]
 
-    pads = pad_counts_tuple if pad_counts_tuple is not None else (0,) * len(q_parts)
     outs = []
-    for qi, ki, vi, pi in zip(q_parts, k_parts, v_parts, pads):
-        # qi: (Lq_i, H, D), ki/vi: (Lkv_i, H, D)
-        qh = qi.transpose(0, 1).unsqueeze(0)
-        kh = ki.transpose(0, 1).unsqueeze(0)
-        vh = vi.transpose(0, 1).unsqueeze(0)
-        oi = _sdpa_zero_pad_folded_single(qh, kh, vh, pi)
-        outs.append(oi.squeeze(0).transpose(0, 1).reshape(qi.shape[0], -1))
+    if pad_counts is not None:
+        for idx, (qi, ki, vi) in enumerate(zip(q_parts, k_parts, v_parts)):
+            qh = qi.transpose(0, 1).unsqueeze(0)
+            kh = ki.transpose(0, 1).unsqueeze(0)
+            vh = vi.transpose(0, 1).unsqueeze(0)
+            oi = _sdpa_zero_pad_folded_batched(qh, kh, vh, pad_counts[idx : idx + 1])
+            outs.append(oi.squeeze(0).transpose(0, 1).reshape(qi.shape[0], -1))
+    else:
+        pads = pad_counts_tuple if pad_counts_tuple is not None else (0,) * len(q_parts)
+        for qi, ki, vi, pi in zip(q_parts, k_parts, v_parts, pads):
+            # qi: (Lq_i, H, D), ki/vi: (Lkv_i, H, D)
+            qh = qi.transpose(0, 1).unsqueeze(0)
+            kh = ki.transpose(0, 1).unsqueeze(0)
+            vh = vi.transpose(0, 1).unsqueeze(0)
+            oi = _sdpa_zero_pad_folded_single(qh, kh, vh, pi)
+            outs.append(oi.squeeze(0).transpose(0, 1).reshape(qi.shape[0], -1))
 
     if q_packed:
         return torch.cat(outs, dim=0)
@@ -563,10 +618,12 @@ class SelfCrossAttention(nn.Module):
 
         # If an adapter introduced an additive bias to k_proj or v_proj, zero-pad
         # folding is no longer exact because f(0) != 0; physically zero-pad instead.
+        # Check can_fold_zero_pad() first so Dynamo does not guard on pad_counts_tuple
+        # in the common bias-free path.
         if (
-            pad_counts_tuple is not None
+            not self.can_fold_zero_pad()
+            and pad_counts_tuple is not None
             and any(p > 0 for p in pad_counts_tuple)
-            and not self.can_fold_zero_pad()
         ):
             return self._forward_cross_physical_pad(
                 q,
@@ -627,6 +684,7 @@ class SelfCrossAttention(nn.Module):
                 q_lengths=q_lengths,
                 kv_lengths=kv_lengths,
                 pad_counts_tuple=pad_counts_tuple,
+                pad_counts=pad_counts,
             )
 
         return self.output_dropout(self.output_proj(attn_out))
@@ -788,12 +846,14 @@ class FinalLayer(nn.Module):
         if sample_ids is None and shift.ndim == 3 and shift.shape[1] > 1 and spatial_tokens > 0:
             shift = shift.repeat_interleave(spatial_tokens, dim=1)
             scale = scale.repeat_interleave(spatial_tokens, dim=1)
-        if use_kernels:
+        if use_kernels and x.dtype == shift.dtype:
             x = anima_adaln_layernorm(
                 x, shift, scale, eps=self.layer_norm.eps, sample_ids=sample_ids
             )
         else:
-            x = _torch_adaln_layernorm(x, self.layer_norm, shift, scale, sample_ids=sample_ids)
+            x = _torch_adaln_layernorm(
+                x, self.layer_norm, shift, scale, sample_ids=sample_ids
+            ).to(shift.dtype)
         return self.linear(x)
 
 
@@ -1091,6 +1151,24 @@ class LLMAdapterAttention(nn.Module):
         return self.o_proj(attn_output)
 
 
+def _apply_adapter_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Apply RMSNorm/LayerNorm in ``x.dtype`` (e.g. FP32 residual stream with FP16 weights)."""
+    if isinstance(norm, nn.RMSNorm):
+        w = norm.weight
+        if w is not None and w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        return F.rms_norm(x, norm.normalized_shape, w, norm.eps)
+    if isinstance(norm, nn.LayerNorm):
+        w = norm.weight
+        if w is not None and w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        b = norm.bias
+        if b is not None and b.dtype != x.dtype:
+            b = b.to(x.dtype)
+        return F.layer_norm(x, norm.normalized_shape, w, b, norm.eps)
+    return norm(x)
+
+
 class LLMAdapterBlock(nn.Module):
     def __init__(
         self,
@@ -1143,18 +1221,30 @@ class LLMAdapterBlock(nn.Module):
         position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         position_embeddings_context: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
+        residual_dtype = x.dtype
+        compute_dtype = context.dtype
+        fp32_res = residual_dtype != compute_dtype
+
         # Out-of-place residual adds so autograd works cleanly when llm_adapter is trained.
         if self.use_self_attn:
-            normed = self.norm_self_attn(x)
+            normed = (
+                _apply_adapter_norm(self.norm_self_attn, x).to(compute_dtype)
+                if fp32_res
+                else self.norm_self_attn(x)
+            )
             attn_out = self.self_attn(
                 normed,
                 mask=target_attention_mask,
                 position_embeddings=position_embeddings,
                 position_embeddings_context=position_embeddings,
             )
-            x = x + attn_out
+            x = x + (attn_out.to(residual_dtype) if fp32_res else attn_out)
 
-        normed = self.norm_cross_attn(x)
+        normed = (
+            _apply_adapter_norm(self.norm_cross_attn, x).to(compute_dtype)
+            if fp32_res
+            else self.norm_cross_attn(x)
+        )
         attn_out = self.cross_attn(
             normed,
             mask=source_attention_mask,
@@ -1162,8 +1252,15 @@ class LLMAdapterBlock(nn.Module):
             position_embeddings=position_embeddings,
             position_embeddings_context=position_embeddings_context,
         )
-        x = x + attn_out
-        x = x + self.mlp(self.norm_mlp(x))
+        x = x + (attn_out.to(residual_dtype) if fp32_res else attn_out)
+
+        normed = (
+            _apply_adapter_norm(self.norm_mlp, x).to(compute_dtype)
+            if fp32_res
+            else self.norm_mlp(x)
+        )
+        mlp_out = self.mlp(normed)
+        x = x + (mlp_out.to(residual_dtype) if fp32_res else mlp_out)
         return x
 
 
@@ -1224,11 +1321,16 @@ class AnimaLLMAdapter(nn.Module):
                     source_attention_mask = source_attention_mask.unsqueeze(1).unsqueeze(1)
 
         x = self.in_proj(self.embed(target_input_ids))
-        context = source_hidden_states.to(dtype=x.dtype)
+        compute_dtype = x.dtype
+        context = source_hidden_states.to(dtype=compute_dtype)
         position_ids = torch.arange(x.shape[1], device=x.device).unsqueeze(0)
         position_ids_context = torch.arange(context.shape[1], device=x.device).unsqueeze(0)
         position_embeddings = self.rotary_emb(x, position_ids)
         position_embeddings_context = self.rotary_emb(x, position_ids_context)
+
+        fp32_res = compute_dtype is torch.float16
+        if fp32_res:
+            x = x.float()
 
         for block in self.blocks:
             x = block(
@@ -1239,6 +1341,29 @@ class AnimaLLMAdapter(nn.Module):
                 position_embeddings=position_embeddings,
                 position_embeddings_context=position_embeddings_context,
             )
+        if fp32_res:
+            if (
+                type(self.out_proj) is nn.Linear
+                and not self.out_proj._forward_hooks
+                and not self.out_proj._forward_pre_hooks
+            ):
+                out = F.linear(
+                    x,
+                    self.out_proj.weight.float(),
+                    self.out_proj.bias.float() if self.out_proj.bias is not None else None,
+                )
+            else:
+                with torch.no_grad():
+                    scale = (x.abs().amax(dim=-1, keepdim=True) / 256.0).clamp(min=1.0)
+                y_scaled = self.out_proj((x / scale).to(compute_dtype)).float()
+                base = getattr(self.out_proj, "base_layer", self.out_proj)
+                bias = getattr(base, "bias", None)
+                out = (
+                    y_scaled * scale - bias.float() * (scale - 1.0)
+                    if bias is not None
+                    else y_scaled * scale
+                )
+            return _apply_adapter_norm(self.norm, out).to(compute_dtype)
         return self.norm(self.out_proj(x))
 
 
@@ -1695,7 +1820,7 @@ class AnimaTransformer(nn.Module):
             )
 
         out_tokens = self.final_layer(
-            x.to(context_arg.dtype),
+            x,
             t_emb,
             adaln_lora,
             sample_ids=None,
@@ -1836,7 +1961,7 @@ class AnimaTransformer(nn.Module):
             )
 
         out_tokens = self.final_layer(
-            x.to(context_packed.dtype),
+            x,
             t_emb,
             adaln_lora,
             sample_ids=sample_ids,

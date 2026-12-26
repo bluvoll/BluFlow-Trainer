@@ -8,7 +8,7 @@ Formerly `mage-flow-trainer`. Existing TOMLs, caches, launch commands, and the
 `trainer` Python module remain compatible. The repository now lives at
 [bluvoll/BluFlow-Trainer](https://github.com/bluvoll/BluFlow-Trainer).
 
-[Start training](#start-training-moss-image) · [Model files](#moss-model-files) ·
+[Start training](#start-training-moss-image) · [Google Colab (T4)](#google-colab-tesla-t4--headless-cli) · [Model files](#moss-model-files) ·
 [Multi-resolution](#datasets-and-multi-resolution) · [GUI and queue](#gui-and-training-queue) ·
 [Support tiers](#model-support-tiers) · [Documentation](#documentation)
 
@@ -63,7 +63,7 @@ for workspace controls, configuration-folder options, and troubleshooting.
 
 The installers create `venv/`. The tested stack uses **PyTorch 2.10.0 + CUDA 12.8**;
 pinned packages and Git revisions are recorded in `uv.lock` and `requirements.txt`.
-**SDNQ is pinned to 0.2.9**, validated on Linux RTX 4090s with ten-epoch MOSS
+**SDNQ is pinned to 0.3.0**, validated on Linux RTX 4090s with ten-epoch MOSS
 LoCon comparisons, Kahan, text caching, finetuning smokes and two-GPU DDP.
 The integration handles the new kernel interface, deterministic DDP storage order,
 older optimizer states, and a remaining upstream Kahan/weight-decay interaction.
@@ -113,6 +113,36 @@ python -m trainer.training.train configs/my-moss-run.toml
 `cache-config` uses the TOML's model/VAE, subsets, and resolution tiers. The
 presets read cached latents during training, so complete latent caching first.
 See the [MOSS guide](docs/moss-image-experimental.md) for loading and training details.
+
+## Google Colab (Tesla T4 / Headless CLI)
+
+For headless Linux GPU environments and free **Google Colab Tesla T4 (SM 7.5, 15 GiB VRAM)**
+runtimes, use the ready-to-run notebook [colab/BluFlow_Anima_T4_LoRA.ipynb](colab/BluFlow_Anima_T4_LoRA.ipynb)
+or install directly with [requirements-colab.txt](requirements-colab.txt) (which preserves
+Colab's preinstalled PyTorch/CUDA/Triton stack and skips desktop `PySide6` and `openvino`):
+
+```bash
+git clone --depth 1 https://github.com/bluvoll/BluFlow-Trainer.git
+cd BluFlow-Trainer
+export SDNQ_USE_OPENVINO_MM=0
+pip install -q -r requirements-colab.txt
+pip install -q --no-deps -e .
+python -m trainer.tools.check_install
+```
+
+Two T4-safe presets are included (FP16 compute, FP32 LoRA weights, SDPA attention,
+frozen SDNQ UINT8 base weights, `num_workers = 0`):
+
+- **Anima LoRA:** [configs/anima-lora-colab-t4.toml](configs/anima-lora-colab-t4.toml)
+- **MOSS-Image LoRA:** [configs/moss-lora-colab-t4.toml](configs/moss-lora-colab-t4.toml)
+
+Cache latents to Colab's local `/content` SSD (avoiding Google Drive FUSE I/O stalls),
+then launch training directly without `accelerate config`:
+
+```bash
+python -m trainer.tools.cache_latents cache-config configs/anima-lora-colab-t4.toml --batch-size 1
+python -m trainer.training.train configs/anima-lora-colab-t4.toml
+```
 
 ## MOSS model files
 
@@ -373,7 +403,7 @@ python -m trainer.tools.calibrate_int8 configs/my-run.toml --all-devices --force
 ```
 
 `quant.matmul_tuning = "cached"` uses existing profiles without benchmarking;
-`"off"` uses SDNQ's upstream hardware-aware kernel selection. SDNQ 0.2.9
+`"off"` uses SDNQ's upstream hardware-aware kernel selection. SDNQ 0.3.0
 prunes candidates using GPU cache/shared-memory limits; calibration also applies
 that pruning before measuring valid tiles.
 Explicit `SDNQ_TRITON_MM_*` overrides take precedence. Profiles are invalidated
@@ -432,7 +462,7 @@ and model compilation. These guards were verified on Linux; Windows confirmation
 is pending. If a LyCORIS-specific crash persists, PEFT LoRA can use the same
 Balanced/Fast preset.
 
-Use native BF16 source transformer weights. SDNQ **0.2.9** performs quantization;
+Use native BF16 source transformer weights. SDNQ **0.3.0** performs quantization;
 Balanced/Fast do **not** require ComfyUI or Comfy Kitchen. They support frozen-base
 adapter training, **not full finetuning**. The GUI and CLI reject unsupported
 combinations before loading the model.
@@ -471,7 +501,7 @@ for this path; SDNQ selects its training kernels. Export produces ordinary BF16
 weights; full-state resume retains quantized storage and optimizer state.
 
 Small RTX 4090 probes verified updates, frozen blocks, compiled checkpointing,
-Kahan, BF16 export, and exact two-rank DDP continuation. SDNQ 0.2.9 needs a narrow
+Kahan, BF16 export, and exact two-rank DDP continuation. SDNQ 0.3.0 needs a narrow
 compatibility fix to keep tensor-detach metadata construction outside Dynamo;
 the trainer applies it automatically while leaving matmul kernels compiled.
 These checks establish execution correctness, not full-size throughput or visual
@@ -1027,7 +1057,7 @@ URL currently redirects to BluFlow-Trainer.
 
 The updater checks dependency-file contents **and installed package versions/Git
 revisions**. Accepting repair restores the repository pins in either direction:
-older LyCORIS is updated, and newer unvalidated SDNQ is **downgraded to 0.2.9**.
+older LyCORIS is updated, and newer unvalidated SDNQ is **downgraded to 0.3.0**.
 It uses the active venv's pip or locked uv sync, verifies the result, and leaves
 unrelated additional packages alone. Windows package updates wait for the GUI
 process to close so Qt DLLs are released before installation.

@@ -90,6 +90,27 @@ def eye_crop_loss(metric, prediction, target, boxes):
     return torch.stack(terms).mean()
 
 
+def _resolve_perceptual_vae_dtype(train, device) -> tuple[torch.dtype, str]:
+    """Use FP32 for the perceptual decoder under FP16 training or non-BF16 GPUs."""
+    dtype_name = getattr(train, 'dtype', 'bfloat16')
+    if dtype_name == 'float16':
+        return torch.float32, 'float32'
+    if dtype_name == 'bfloat16':
+        bf16_ok = False
+        if device.type == 'cuda' and torch.cuda.is_available():
+            try:
+                bf16_ok = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            except TypeError:
+                bf16_ok = bool(torch.cuda.is_bf16_supported())
+            if bf16_ok:
+                idx = device.index if device.index is not None else torch.cuda.current_device()
+                bf16_ok = torch.cuda.get_device_capability(idx) >= (8, 0)
+        if not bf16_ok:
+            return torch.float32, 'float32'
+    vae_dtype = getattr(torch, dtype_name)
+    return vae_dtype, str(vae_dtype).removeprefix('torch.')
+
+
 class DecodedPerceptualLoss:
     def __init__(self, train, cfg, device):
         from ..modeling.loader import load_components, model_load_kwargs
@@ -102,9 +123,10 @@ class DecodedPerceptualLoss:
                 raise RuntimeError('Decoded perceptual loss requires pip install lpips') from e
         self.cfg, self.device = cfg, device
         self.eye_regions = load_eye_regions(cfg.eye_manifest) if cfg.eye_manifest else None
+        vae_dtype, vae_dtype_name = _resolve_perceptual_vae_dtype(train, device)
         # Model initialization must not perturb timestep/noise RNG of the baseline.
         with torch.random.fork_rng(devices=[device.index if device.index is not None else torch.cuda.current_device()]):
-            self.vae = load_components(train.model_path, torch.bfloat16,
+            self.vae = load_components(train.model_path, vae_dtype,
                 **model_load_kwargs(train), load_transformer=False,
                 load_text_encoder=False, load_tokenizers=False, load_vae=True).vae.to(device)
             self.metric = lpips.LPIPS(net='alex').to(device).eval().requires_grad_(False) if cfg.weight > 0 else None
@@ -114,7 +136,7 @@ class DecodedPerceptualLoss:
         source = train.vae_path or str(Path(train.model_path)/'vae')
         identity = checkpoint_identity(source)
         signature = json.dumps({'source':identity['md5'], 'format':'vsf3-lpips-target-v1',
-                                'dtype':'bfloat16'},sort_keys=True)
+                                'dtype':vae_dtype_name},sort_keys=True)
         self.cache = Path(cfg.cache_dir)/hashlib.sha256(signature.encode()).hexdigest()[:20]
         self.cache.mkdir(parents=True,exist_ok=True)
         self.micro = 0

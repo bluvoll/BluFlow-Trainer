@@ -532,7 +532,7 @@ def triton_cholqr_pass1_reorth_dot(
         ca_part = torch.empty((B, SPLIT_M, R, R), device=device, dtype=torch.float32)
         _cholqr_pass1_reorth_dot_kernel[(B, SPLIT_M)](
             u, basis, inv_l1_scaled_t.contiguous(), q1_out, ca_part,
-            M, R=R, RP=RP, BM=BM, SPLIT_M=SPLIT_M, num_warps=4,
+            M, R=R, RP=RP, BM=BM, SPLIT_M=SPLIT_M, num_warps=4, num_stages=2,
         )
         return ca_part.sum(dim=1)
 
@@ -598,7 +598,7 @@ def triton_cholqr_reorth_gram2(
         g2_part = torch.empty((B, SPLIT_M, R, R), device=device, dtype=torch.float32)
         _cholqr_reorth_gram2_kernel[(B, SPLIT_M)](
             q1_io, basis, ca.contiguous(), g2_part,
-            M, R=R, RP=RP, BM=BM, SPLIT_M=SPLIT_M, num_warps=4,
+            M, R=R, RP=RP, BM=BM, SPLIT_M=SPLIT_M, num_warps=4, num_stages=2,
         )
         return g2_part.sum(dim=1)
 
@@ -1169,7 +1169,7 @@ def triton_jacobi_svd(
         _jacobi_svd_kernel[(B,)](
             A_c, WT, VT, U, S, Vh, conv,
             N=N, P=P, H=H, TOL=tol, MAX_SWEEPS=max_sweeps,
-            NEED_BARRIER=(nw > 1), num_warps=nw,
+            NEED_BARRIER=(nw > 1), num_warps=nw, num_stages=2,
         )
     return U, S, Vh, conv
 
@@ -1267,7 +1267,7 @@ def triton_update_basis_and_argmax(
 
         _update_basis_argmax_kernel[(B, SPLIT_M)](
             b_old, q1, c1.contiguous(), c2.contiguous(), out, p_abs, p_val,
-            M, R=R, RP=RP, BM=BM, SPLIT_M=SPLIT_M, FIND_ARGMAX=find_argmax, num_warps=4,
+            M, R=R, RP=RP, BM=BM, SPLIT_M=SPLIT_M, FIND_ARGMAX=find_argmax, num_warps=4, num_stages=2,
         )
         if not find_argmax:
             return None
@@ -1403,7 +1403,7 @@ def triton_ts_xt_y(X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
         BM, SPLIT_M = _choose_split_m(B, M, max(RP1, RP2))
         part = torch.empty((B, SPLIT_M, R1, R2), device=device, dtype=torch.float32)
         _ts_xt_y_splitk_kernel[(B, SPLIT_M)](
-            X_c, Y_c, part, M, R1=R1, R2=R2, RP1=RP1, RP2=RP2, BM=BM, SPLIT_M=SPLIT_M, num_warps=4,
+            X_c, Y_c, part, M, R1=R1, R2=R2, RP1=RP1, RP2=RP2, BM=BM, SPLIT_M=SPLIT_M, num_warps=4, num_stages=2,
         )
         return part.sum(dim=1)
 

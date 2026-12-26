@@ -58,6 +58,12 @@ class _RMSNorm(nn.Module):
 
 
 def _situ(hidden, gate):
+    if hidden.dtype == torch.float16:
+        hf, gf = hidden.float(), gate.float()
+        return (
+            (4.0 * torch.tanh(gf / 4.0) * torch.sigmoid(gf))
+            * (25.0 * torch.tanh(hf / 25.0))
+        ).to(hidden.dtype)
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (
         25.0 * torch.tanh(hidden / 25.0)
     )
@@ -129,6 +135,19 @@ class _TextBlock(nn.Module):
         self.ffn_down = nn.Linear(ffn_dim, dim)
 
     def forward(self, x, rope, packed):
+        compute_dtype = rope.dtype
+        if x.dtype is torch.float16 or (
+            x.dtype is torch.float32 and compute_dtype is torch.float16
+        ):
+            out_dtype = x.dtype
+            xf = x.float() if x.dtype is torch.float16 else x
+            q, k, v = self.qkv(self.norm1(xf).to(compute_dtype)).chunk(3, -1)
+            q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
+            k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
+            xf = xf + self.proj(_attention(q, k, v, rope, self.heads, packed)[0]).float()
+            y = self.norm2(xf).to(compute_dtype)
+            xf = xf + self.ffn_down(_situ(self.ffn_up(y), self.ffn_gate(y))).float()
+            return xf.to(out_dtype) if out_dtype is not torch.float32 else xf
         q, k, v = self.qkv(self.norm1(x)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
@@ -145,9 +164,12 @@ class _TextProjection(nn.Module):
 
     def forward(self, x, rope, packed):
         x = self.proj(x)
+        fp16_res = x.dtype is torch.float16
+        if fp16_res:
+            x = x.float()
         for block in self.blocks:
             x = block(x, rope, packed)
-        return x
+        return x.to(rope.dtype) if fp16_res else x
 
 
 class _Block(nn.Module):
@@ -206,8 +228,17 @@ class _Block(nn.Module):
             x = apply_sm89_res_gate(x, ffn_out, mod_c, sid, 5)
             return x if aux is None else (x, aux)
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        y = self.norm1(x) * (1 + scale_a) + shift_a
-        y = y.to(dtype)
+        compute_dtype = modulation.dtype
+        fp32_res = dtype is torch.float16 or (
+            dtype is torch.float32 and compute_dtype is torch.float16
+        )
+        if fp32_res:
+            x_in_dtype = dtype
+            if dtype is torch.float16:
+                x = x.float()
+            y = (self.norm1(x) * (1 + scale_a.float()) + shift_a.float()).to(compute_dtype)
+        else:
+            y = (self.norm1(x) * (1 + scale_a) + shift_a).to(dtype)
         qkv = apply_shared_frozen_qkv(self.proj["q"], self.proj["k"], self.proj["v"], y)
         if qkv is not None:
             q_raw, k_raw, v_raw = qkv
@@ -219,8 +250,12 @@ class _Block(nn.Module):
         o_out = apply_sm89_frozen_linear(self.proj["o"], attn_out)
         if o_out is None:
             o_out = self.proj["o"](attn_out)
-        x = x + o_out * gate_a
-        y = (self.norm2(x) * (1 + scale_f) + shift_f).to(dtype)
+        if fp32_res:
+            x = x + o_out.float() * gate_a.float()
+            y = (self.norm2(x) * (1 + scale_f.float()) + shift_f.float()).to(compute_dtype)
+        else:
+            x = x + o_out * gate_a
+            y = (self.norm2(x) * (1 + scale_f) + shift_f).to(dtype)
         ffn_out = apply_sm89_frozen_ffn(
             self.proj["ffn_up_gate"], self.proj["ffn_down"], y
         )
@@ -233,7 +268,12 @@ class _Block(nn.Module):
             ffn_out = apply_sm89_frozen_linear(self.proj["ffn_down"], s_out)
             if ffn_out is None:
                 ffn_out = self.proj["ffn_down"](s_out)
-        x = x + ffn_out * gate_f
+        if fp32_res:
+            x = x + ffn_out.float() * gate_f.float()
+            if x_in_dtype is not torch.float32:
+                x = x.to(x_in_dtype)
+        else:
+            x = x + ffn_out * gate_f
         return x if aux is None else (x, aux)
 
 
@@ -460,15 +500,21 @@ class MOSSImage(nn.Module):
         video = self.video_embedder(
             torch.cat([x.squeeze(2).flatten(2).transpose(1, 2) for x in xs], 1)
         )
+        compute_dtype = video.dtype
+        fp16_res = compute_dtype is torch.float16
         ropes = [
-            self.rope(s[-2], s[-1], nt, video.device).to(video.dtype)
+            self.rope(s[-2], s[-1], nt, video.device).to(compute_dtype)
             for s, nt in zip(shapes, tlens)
         ]
-        text = self.text_embedder.proj(torch.cat(contexts, 1).to(video.dtype))
+        text = self.text_embedder.proj(torch.cat(contexts, 1).to(compute_dtype))
         text_rope = torch.cat([r[:, ni:] for r, ni in zip(ropes, ilens)], 1)
         tp = packed(tlens)
+        if fp16_res:
+            text = text.float()
         for block in self.text_embedder.blocks:
             text = self._run(self.text_forward, block, text, text_rope, tp)
+        if fp16_res:
+            video = video.float()
         x = torch.cat(
             [
                 torch.cat((a, b), 1)
@@ -515,7 +561,13 @@ class MOSSImage(nn.Module):
         outputs = []
         for i, (part, ni, shape) in enumerate(zip(x.split(lengths, 1), ilens, shapes)):
             y = self.final_norm_video(part[:, :ni])
-            y = y * (1 + head[i : i + 1, 1, None]) + head[i : i + 1, 0, None]
+            if fp16_res:
+                y = (
+                    y * (1 + head[i : i + 1, 1, None].float())
+                    + head[i : i + 1, 0, None].float()
+                ).to(compute_dtype)
+            else:
+                y = y * (1 + head[i : i + 1, 1, None]) + head[i : i + 1, 0, None]
             outputs.append(self.final_linear_video(y).transpose(1, 2).reshape(shape))
         prediction = outputs if isinstance(hidden_states, list) else torch.cat(outputs)
         if keymask is not None:

@@ -47,6 +47,36 @@ def _triton_jit(fn):
     return _unavail
 
 
+_BF16_SM_CACHE: dict[int, bool] = {}
+
+
+def _device_supports_bf16_triton(device: torch.device) -> bool:
+    """Return True when ``device`` is SM 8.0+ (hardware BF16 supported by Triton PTX)."""
+    if device.type != "cuda":
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _BF16_SM_CACHE.get(idx)
+    if cached is None:
+        cached = torch.cuda.get_device_capability(idx) >= (8, 0)
+        _BF16_SM_CACHE[idx] = cached
+    return cached
+
+
+def _has_bf16_tensor(*tensors: Any) -> bool:
+    """Return True if any non-None tensor or SDNQ backing buffer has dtype ``torch.bfloat16``."""
+    for t in tensors:
+        if t is None:
+            continue
+        if getattr(t, "dtype", None) == torch.bfloat16:
+            return True
+        if hasattr(t, "sdnq_dequantizer"):
+            for attr in ("weight", "scale", "zero_point"):
+                sub = getattr(t, attr, None)
+                if sub is not None and getattr(sub, "dtype", None) == torch.bfloat16:
+                    return True
+    return False
+
+
 def mnd_kernels_enabled(device: torch.device) -> bool:
     if not _HAS_TRITON or device.type != "cuda":
         return False
@@ -222,26 +252,46 @@ def sm89_nexus_shift_sdnq(
     need_shift: bool,
 ) -> None:
     """Single-launch fused Nexus u_sum update + deterministic INT8 SDNQTensor trial shift."""
+    dev = p.weight.device
     M, N = p.weight.shape
+    if not _device_supports_bf16_triton(dev) and _has_bf16_tensor(
+        orig_w, orig_s, grad, u_sum, inv_norm_t, p.weight, p.scale
+    ):
+        u = grad.to(dtype=torch.float32) * inv_norm_t.to(dtype=torch.float32)
+        u_tot = u if first_step else (u_sum.to(dtype=torch.float32) + u)
+        u_sum.copy_(u_tot.to(dtype=u_sum.dtype))
+        if need_shift:
+            p_sh = (
+                orig_w.to(dtype=torch.float32) * orig_s.to(dtype=torch.float32).view(M, 1)
+                - float(gamma) * u_tot.view(M, N)
+            )
+            new_s = p_sh.abs().amax(dim=1).clamp_min(1e-12) * (1.0 / 127.0)
+            q = torch.round(p_sh / new_s.view(M, 1)).clamp(-127.0, 127.0).to(torch.int8)
+            p.scale.view(M).copy_(new_s)
+            p.weight.copy_(q)
+        return
+
     g2 = grad.contiguous().view(M, N)
     u2 = u_sum.view(M, N)
     BLOCK_N = min(2048, max(64, triton.next_power_of_2(N)))
     nw = 8 if BLOCK_N >= 1024 else 4
-    _nexus_shift_sdnq_kernel[(M,)](
-        orig_w,
-        orig_s.view(M),
-        g2,
-        u2,
-        p.weight,
-        p.scale.view(M),
-        inv_norm_t,
-        float(gamma),
-        N,
-        FIRST_STEP=first_step,
-        NEED_SHIFT=need_shift,
-        BLOCK_N=BLOCK_N,
-        num_warps=nw,
-    )
+    with torch.cuda.device(dev):
+        _nexus_shift_sdnq_kernel[(M,)](
+            orig_w,
+            orig_s.view(M),
+            g2,
+            u2,
+            p.weight,
+            p.scale.view(M),
+            inv_norm_t,
+            float(gamma),
+            N,
+            FIRST_STEP=first_step,
+            NEED_SHIFT=need_shift,
+            BLOCK_N=BLOCK_N,
+            num_warps=nw,
+            num_stages=2,
+        )
 
 
 def sm89_nexus_shift_dense(
@@ -256,22 +306,35 @@ def sm89_nexus_shift_dense(
     need_shift: bool,
 ) -> None:
     """Single-launch fused Nexus u_sum update + dense BF16/FP32 trial shift."""
+    dev = p.device
+    if not _device_supports_bf16_triton(dev) and _has_bf16_tensor(
+        p, orig, grad, u_sum, inv_norm_t
+    ):
+        u = grad.to(dtype=torch.float32) * inv_norm_t.to(dtype=torch.float32)
+        u_tot = u if first_step else (u_sum.to(dtype=torch.float32) + u)
+        u_sum.copy_(u_tot.to(dtype=u_sum.dtype))
+        if need_shift:
+            p.data.copy_((orig.to(dtype=torch.float32) - float(gamma) * u_tot).to(dtype=p.dtype))
+        return
+
     numel = p.numel()
     BLOCK = 1024
     grid = (triton.cdiv(numel, BLOCK),)
-    _nexus_shift_dense_kernel[grid](
-        orig.contiguous(),
-        grad.contiguous(),
-        u_sum,
-        p.data,
-        inv_norm_t,
-        float(gamma),
-        numel,
-        FIRST_STEP=first_step,
-        NEED_SHIFT=need_shift,
-        BLOCK=BLOCK,
-        num_warps=4,
-    )
+    with torch.cuda.device(dev):
+        _nexus_shift_dense_kernel[grid](
+            orig.contiguous(),
+            grad.contiguous(),
+            u_sum,
+            p.data,
+            inv_norm_t,
+            float(gamma),
+            numel,
+            FIRST_STEP=first_step,
+            NEED_SHIFT=need_shift,
+            BLOCK=BLOCK,
+            num_warps=4,
+            num_stages=2,
+        )
 
 
 # ============================================================================
@@ -920,11 +983,17 @@ def can_use_fused_mnd_2d(
     needs_kahan: bool,
     m_offloaded: bool,
     use_angular_ball: bool,
+    grad: Optional[torch.Tensor] = None,
 ) -> bool:
     if not mnd_kernels_enabled(p.device):
         return False
     if num_sweeps != 1 or m_offloaded:
         return False
+    g_check = grad if grad is not None else p.grad
+    if not _device_supports_bf16_triton(p.device):
+        # Guard against compiling tl.bfloat16 PTX on SM < 8.0 (e.g. Turing / Tesla T4).
+        if _has_bf16_tensor(p, g_check, m_state):
+            return False
     if needs_kahan and (hasattr(p, "sdnq_dequantizer") or p.dtype != torch.bfloat16):
         return False
     if p.ndim < 2 or p.dtype == torch.float64:
@@ -1183,6 +1252,36 @@ def sm89_mnd_step_2d(
     device = grad_2d.device
     p_sdnq = hasattr(p, "sdnq_dequantizer")
     m_quant = hasattr(m_state, "sdnq_dequantizer")
+    if not _device_supports_bf16_triton(device) and _has_bf16_tensor(
+        p, grad_2d, m_state, r_buf, c_buf, r_ref, lr_t, kahan_comp
+    ):
+        from .mnd import _mnd_step_param
+
+        state_dtype = r_buf.dtype
+        m_work = m_state.dequantize(dtype=state_dtype) if m_quant else m_state
+        if p_sdnq:
+            p_work = p.dequantize(dtype=state_dtype).contiguous().view(m, n)
+            _mnd_step_param(
+                p_work, grad_2d, m_work, r_buf, c_buf, r_ref, None,
+                lr_t, beta, prior_w, sample_w, eps, weight_decay,
+                centered, 1, use_angular_ball, angular_ball_clip, cautious,
+            )
+            p.copy_(p_work.view(p.shape))
+        else:
+            p_data = p.detach()
+            p_contig = p_data.is_contiguous()
+            p_2d = p_data.view(m, n) if p_contig else p_data.contiguous().view(m, n)
+            _mnd_step_param(
+                p_2d, grad_2d, m_work, r_buf, c_buf, r_ref, kahan_comp,
+                lr_t, beta, prior_w, sample_w, eps, weight_decay,
+                centered, 1, use_angular_ball, angular_ball_clip, cautious,
+            )
+            if not p_contig:
+                p.copy_(p_2d.view(p.shape))
+        if m_quant:
+            m_state.copy_(m_work)
+        return
+
     use_sr = bool(getattr(p.sdnq_dequantizer, "use_stochastic_rounding", True)) if p_sdnq else False
     has_kahan = (not p_sdnq) and (kahan_comp is not None) and (p.dtype == torch.bfloat16)
     p_bf16_sr = (not p_sdnq) and (not has_kahan) and bf16_sr and (p.dtype == torch.bfloat16)
@@ -1202,127 +1301,91 @@ def sm89_mnd_step_2d(
     num_m = triton.cdiv(m, BM)
     num_n = triton.cdiv(n, BN)
 
-    scratch = _get_scratch(device, m, n, num_m)
-    rows = scratch["rows"]
-    r_plus = rows[0]
-    isqrt_r = rows[1]
-    u_sq_row = rows[2]
-    p_sq_row = rows[3]
-    u_dp_row = rows[4]
-    g_dp_row = rows[5]
-    c_dp_row = rows[6]
-    c_sq_row = rows[7]
-    isqrt_c = scratch["isqrt_c"]
-    c_part = scratch["c_part"]
-    scalars_a = scratch["scalars"][:8]
-    params_vec = scratch["scalars"][8:]
+    with torch.cuda.device(device):
+        scratch = _get_scratch(device, m, n, num_m)
+        rows = scratch["rows"]
+        r_plus = rows[0]
+        isqrt_r = rows[1]
+        u_sq_row = rows[2]
+        p_sq_row = rows[3]
+        u_dp_row = rows[4]
+        g_dp_row = rows[5]
+        c_dp_row = rows[6]
+        c_sq_row = rows[7]
+        isqrt_c = scratch["isqrt_c"]
+        c_part = scratch["c_part"]
+        scalars_a = scratch["scalars"][:8]
+        params_vec = scratch["scalars"][8:]
 
-    # Pass 1: r_plus
-    _mnd_pass1_r_kernel[(m,)](
-        grad_2d,
-        m_w,
-        m_s,
-        m_zp,
-        r_buf,
-        c_buf,
-        r_plus,
-        n,
-        float(prior_w),
-        float(sample_w) / float(n),
-        float(eps),
-        CENTERED=centered,
-        M_QUANT=m_quant,
-        BLOCK_N=BLOCK_N,
-        num_warps=nw_row,
-    )
-
-    # Pass 2: c_plus partial sums + in-place m_state EMA update (+ stochastic uint8 quant if M_QUANT)
-    _mnd_pass2_c_and_m_kernel[(num_m, num_n)](
-        grad_2d,
-        m_w,
-        m_s,
-        m_zp,
-        r_plus,
-        c_part,
-        m,
-        n,
-        float(beta),
-        float(1.0 - beta),
-        float(eps),
-        int(seed_m) & 0x7FFFFFFF,
-        CENTERED=centered,
-        M_QUANT=m_quant,
-        BM=BM,
-        BN=BN,
-        num_warps=4,
-    )
-
-    # Single-block finalize (r_buf, c_buf, isqrt_r, isqrt_c) on GPU
-    _mnd_finalize_rc_kernel[(1,)](
-        r_plus,
-        r_buf,
-        c_part,
-        c_buf,
-        isqrt_r,
-        isqrt_c,
-        m,
-        n,
-        num_m,
-        float(prior_w),
-        float(sample_w) / float(m),
-        float(eps),
-        BLOCK_M=1024,
-        BLOCK_N=1024,
-        num_warps=4,
-    )
-
-    single_tile = n <= BLOCK_N
-
-    if use_angular_ball:
-        numel = float(m * n)
-        norm_eps = max(float(eps), 1e-12)
-
-        _mnd_pass3a_ball_stats_kernel[(m,)](
-            p_w,
-            p_s,
-            kahan_buf,
+        # Pass 1: r_plus
+        _mnd_pass1_r_kernel[(m,)](
             grad_2d,
             m_w,
             m_s,
             m_zp,
-            isqrt_r,
-            isqrt_c,
-            u_sq_row,
-            p_sq_row,
-            u_dp_row,
-            g_dp_row,
+            r_buf,
+            c_buf,
+            r_plus,
             n,
-            P_SDNQ=p_sdnq,
-            HAS_KAHAN=has_kahan,
+            float(prior_w),
+            float(sample_w) / float(n),
+            float(eps),
+            CENTERED=centered,
             M_QUANT=m_quant,
-            CAUTIOUS=cautious,
             BLOCK_N=BLOCK_N,
             num_warps=nw_row,
+            num_stages=2,
         )
 
-        _mnd_ball_scalars_a_kernel[(1,)](
-            u_sq_row,
-            p_sq_row,
-            u_dp_row,
-            g_dp_row,
-            scalars_a,
+        # Pass 2: c_plus partial sums + in-place m_state EMA update (+ stochastic uint8 quant if M_QUANT)
+        _mnd_pass2_c_and_m_kernel[(num_m, num_n)](
+            grad_2d,
+            m_w,
+            m_s,
+            m_zp,
+            r_plus,
+            c_part,
             m,
-            numel,
-            float(angular_ball_clip) if angular_ball_clip is not None else 1.0,
-            norm_eps,
-            HAS_CLIP=(angular_ball_clip is not None),
-            CAUTIOUS=cautious,
-            BLOCK_M=1024,
+            n,
+            float(beta),
+            float(1.0 - beta),
+            float(eps),
+            int(seed_m) & 0x7FFFFFFF,
+            CENTERED=centered,
+            M_QUANT=m_quant,
+            BM=BM,
+            BN=BN,
             num_warps=4,
+            num_stages=2,
         )
 
-        if cautious:
-            _mnd_pass3b_cautious_perp_kernel[(m,)](
+        # Single-block finalize (r_buf, c_buf, isqrt_r, isqrt_c) on GPU
+        _mnd_finalize_rc_kernel[(1,)](
+            r_plus,
+            r_buf,
+            c_part,
+            c_buf,
+            isqrt_r,
+            isqrt_c,
+            m,
+            n,
+            num_m,
+            float(prior_w),
+            float(sample_w) / float(m),
+            float(eps),
+            BLOCK_M=1024,
+            BLOCK_N=1024,
+            num_warps=4,
+            num_stages=2,
+        )
+
+        single_tile = n <= BLOCK_N
+
+        if use_angular_ball:
+            numel = float(m * n)
+            norm_eps = max(float(eps), 1e-12)
+
+            _mnd_pass3a_ball_stats_kernel[(m,)](
                 p_w,
                 p_s,
                 kahan_buf,
@@ -1332,99 +1395,146 @@ def sm89_mnd_step_2d(
                 m_zp,
                 isqrt_r,
                 isqrt_c,
-                scalars_a,
-                c_dp_row,
-                c_sq_row,
+                u_sq_row,
+                p_sq_row,
+                u_dp_row,
+                g_dp_row,
                 n,
                 P_SDNQ=p_sdnq,
                 HAS_KAHAN=has_kahan,
                 M_QUANT=m_quant,
+                CAUTIOUS=cautious,
                 BLOCK_N=BLOCK_N,
                 num_warps=nw_row,
+                num_stages=2,
             )
 
-        _mnd_ball_scalars_b_kernel[(1,)](
-            scalars_a,
-            c_dp_row,
-            c_sq_row,
-            r_ref,
-            lr_t,
-            params_vec,
-            m,
-            math.sqrt(numel),
-            float(weight_decay),
-            float(angular_ball_clip) if angular_ball_clip is not None else 1.0,
-            norm_eps,
-            CAUTIOUS=cautious,
-            HAS_WD=(weight_decay > 0.0),
-            BLOCK_M=1024,
-            num_warps=4,
-        )
+            _mnd_ball_scalars_a_kernel[(1,)](
+                u_sq_row,
+                p_sq_row,
+                u_dp_row,
+                g_dp_row,
+                scalars_a,
+                m,
+                numel,
+                float(angular_ball_clip) if angular_ball_clip is not None else 1.0,
+                norm_eps,
+                HAS_CLIP=(angular_ball_clip is not None),
+                CAUTIOUS=cautious,
+                BLOCK_M=1024,
+                num_warps=4,
+                num_stages=2,
+            )
 
-        _mnd_pass4_ball_update_kernel[(m,)](
-            p_w,
-            p_s,
-            kahan_buf,
-            grad_2d,
-            m_w,
-            m_s,
-            m_zp,
-            isqrt_r,
-            isqrt_c,
-            params_vec,
-            n,
-            int(seed_p) & 0x7FFFFFFF,
-            P_SDNQ=p_sdnq,
-            USE_SR=use_sr,
-            HAS_KAHAN=has_kahan,
-            P_BF16_SR=p_bf16_sr,
-            M_QUANT=m_quant,
-            CAUTIOUS=cautious,
-            SINGLE_TILE=single_tile,
-            BLOCK_N=BLOCK_N,
-            num_warps=nw_row,
-        )
-    else:
-        if cautious:
-            _mnd_euc_cautious_mean_kernel[(m,)](
+            if cautious:
+                _mnd_pass3b_cautious_perp_kernel[(m,)](
+                    p_w,
+                    p_s,
+                    kahan_buf,
+                    grad_2d,
+                    m_w,
+                    m_s,
+                    m_zp,
+                    isqrt_r,
+                    isqrt_c,
+                    scalars_a,
+                    c_dp_row,
+                    c_sq_row,
+                    n,
+                    P_SDNQ=p_sdnq,
+                    HAS_KAHAN=has_kahan,
+                    M_QUANT=m_quant,
+                    BLOCK_N=BLOCK_N,
+                    num_warps=nw_row,
+                    num_stages=2,
+                )
+
+            _mnd_ball_scalars_b_kernel[(1,)](
+                scalars_a,
+                c_dp_row,
+                c_sq_row,
+                r_ref,
+                lr_t,
+                params_vec,
+                m,
+                math.sqrt(numel),
+                float(weight_decay),
+                float(angular_ball_clip) if angular_ball_clip is not None else 1.0,
+                norm_eps,
+                CAUTIOUS=cautious,
+                HAS_WD=(weight_decay > 0.0),
+                BLOCK_M=1024,
+                num_warps=4,
+                num_stages=2,
+            )
+
+            _mnd_pass4_ball_update_kernel[(m,)](
+                p_w,
+                p_s,
+                kahan_buf,
                 grad_2d,
                 m_w,
                 m_s,
                 m_zp,
-                u_sq_row,
+                isqrt_r,
+                isqrt_c,
+                params_vec,
                 n,
+                int(seed_p) & 0x7FFFFFFF,
+                P_SDNQ=p_sdnq,
+                USE_SR=use_sr,
+                HAS_KAHAN=has_kahan,
+                P_BF16_SR=p_bf16_sr,
                 M_QUANT=m_quant,
+                CAUTIOUS=cautious,
+                SINGLE_TILE=single_tile,
                 BLOCK_N=BLOCK_N,
                 num_warps=nw_row,
+                num_stages=2,
             )
-            caut_scale = (u_sq_row[:m].sum() / float(m * n)).clamp_min(1e-3).reciprocal()
         else:
-            caut_scale = torch.ones((), device=device, dtype=torch.float32)
+            if cautious:
+                _mnd_euc_cautious_mean_kernel[(m,)](
+                    grad_2d,
+                    m_w,
+                    m_s,
+                    m_zp,
+                    u_sq_row,
+                    n,
+                    M_QUANT=m_quant,
+                    BLOCK_N=BLOCK_N,
+                    num_warps=nw_row,
+                    num_stages=2,
+                )
+                caut_scale = (u_sq_row[:m].sum() / float(m * n)).clamp_min(1e-3).reciprocal()
+            else:
+                caut_scale = torch.ones((), device=device, dtype=torch.float32)
 
-        lr_f = float(lr_t.item()) if lr_t.ndim == 0 else float(lr_t)
-        wd_mul = 1.0 - lr_f * float(weight_decay) if weight_decay != 0.0 else 1.0
-        _mnd_pass4_euc_update_kernel[(m,)](
-            p_w,
-            p_s,
-            kahan_buf,
-            grad_2d,
-            m_w,
-            m_s,
-            m_zp,
-            isqrt_r,
-            isqrt_c,
-            caut_scale,
-            lr_f,
-            wd_mul,
-            n,
-            int(seed_p) & 0x7FFFFFFF,
-            P_SDNQ=p_sdnq,
-            USE_SR=use_sr,
-            HAS_KAHAN=has_kahan,
-            P_BF16_SR=p_bf16_sr,
-            M_QUANT=m_quant,
-            CAUTIOUS=cautious,
-            SINGLE_TILE=single_tile,
-            BLOCK_N=BLOCK_N,
-            num_warps=nw_row,
-        )
+            lr_f = float(lr_t.item()) if lr_t.ndim == 0 else float(lr_t)
+            wd_mul = 1.0 - lr_f * float(weight_decay) if weight_decay != 0.0 else 1.0
+            _mnd_pass4_euc_update_kernel[(m,)](
+                p_w,
+                p_s,
+                kahan_buf,
+                grad_2d,
+                m_w,
+                m_s,
+                m_zp,
+                isqrt_r,
+                isqrt_c,
+                caut_scale,
+                lr_f,
+                wd_mul,
+                n,
+                int(seed_p) & 0x7FFFFFFF,
+                P_SDNQ=p_sdnq,
+                USE_SR=use_sr,
+                HAS_KAHAN=has_kahan,
+                P_BF16_SR=p_bf16_sr,
+                M_QUANT=m_quant,
+                CAUTIOUS=cautious,
+                SINGLE_TILE=single_tile,
+                BLOCK_N=BLOCK_N,
+                num_warps=nw_row,
+                num_stages=2,
+            )

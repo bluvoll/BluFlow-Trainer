@@ -228,7 +228,13 @@ def encode_prompts(components, prompts, device, max_length):
             text, return_tensors="pt", truncation=True, max_length=max_length
         ).to(device)
         result = components.text_encoder(**inputs, use_cache=False, return_dict=True)
-        rows.append(result.last_hidden_state[0])
+        row = result.last_hidden_state[0]
+        if not bool(torch.isfinite(row).all()):
+            raise FloatingPointError(
+                f"MOSS text encoder produced non-finite hidden states (dtype={row.dtype}); "
+                "FP16 overflow detected — load the text encoder in float32/bfloat16."
+            )
+        rows.append(row)
     hidden = torch.nn.utils.rnn.pad_sequence(rows, batch_first=True)
     lengths = torch.tensor([len(row) for row in rows], device=device)
     return hidden, torch.arange(hidden.shape[1], device=device)[None] < lengths[:, None]

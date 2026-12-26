@@ -329,55 +329,56 @@ def _launch_unlocked_mm(
     capability, sm_count = _device_meta(dev_idx)
     BM, BN, BK, nw, ns = _select_tile_cfg(M, N, K, layout, capability, sm_count)
 
-    # Ensure expected contiguity for the chosen layout so cp.async vectorizes cleanly.
-    if layout == 0:
-        if a.stride(1) != 1:
-            a = a.contiguous()
-        if b.stride(0) != 1:
-            b = b.t().contiguous().t()
-    elif layout == 1:
-        if a.stride(1) != 1:
-            a = a.contiguous()
-        if b.stride(1) != 1:
-            b = b.contiguous()
-    else:  # layout == 2 (TN)
-        if a.stride(0) != 1:
-            a = a.t().contiguous().t()
-        if b.stride(1) != 1:
-            b = b.contiguous()
+    with torch.cuda.device(dev_idx):
+        # Ensure expected contiguity for the chosen layout so cp.async vectorizes cleanly.
+        if layout == 0:
+            if a.stride(1) != 1:
+                a = a.contiguous()
+            if b.stride(0) != 1:
+                b = b.t().contiguous().t()
+        elif layout == 1:
+            if a.stride(1) != 1:
+                a = a.contiguous()
+            if b.stride(1) != 1:
+                b = b.contiguous()
+        else:  # layout == 2 (TN)
+            if a.stride(0) != 1:
+                a = a.t().contiguous().t()
+            if b.stride(1) != 1:
+                b = b.contiguous()
 
-    # Alignment requirement for vectorized tl.max_contiguous loads:
-    # NT: K % 8 == 0; NN: K % 8 == 0 and N % 8 == 0; TN: M % 8 == 0 and N % 8 == 0.
-    aligned = (
-        (layout == 0 and K % 8 == 0)
-        or (layout == 1 and K % 8 == 0 and N % 8 == 0)
-        or (layout == 2 and M % 8 == 0 and N % 8 == 0)
-    )
-    if not aligned:
-        out = torch.mm(a, b)
-        if bias is not None:
-            out = out + bias
-        return out
+        # Alignment requirement for vectorized tl.max_contiguous loads:
+        # NT: K % 8 == 0; NN: K % 8 == 0 and N % 8 == 0; TN: M % 8 == 0 and N % 8 == 0.
+        aligned = (
+            (layout == 0 and K % 8 == 0)
+            or (layout == 1 and K % 8 == 0 and N % 8 == 0)
+            or (layout == 2 and M % 8 == 0 and N % 8 == 0)
+        )
+        if not aligned:
+            out = torch.mm(a, b)
+            if bias is not None:
+                out = out + bias
+            return out
 
-    has_bias = bias is not None
-    if has_bias and not bias.is_contiguous():
-        bias = bias.contiguous()
+        has_bias = bias is not None
+        if has_bias and not bias.is_contiguous():
+            bias = bias.contiguous()
 
-    c = torch.empty((M, N), device=a.device, dtype=a.dtype)
-    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
-    _unlocked_fp32_gemm_kernel[grid](
-        a, b, bias if has_bias else c, c,
-        M, N, K,
-        a.stride(0), a.stride(1),
-        b.stride(0), b.stride(1),
-        c.stride(0), c.stride(1),
-        LAYOUT=layout,
-        HAS_BIAS=has_bias,
-        EVEN_K=(K % BK == 0),
-        BM=BM, BN=BN, BK=BK, GM=8,
-        num_warps=nw,
-        num_stages=ns,
-    )
+        c = torch.empty((M, N), device=a.device, dtype=a.dtype)
+        grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
+        _unlocked_fp32_gemm_kernel[grid](
+            a, b, bias if has_bias else c, c,
+            M, N, K,
+            a.stride(0), a.stride(1),
+            b.stride(0), b.stride(1),
+            c.stride(0), c.stride(1),
+            LAYOUT=layout,
+            HAS_BIAS=has_bias,
+            EVEN_K=(K % BK == 0),
+            BM=BM, BN=BN, BK=BK, GM=8,
+            num_warps=nw,
+            num_stages=ns,
+        )
     return c
 
 
@@ -572,16 +573,13 @@ def probe_fp32_accum_unlock(
     sm_count = props.multi_processor_count
     gpu_name = props.name
     _DEV_META_CACHE[dev_idx] = (cap, sm_count)
-    expected_tf, expected_src = lookup_expected_locked_tflops(
-        gpu_name, sm_count, cap, device_index=dev_idx
-    )
 
     flag = os.environ.get("BLUFLOW_UNLOCKED_LINEAR", "").strip().lower()
     if flag in ("0", "false", "off", "no"):
         res = UnlockProbeResult(
             device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
             dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
-            expected_locked_tflops=expected_tf, expected_source=expected_src,
+            expected_locked_tflops=0.0, expected_source="skipped",
             speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
             fp32_accum_verified=False, enabled=False,
             reason="disabled via BLUFLOW_UNLOCKED_LINEAR=0",
@@ -595,7 +593,7 @@ def probe_fp32_accum_unlock(
         res = UnlockProbeResult(
             device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
             dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
-            expected_locked_tflops=expected_tf, expected_source=expected_src,
+            expected_locked_tflops=0.0, expected_source="skipped",
             speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
             fp32_accum_verified=False, enabled=False, reason=reason,
         )
@@ -606,7 +604,7 @@ def probe_fp32_accum_unlock(
     norm_gpu = gpu_name.upper()
     # Datacenter/workstation GPUs (e.g. Colab Tesla T4, L4, L40, Quadro, RTX A-series)
     # do not use the consumer GeForce unlock path; skip probing them unless forced so we
-    # never waste startup time, Triton compilation, or VRAM on e.g. Colab T4.
+    # never waste startup time, nvidia-smi subprocesses, Triton compilation, or VRAM on e.g. Colab T4.
     is_non_geforce_server = (
         "GEFORCE" not in norm_gpu
         and any(tok in norm_gpu for tok in ("TESLA", "T4", "QUADRO", "RTX A", " L4", "L40", "A10", "A16", "A40", "A100", "H100"))
@@ -615,13 +613,17 @@ def probe_fp32_accum_unlock(
         res = UnlockProbeResult(
             device_index=dev_idx, gpu_name=gpu_name, capability=cap, sm_count=sm_count,
             dtype=dtype, triton_tflops=0.0, cublas_tflops=0.0,
-            expected_locked_tflops=expected_tf, expected_source=expected_src,
+            expected_locked_tflops=0.0, expected_source="skipped",
             speedup_vs_cublas=1.0, speedup_vs_expected=0.0,
             fp32_accum_verified=False, enabled=False,
             reason="non-GeForce datacenter/workstation GPU (skipped)",
         )
         _PROBE_CACHE[cache_key] = res
         return res
+
+    expected_tf, expected_src = lookup_expected_locked_tflops(
+        gpu_name, sm_count, cap, device_index=dev_idx
+    )
 
     try:
         with torch.cuda.device(dev_idx), torch.no_grad():

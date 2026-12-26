@@ -14,6 +14,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
+from .stream_load import release_file_page_cache
+
 ASSETS = Path(__file__).with_name("assets") / "anima"
 
 WAN_LATENTS_MEAN: tuple[float, ...] = (
@@ -163,6 +165,8 @@ def load_wan_vae(source: str | Path, dtype: torch.dtype = torch.float32):
         if mismatched:
             raise ValueError(f"{source}: Wan2.1 VAE directory has mismatched keys: {mismatched[:8]}")
         vae.requires_grad_(False).eval()
+        for weight_file in source.glob("*.safetensors"):
+            release_file_page_cache(weight_file)
         _validate_wan_vae(vae, source)
         return vae
 
@@ -170,6 +174,7 @@ def load_wan_vae(source: str | Path, dtype: torch.dtype = torch.float32):
         raise FileNotFoundError(f"Wan2.1 VAE file not found: {source}")
 
     state = load_file(str(source))
+    release_file_page_cache(source)
     for prefix in ("vae.", "first_stage_model.", "module."):
         if state and all(k.startswith(prefix) for k in state):
             state = {k[len(prefix) :]: v for k, v in state.items()}

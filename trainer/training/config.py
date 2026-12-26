@@ -325,6 +325,9 @@ class TrainConfig:
     nonfinite_patience: int = 3
     gradient_checkpointing: bool = True
     dtype: str = "bfloat16"
+    # Export dtype for saved checkpoints / LoRAs (None inherits train.dtype).
+    # Casting happens on CPU so Turing/T4 FP16+FP32-adapter runs can export standard BF16 LoRAs.
+    save_dtype: str | None = None
     compressed_adaln_dtype: str = "float32"
     seed: int = 42
     num_workers: int = 2
@@ -391,6 +394,10 @@ class TrainConfig:
             raise ValueError("train.moss_qkv_format must be auto, separated or fused")
         if self.model_family not in ("auto", "mage_flow", "flux3", "moss_image", "anima"):
             raise ValueError("train.model_family must be auto, mage_flow, flux3, moss_image or anima")
+        if self.save_dtype is not None and self.save_dtype not in ("bfloat16", "float16", "float32"):
+            raise ValueError(
+                f"train.save_dtype must be None, 'bfloat16', 'float16', or 'float32', got {self.save_dtype!r}"
+            )
         if not isinstance(self.grad_align, str) or self.grad_align.lower() not in ("none", "t3", "nexus"):
             raise ValueError("train.grad_align must be 'none', 't3', or 'nexus'")
         self.grad_align = self.grad_align.lower()
@@ -480,7 +487,7 @@ class TrainConfig:
         compile_backends = ("sdpa", "torch_varlen")
         if resolved_family in ("moss_image", "anima"):
             compile_backends += ("flash_attn_2",)
-        if self.compile and (not self.compile_regional or self.attention_backend not in compile_backends or self.compile not in ("default", "max-autotune-no-cudagraphs")):
+        if self.compile is not None and (not self.compile_regional or self.attention_backend not in compile_backends or self.compile not in ("default", "max-autotune-no-cudagraphs")):
             raise ValueError("Compile requires regional SDPA/torch_varlen (or flash_attn_2 for MOSS/Anima) and default/max-autotune-no-cudagraphs mode")
         if self.compressed_adaln_dtype not in ("float32", "bfloat16"):
             raise ValueError("train.compressed_adaln_dtype must be float32 or bfloat16")
@@ -492,13 +499,6 @@ class TrainConfig:
         if self.progress not in ("auto", "bar", "plain", "off"):
             raise ValueError(
                 f"train.progress must be auto|bar|plain|off, got {self.progress!r}")
-        if self.compile is not None and self.compile not in (
-            "default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"
-        ):
-            raise ValueError(
-                f"unknown train.compile mode: {self.compile!r}. Use one of 'default', "
-                f"'reduce-overhead', 'max-autotune', or omit it to disable."
-            )
 
 
 @dataclass
@@ -586,6 +586,15 @@ def validate_model_options(cfg):
         validate_weights_source(cfg)
     from ..tools.windows_toolchain import validate_windows_attention
     validate_windows_attention(cfg.train.attention_backend, cfg.train.pack_resolutions)
+    if cfg.train.dtype == "float16" and (
+        cfg.optimizer.gradient_release or cfg.optimizer.fused_optimizer_groups > 0
+    ):
+        raise ValueError(
+            "train.dtype='float16' cannot be combined with optimizer.gradient_release or "
+            "optimizer.fused_optimizer_groups > 0 (backward-hook optimizer steps run before "
+            "post-backward dynamic FP16 loss scaling can check and unscale gradients). "
+            "Disable optimizer.gradient_release and set optimizer.fused_optimizer_groups=0 for FP16 training."
+        )
     if cfg.train.activation_offload and cfg.self_flow.enabled:
         raise ValueError("Activation offload does not yet support Self-Flow's alternate forward")
     if cfg.paired_texture.scale and (cfg.flow.dual_timestep or cfg.self_flow.enabled
@@ -843,7 +852,9 @@ def load_config(path: str | Path) -> Config:
         if forbidden:
             raise ValueError(f'Staged resolution training is step-driven; remove train keys {sorted(forbidden)}')
     if raw.get("adapter", {}).get("kind") == "lycoris_lora":
-        raw.setdefault("train", {}).setdefault("compile", "default")
+        raw_train = raw.get("train", {})
+        if not raw_train.get("activation_offload") and raw_train.get("dtype") != "float16":
+            raw.setdefault("train", {}).setdefault("compile", "default")
 
     unknown = sorted(set(raw) - {f.name for f in fields(Config)})
     if unknown:
@@ -972,16 +983,6 @@ def load_config(path: str | Path) -> Config:
         raise ValueError("optimizer.gradient_release requires train.gradient_accumulation_steps=1")
     if cfg.optimizer.fused_optimizer_groups > 0 and cfg.train.gradient_accumulation_steps != 1:
         raise ValueError("optimizer.fused_optimizer_groups requires train.gradient_accumulation_steps=1")
-    if cfg.quant.mode == "training" and OPTIMIZERS[cfg.optimizer.kind].family != "SDNQ" and cfg.optimizer.kind != "mnd":
-        if cfg.optimizer.kind.startswith("optimi_"):
-            raise ValueError("Optimi does not yet support SDNQ training tensors. Use quant.mode='none' "
-                             "for full finetuning, or 'frozen' for adapters.")
-        sdnq_opts = ", ".join(k for k, s in OPTIMIZERS.items() if s.family == "SDNQ" or k == "mnd")
-        raise ValueError(
-            f"quant.mode='training' requires an SDNQ-compatible optimizer ({sdnq_opts}), "
-            f"got optimizer.kind={cfg.optimizer.kind!r}. Use quant.mode='none' for full finetuning "
-            f"with {cfg.optimizer.kind!r}, or switch to 'mnd' or an SDNQ optimizer such as 'adamw8bit'."
-        )
     if cfg.quant.mode == "frozen" and not cfg.is_lora:
         # A frozen-quantized base has no trainable weights at all, so this would run and produce
         # nothing. Caught here rather than after the model loads.

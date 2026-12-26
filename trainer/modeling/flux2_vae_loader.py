@@ -6,6 +6,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
+from .stream_load import release_file_page_cache
+
 
 def _validate_flux2_vae_bn(vae, source: Path) -> None:
     bn = getattr(vae, "bn", None)
@@ -54,9 +56,12 @@ def load_flux2_vae(source, dtype=torch.float32):
             raise ValueError(
                 f"{source}: FLUX.2 VAE directory has mismatched keys: {mismatched[:8]}"
             )
+        for weight_file in source.glob("*.safetensors"):
+            release_file_page_cache(weight_file)
         _validate_flux2_vae_bn(vae, source)
         return vae
     state = load_file(str(source))
+    release_file_page_cache(source)
     state = {
         k.removeprefix("first_stage_model.").removeprefix("module."): v
         for k, v in state.items()
@@ -93,6 +98,7 @@ def load_flux2_vae(source, dtype=torch.float32):
             for k, v in state.items()
         }
         converted = convert_ldm_vae_checkpoint(relocated, config)
+        del relocated
         converted.update({k: v for k, v in state.items() if k.startswith("bn.")})
         if len(converted) != len(state):
             raise ValueError(
@@ -102,6 +108,7 @@ def load_flux2_vae(source, dtype=torch.float32):
     with torch.device("meta"):
         vae = AutoencoderKLFlux2(**config)
     vae.load_state_dict(state, strict=True, assign=True)
+    del state
     vae = vae.to(dtype=dtype)
     _validate_flux2_vae_bn(vae, source)
     return vae

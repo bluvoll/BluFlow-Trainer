@@ -1,0 +1,32 @@
+# Headless Google Colab / Linux GPU requirements for BluFlow-Trainer.
+#
+# Preserves Colab's preinstalled CUDA/scientific stack (torch, torchvision,
+# triton, numpy, pillow, tqdm, scipy, setuptools) and skips desktop GUI
+# (PySide6) and CPU-only OpenVINO (openvino) dependencies for a fast install.
+#
+# Recommended Colab installation:
+#   export SDNQ_USE_OPENVINO_MM=0
+#   pip install -q -r requirements-colab.txt
+#   pip install -q --no-deps -e .
+#   python -m trainer.tools.check_install
+
+sdnq==0.3.0
+diffusers @ git+https://github.com/huggingface/diffusers@7ecb1e1b4fe500be7fb7381a7bb79a24d7fa3941
+# Colab preinstalls torchao 0.10.0 which lacks FqnToConfig required by diffusers>=0.41;
+# upgrading to >=0.14 installs a tiny abi3 wheel without touching Colab's PyTorch.
+torchao>=0.14
+peft
+accelerate
+transformers>=4.51
+safetensors
+sentencepiece
+toml
+einops
+loguru
+filelock
+
+# Optional extras (uncomment only if your config uses them):
+# LyCORIS adapters (adapter.kind = "lycoris_lora", e.g. LoCon/LoKr/DoRA):
+# lycoris-lora @ git+https://github.com/KohakuBlueleaf/LyCORIS@7abd5709f74f9159246ff9c6cc83bc0d5118b639
+# Optimi optimizers (optimizer.kind = "optimi_*"):
+# torch-optimi==0.3.3

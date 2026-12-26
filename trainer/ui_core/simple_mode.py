@@ -134,6 +134,30 @@ def _resolve_platform(platform: str | None) -> str:
     return sys.platform if platform is None else platform
 
 
+def _gpu_supports_ampere_features(
+    sm_capability: tuple[int, int] | None = None,
+) -> bool:
+    """Return True when the active GPU supports SM 8.0+ features (native BF16 + FA2).
+
+    Returns True when CUDA is unavailable so headless/CPU GUI tests keep existing defaults.
+    """
+    if sm_capability is not None:
+        return tuple(sm_capability) >= (8, 0)
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return True
+        if torch.cuda.get_device_capability() < (8, 0):
+            return False
+        try:
+            return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            return bool(torch.cuda.is_bf16_supported())
+    except Exception:
+        return True
+
+
 def has_flash_attn() -> bool:
     """Return True if the optional flash_attn package is importable."""
     try:
@@ -142,8 +166,14 @@ def has_flash_attn() -> bool:
         return False
 
 
-def default_packed_attention(platform: str | None = None) -> str:
+def default_packed_attention(
+    platform: str | None = None,
+    *,
+    sm_capability: tuple[int, int] | None = None,
+) -> str:
     """Preferred attention backend for Packed Native / Staged MOSS training."""
+    if not _gpu_supports_ampere_features(sm_capability):
+        return "sdpa"
     return "flash_attn_2" if _resolve_platform(platform) == "win32" else "torch_varlen"
 
 
@@ -151,8 +181,11 @@ def default_bucketing_attention(
     platform: str | None = None,
     *,
     flash_attn_available: bool | None = None,
+    sm_capability: tuple[int, int] | None = None,
 ) -> str:
     """Preferred attention backend for standard Bucketing MOSS training."""
+    if not _gpu_supports_ampere_features(sm_capability):
+        return "sdpa"
     if _resolve_platform(platform) == "win32":
         avail = (
             has_flash_attn()
@@ -203,6 +236,8 @@ def windows_flash_attn_error(
 def simple_defaults(
     platform: str | None = None,
     model_family: str = "moss_image",
+    *,
+    sm_capability: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Return a fresh, normalized Simple Mode flat config for MOSS-Image or Anima LoRA."""
     from .config import normalize
@@ -213,6 +248,10 @@ def simple_defaults(
             f"Unsupported Simple Mode model_family: {model_family!r} "
             f"(expected one of {SIMPLE_MODEL_FAMILIES})"
         )
+
+    pre_ampere = not _gpu_supports_ampere_features(sm_capability)
+    resolved_platform = _resolve_platform(platform)
+    pack_default = not (pre_ampere and resolved_platform == "win32")
 
     flat = bridge.defaults("adamw8bit")
     if family == "anima":
@@ -225,16 +264,19 @@ def simple_defaults(
                 "train.vae_path": None,
                 "train.tokenizer_path": None,
                 "train.tokenizer_2_path": None,
-                "train.dtype": "bfloat16",
-                "train.compile": "default",
+                "train.dtype": "float16" if pre_ampere else "bfloat16",
+                "train.save_dtype": "bfloat16" if pre_ampere else None,
+                "train.compile": None if pre_ampere else "default",
                 "train.compile_regional": True,
                 "train.moss_qkv_format": "auto",
                 "train.cache_text_embeddings": False,
                 "train.offload_text_encoder": False,
                 "train.caption_variations": 0,
-                "train.pack_resolutions": True,
+                "train.pack_resolutions": pack_default,
                 "train.pack_mode": "samples",
-                "train.attention_backend": default_packed_attention(platform),
+                "train.attention_backend": default_packed_attention(
+                    platform, sm_capability=sm_capability
+                ),
                 "train.epochs": ANIMA_DEFAULT_EPOCHS,
                 "train.max_steps": None,
                 "train.batch_size": ANIMA_DEFAULT_BATCH_SIZE,
@@ -243,16 +285,19 @@ def simple_defaults(
                 "adapter.kind": "lora",
                 "adapter.rank": ANIMA_DEFAULT_RANK,
                 "adapter.alpha": float(ANIMA_DEFAULT_RANK),
-                "adapter.dtype": "bfloat16",
+                "adapter.dtype": "float32" if pre_ampere else "bfloat16",
                 "adapter.loraplus_lr_ratio": 1.0,
                 "adapter.init": "random",
                 "adapter.moss_train_text_refiner": False,
                 "adapter.anima_train_llm_adapter": False,
-                "quant.preset": "custom",
-                "quant.backend": "sdnq",
-                "quant.mode": "none",
-                "quant.quantize_text_encoder": False,
-                "quant.text_encoder_weights_dtype": None,
+                "quant.preset": "standard" if pre_ampere else "custom",
+                **(
+                    {f"quant.{k}": v for k, v in QUANT_PRESETS["standard"].items()}
+                    if pre_ampere
+                    else {"quant.backend": "sdnq", "quant.mode": "none"}
+                ),
+                "quant.quantize_text_encoder": True if pre_ampere else False,
+                "quant.text_encoder_weights_dtype": "uint8" if pre_ampere else None,
                 "quant.skip_policy": "default",
                 "quant.extra_skip": [],
                 "flow.timestep_sample_method": "logit_normal",
@@ -265,7 +310,7 @@ def simple_defaults(
                 "optimizer.kind": "adamw8bit",
                 "optimizer.lr": ANIMA_DEFAULT_LR,
                 "optimizer.quantize_state": True,
-                "optimizer.use_kahan": True,
+                "optimizer.use_kahan": False if pre_ampere else True,
                 "schedule.kind": "rerex",
                 "schedule.warmup_steps": 5,
                 "dataset.source": "latents",
@@ -293,15 +338,18 @@ def simple_defaults(
             "train.text_encoder_path": None,
             "train.vae_path": None,
             "train.tokenizer_path": None,
-            "train.dtype": "bfloat16",
-            "train.compile": "default",
+            "train.dtype": "float16" if pre_ampere else "bfloat16",
+            "train.save_dtype": "bfloat16" if pre_ampere else None,
+            "train.compile": None if pre_ampere else "default",
             "train.compile_regional": True,
             "train.moss_qkv_format": "separated",
             "train.cache_text_embeddings": True,
             "train.caption_variations": 15,
-            "train.pack_resolutions": True,
+            "train.pack_resolutions": pack_default,
             "train.pack_mode": "samples",
-            "train.attention_backend": default_packed_attention(platform),
+            "train.attention_backend": default_packed_attention(
+                platform, sm_capability=sm_capability
+            ),
             "train.epochs": DEFAULT_EPOCHS,
             "train.max_steps": None,
             "train.batch_size": DEFAULT_BATCH_SIZE,
@@ -310,7 +358,7 @@ def simple_defaults(
             "adapter.kind": "lora",
             "adapter.rank": DEFAULT_RANK,
             "adapter.alpha": float(DEFAULT_RANK),
-            "adapter.dtype": "bfloat16",
+            "adapter.dtype": "float32" if pre_ampere else "bfloat16",
             "adapter.loraplus_lr_ratio": 1.0,
             "adapter.moss_train_text_refiner": False,
             "quant.preset": "standard",
@@ -329,7 +377,7 @@ def simple_defaults(
             "optimizer.kind": "adamw8bit",
             "optimizer.lr": DEFAULT_LR,
             "optimizer.quantize_state": True,
-            "optimizer.use_kahan": True,
+            "optimizer.use_kahan": False if pre_ampere else True,
             "schedule.kind": "rerex",
             "schedule.warmup_steps": 5,
             "dataset.source": "latents",
@@ -1709,11 +1757,14 @@ def apply_simple_patch(
                     "per-sample ('samples')."
                 )
             updated["train.pack_mode"] = "samples"
-            allowed_packed = (
-                ("flash_attn_2",)
-                if resolved_platform == "win32"
-                else ("torch_varlen", "flash_attn_2")
-            )
+            if not _gpu_supports_ampere_features():
+                allowed_packed = ("sdpa",)
+            else:
+                allowed_packed = (
+                    ("flash_attn_2",)
+                    if resolved_platform == "win32"
+                    else ("torch_varlen", "flash_attn_2")
+                )
             if updated.get("train.attention_backend") not in allowed_packed:
                 updated["train.attention_backend"] = default_packed_attention(
                     resolved_platform

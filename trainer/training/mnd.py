@@ -518,10 +518,16 @@ class MND(Optimizer):
                 use_angular_ball = angular_ball and p.ndim >= 2
                 # SDNQTensor parameters use unbiased stochastic rounding directly on FP32 updates;
                 # skip redundant FP32 Kahan buffers on SDNQTensor weights to preserve VRAM savings.
-                # Always keep Kahan on tiny 0D/1D BF16/FP16 norms/biases (~0.4 MB total) so they
-                # never stall at small LRs; 2D+ BF16 weights with use_kahan=False use unbiased
-                # Philox BF16 stochastic rounding when quantize_state=True.
-                needs_kahan = (use_kahan or p.ndim < 2) and _is_low_precision(p.dtype) and not is_sdnq
+                # Always keep Kahan on tiny 0D/1D BF16/FP16 norms/biases (~0.4 MB total) and on
+                # dense FP16 parameters (Philox stochastic rounding below only handles BF16, so
+                # dense FP16 without Kahan would silently discard small updates); 2D+ BF16 weights
+                # with use_kahan=False use unbiased Philox BF16 stochastic rounding when
+                # quantize_state=True.
+                needs_kahan = (
+                    (use_kahan or p.ndim < 2 or p.dtype == torch.float16)
+                    and _is_low_precision(p.dtype)
+                    and not is_sdnq
+                )
                 use_bf16_sr = (not needs_kahan) and (not is_sdnq) and (p.dtype == torch.bfloat16) and quantize_state
                 use_qstate = quantize_state and p.ndim >= 2 and (m * n >= 4096)
                 buf_device = torch.device("cpu") if (offload_state and p.ndim >= 2 and m * n >= 4096) else p.device
@@ -583,6 +589,7 @@ class MND(Optimizer):
                         needs_kahan=needs_kahan,
                         m_offloaded=m_offloaded,
                         use_angular_ball=use_angular_ball,
+                        grad=grad_2d,
                     )
                 ):
                     bseed = base_seed_cache.get(p.device)

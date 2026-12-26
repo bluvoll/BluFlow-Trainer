@@ -33,16 +33,19 @@ def _validate_optimizer_precision_and_options(groups: list[dict], cfg: Optimizer
         )
 
     params = [p for g in groups for p in g["params"]]
-    has_fp16 = any(p.dtype == torch.float16 for p in params)
+    has_dense_fp16 = any(
+        p.dtype == torch.float16 and not hasattr(p, "sdnq_dequantizer") for p in params
+    )
     has_bf16 = any(p.dtype == torch.bfloat16 for p in params)
     has_sdnq_tensor = any(hasattr(p, "sdnq_dequantizer") for p in params)
 
     if kind == "adamw":
-        if has_fp16:
+        if has_dense_fp16:
             raise ValueError(
                 "Plain torch.optim.AdamW does not support FP16 trainable parameters "
                 "(eps=1e-8 rounds to 0 in FP16 and produces NaN/Inf on step 1). "
-                "Use BF16/FP32 parameters or an Optimi/SDNQ optimizer."
+                "Use BF16/FP32 trainable parameters (e.g. adapter.dtype='float32' for FP16 LoRA) "
+                "or MND with Kahan summation."
             )
         if has_sdnq_tensor:
             raise ValueError(
@@ -85,6 +88,15 @@ def _validate_optimizer_precision_and_options(groups: list[dict], cfg: Optimizer
             "Prefer 'optimi_adamw' or FP32 trainable parameters.",
             UserWarning,
             stacklevel=3,
+        )
+
+    if (kind.startswith("optimi_") or kind in _SDNQ_KINDS) and has_dense_fp16:
+        raise ValueError(
+            f"Optimizer {kind!r} does not support dense FP16 trainable parameters "
+            "(Optimi and SDNQ optimizers allocate FP16 moment/state buffers on dense FP16 "
+            "parameters, causing gradient underflow or NaN/Inf). "
+            "Use adapter.dtype = 'float32' for FP16 LoRA, or optimizer.kind = 'mnd' "
+            "for FP16 full finetuning."
         )
 
 

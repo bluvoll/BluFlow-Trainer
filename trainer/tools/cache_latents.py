@@ -34,11 +34,46 @@ from ..data.cache import (
     find_cached_latents,
     latent_spec,
     read_image_size,
+    supports_cuda_bf16,
 )
 from ..data.cache_provenance import resolve_cache_model_family, vae_identity
 from ..data.caption import has_caption_file, nl_caption_path
 from ..data.dataset import IMAGE_EXTENSIONS, DatasetConfig
 from ..data.masks import is_keymask
+
+
+_AUTO_TILING_VRAM_BYTES = int(16.5 * (1024 ** 3))
+
+
+def _should_enable_vae_tiling(mode: str, device: str | torch.device) -> bool:
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    if mode != "auto":
+        raise ValueError(f"--tiling must be 'auto', 'on', or 'off', got {mode!r}")
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    try:
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        total_bytes = int(torch.cuda.get_device_properties(idx).total_memory)
+        return total_bytes <= _AUTO_TILING_VRAM_BYTES
+    except Exception:
+        return False
+
+
+def _configure_vae_tiling(vae, mode: str, device: str | torch.device) -> bool:
+    if not _should_enable_vae_tiling(mode, device):
+        return False
+    enabled = False
+    if hasattr(vae, "enable_tiling"):
+        vae.enable_tiling()
+        enabled = True
+    if hasattr(vae, "enable_slicing"):
+        vae.enable_slicing()
+        enabled = True
+    return enabled
 
 
 def _images(root: Path) -> list[Path]:
@@ -86,6 +121,9 @@ def config_cache_commands(args):
             command.append("--multires")
         if args.devices:
             command += ["--devices", args.devices]
+        tiling = getattr(args, "tiling", "auto")
+        if tiling != "auto":
+            command += ["--tiling", tiling]
         for flag in ("overwrite", "dry_run"):
             if getattr(args, flag):
                 command.append("--" + flag.replace("_", "-"))
@@ -263,9 +301,14 @@ def cmd_cache(args) -> int:
         # weights into MageVAE and fail several seconds after planning the cache.
         args.flux2_vae = family in ('flux3', 'moss_image') or bool(args.flux2_vae or "flux2" in Path(args.vae_path or "").name.lower())
         vae_label = "FLUX.2" if args.flux2_vae else "Mage"
+        vae_dtype = (
+            torch.float32
+            if (args.flux2_vae or not supports_cuda_bf16(args.device))
+            else torch.bfloat16
+        )
         print(f"\nloading {vae_label} VAE from {args.vae_path or args.model_path}")
         components = load_components(
-            args.model_path, dtype=torch.float32 if args.flux2_vae else torch.bfloat16,
+            args.model_path, dtype=vae_dtype,
             vae_path=args.vae_path,
             model_family=args.model_family,
             flux2_vae=args.flux2_vae,
@@ -275,11 +318,15 @@ def cmd_cache(args) -> int:
         cacher = LatentCacher(
             components.vae,
             device=args.device,
+            dtype=vae_dtype,
             flux2_vae=args.flux2_vae,
             provenance=provenance,
             cache_validation=args.cache_validation,
             model_family=family,
         )
+
+    if _configure_vae_tiling(cacher.vae, getattr(args, "tiling", "auto"), args.device):
+        print("VAE tiling/slicing enabled")
 
     work: dict[tuple[int, tuple[int, int]], list[Path]] = {}
     for path in files:
@@ -295,8 +342,9 @@ def cmd_cache(args) -> int:
                 if args.overwrite or not cache_path(path, bucket, model_family=family).exists()
             ]
             skipped += len(batch) - len(pending)
-            written = cacher.cache_batch(batch, managers[tier], overwrite=args.overwrite)
-            done += len(written)
+            if pending:
+                written = cacher.cache_batch(pending, managers[tier], overwrite=args.overwrite)
+                done += len(written)
             seen += len(batch)
             if seen % 25 < len(batch) or seen == total:
                 print(f"  {seen}/{total} cache entries  cached {done}, skipped {skipped}", flush=True)
@@ -459,6 +507,12 @@ def main() -> int:
     cc.add_argument("--resolution", type=int, nargs="+", help="Override config resolution tiers")
     cc.add_argument("--batch-size", type=int, default=1)
     cc.add_argument("--devices", default="", help="Physical GPU IDs, e.g. 0,1; batch size is per GPU")
+    cc.add_argument(
+        "--tiling",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="VAE tiling/slicing during encoding (auto enables on <=16.5 GiB CUDA GPUs)",
+    )
     cc.add_argument("--overwrite", action="store_true")
     cc.add_argument("--dry-run", action="store_true")
     cc.add_argument("--allow-missing-captions", action="store_true",
@@ -491,6 +545,12 @@ def main() -> int:
     c.add_argument("--dry-run", action="store_true",
                    help="report the bucket plan and cache size, write nothing")
     c.add_argument("--device", default="cuda")
+    c.add_argument(
+        "--tiling",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="VAE tiling/slicing during encoding (auto enables on <=16.5 GiB CUDA GPUs)",
+    )
     c.add_argument("--batch-size", type=int, default=1, help="Images per VAE encode within one resolved bucket")
     c.add_argument("--devices", default="", help="Comma-separated physical GPU IDs; launches one cache shard per GPU")
     c.add_argument("--shard-index", type=int, default=0, help=argparse.SUPPRESS)

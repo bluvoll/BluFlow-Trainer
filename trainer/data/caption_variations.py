@@ -36,13 +36,35 @@ def digest(value):
 def _encoder_fingerprint_payload(cfg):
     root = Path(cfg.train.model_path)
     from ..modeling.loader import resolve_model_family
-    family = resolve_model_family(root, getattr(cfg.train, "model_family", "auto"))
+    transformer_path = getattr(cfg.train, "transformer_path", None)
+    family = resolve_model_family(
+        root,
+        getattr(cfg.train, "model_family", "auto"),
+        transformer_path=transformer_path,
+    )
 
     files = []
     text_encoder_path = getattr(cfg.train, "text_encoder_path", None)
     tokenizer_path = getattr(cfg.train, "tokenizer_path", None)
     overrides = any((text_encoder_path, tokenizer_path))
-    if family == "moss_image":
+    if family == "anima":
+        from ..modeling.anima_loader import tokenizer_sources as anima_tokenizer_sources
+
+        te_src = Path(text_encoder_path) if text_encoder_path else root / "text_encoder"
+        tok_qwen, tok_t5 = anima_tokenizer_sources(
+            root,
+            tokenizer_path,
+            getattr(cfg.train, "tokenizer_2_path", None),
+        )
+        sources = [te_src, tok_qwen, tok_t5]
+        dit_src = (
+            Path(transformer_path)
+            if transformer_path
+            else (root if root.is_file() else root / "transformer")
+        )
+        if dit_src.is_file() or dit_src.is_dir():
+            sources.append(dit_src)
+    elif family == "moss_image":
         from ..modeling.moss_loader import (
             ASSETS as MOSS_ASSETS,
             component_config,
@@ -110,6 +132,13 @@ def _encoder_fingerprint_payload(cfg):
         from ..modeling.moss_loader import TEXT_TEMPLATE_VERSION
         payload.update(model_family='moss_image', template=TEXT_TEMPLATE_VERSION,
                        layers='last_hidden_state', padding='individual_unpadded')
+    if family == 'anima':
+        payload.update(
+            model_family='anima',
+            template='anima-raw-qwen3-t5-v1',
+            layers='llm_adapter',
+            padding='zero_masked_t5',
+        )
     return payload
 
 
@@ -209,7 +238,14 @@ class CaptionVariationCache:
     def writer(self):
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=120)
-        db.execute("PRAGMA journal_mode=WAL")
+        try:
+            row = db.execute("PRAGMA journal_mode=WAL").fetchone()
+            if row is None or str(row[0]).lower() != "wal":
+                db.execute("PRAGMA journal_mode=DELETE")
+                db.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.OperationalError:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA synchronous=NORMAL")
         db.execute("PRAGMA cache_size=-8192")
         db.executescript("""
           CREATE TABLE IF NOT EXISTS captions(id TEXT PRIMARY KEY, text TEXT NOT NULL);
@@ -269,6 +305,7 @@ class CaptionVariationCache:
             db.execute("INSERT OR IGNORE INTO captions VALUES (?,?)", (digest(""), ""))
             from tqdm import tqdm
 
+            pending_commits = 0
             for pool, entry in tqdm(unique.items(), desc="Planning caption slots"):
                 sampling = self.sampling_pools.get(pool, pool)
                 moss = getattr(entry, "moss", None)
@@ -285,6 +322,11 @@ class CaptionVariationCache:
                         "INSERT OR IGNORE INTO captions VALUES (?,?)", (key, text)
                     )
                     db.execute("INSERT INTO slots VALUES (?,?,?)", (pool, slot, key))
+                pending_commits += 1
+                if pending_commits >= 500:
+                    db.commit()
+                    pending_commits = 0
+            if pending_commits:
                 db.commit()
             db.execute("CREATE TEMP TABLE active(pool TEXT PRIMARY KEY)")
             db.executemany("INSERT INTO active VALUES (?)", ((p,) for p in unique))

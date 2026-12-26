@@ -1,0 +1,86 @@
+# Single-GPU Google Colab Tesla T4 (SM 7.5, 15 GiB VRAM / ~12.7 GiB RAM) MOSS-Image LoRA preset.
+#
+# Key T4-safe choices:
+# - train.dtype = "float16" + adapter.dtype = "float32" (Turing lacks hardware BF16)
+# - train.save_dtype = "bfloat16" (exports standard BF16 LoRA on CPU, matching Ampere/Ada)
+# - attention_backend = "sdpa" (FlashAttention-2 requires SM >= 8.0)
+# - quant.preset = "standard" + quant.quantize_text_encoder = true (UINT8 frozen base & Qwen3.5-9B)
+# - cache_text_embeddings = true, caption_variations = 0 (encodes fixed captions to CPU RAM once,
+#   then unloads Qwen3.5-9B completely before loading the 5B MOSS transformer)
+# - moss_train_text_refiner = false + moss_qkv_format = "separated" (leanest LoRA footprint)
+# - num_workers = 0 & save_optimizer_state = false (avoids Colab /dev/shm & SSD pressure)
+#
+# Note: Use a Colab High-RAM runtime if loading Qwen3.5-9B + MOSS-Image exceeds 12.7 GiB host RAM.
+#
+# Cache latents once before training:
+#   python -m trainer.tools.cache_latents cache-config configs/moss-lora-colab-t4.toml --batch-size 1
+# Then launch training directly:
+#   python -m trainer.training.train configs/moss-lora-colab-t4.toml
+
+[train]
+model_family = "moss_image"
+transformer_path = "/content/models/moss_image_base_bf16.safetensors"
+text_encoder_path = "/content/models/qwen3.5_9b_bf16.safetensors"
+vae_path = "/content/models/flux2-vae-smalldecoder.safetensors"
+output_dir = "/content/output"
+run_name = "moss-lora-colab-t4"
+
+max_steps = 300
+save_every_steps = 100
+batch_size = 1
+gradient_accumulation_steps = 4
+
+dtype = "float16"
+# Cast exported LoRA weights to standard BF16 on CPU (half FP32 size, matches Ampere/Ada LoRAs).
+save_dtype = "bfloat16"
+attention_backend = "sdpa"
+pack_resolutions = false
+gradient_checkpointing = true
+num_workers = 0
+save_optimizer_state = false
+
+# Encode fixed captions into CPU RAM and release Qwen3.5-9B before training starts.
+cache_text_embeddings = true
+caption_variations = 0
+text_cache_batch_size = 1
+max_text_tokens = 512
+
+moss_qkv_format = "separated"
+
+[quant]
+preset = "standard"
+quantize_text_encoder = true
+text_encoder_weights_dtype = "uint8"
+
+[adapter]
+kind = "lora"
+rank = 16
+alpha = 16
+dtype = "float32"
+init = "random"
+moss_train_text_refiner = false
+
+[optimizer]
+kind = "riemannion"
+lr = 0.0015
+
+[schedule]
+kind = "rerex"
+warmup_steps = 10
+
+[flow]
+timestep_sample_method = "moss"
+shift = 1.0
+res_shift = true
+
+[dataset]
+path = "/content/dataset"
+resolutions = [1024]
+bucket_reso_steps = 16
+max_bucket_reso = 2048
+source = "latents"
+
+[dataset.caption]
+# Static captions are required when cache_text_embeddings = true with caption_variations = 0.
+# To enable caption augmentation or mixed captions, set caption_variations >= 1 above.
+caption_mode = "tags"

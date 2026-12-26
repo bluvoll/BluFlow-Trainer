@@ -93,8 +93,10 @@ class ResolutionSchedule:
         if cfg.adapter.kind not in ('none', 'lora', 'lokr', 'lycoris_lora') or (cfg.adapter.kind == 'lycoris_lora' and cfg.adapter.lycoris_algo not in ('locon', 'lokr')):
             raise ValueError('Staged resolution training requires full finetuning, PEFT LoRA/LoKr or LyCORIS LoCon/LoKr')
         self.budgets(cfg.train.epochs if self.unit == 'epochs' else cfg.train.max_steps)
-        if not cfg.train.pack_resolutions or cfg.train.attention_backend not in ('torch_varlen', 'flash_attn_2'):
-            raise ValueError('Staged resolution training requires packing and varlen attention')
+        if not cfg.train.pack_resolutions or cfg.train.attention_backend not in ('sdpa', 'torch_varlen', 'flash_attn_2'):
+            raise ValueError(
+                "Staged resolution training requires packing and attention_backend in 'sdpa', 'torch_varlen', or 'flash_attn_2'"
+            )
         if not isinstance(cfg.train.batch_size, dict):
             raise ValueError('Staged resolution training requires per-tier train.batch_size')
         tiers = set(cfg.dataset.tiers)

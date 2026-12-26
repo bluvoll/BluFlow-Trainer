@@ -204,6 +204,7 @@ def build_sdnq_config(
     device: torch.device,
     is_training: bool,
     use_qmm: bool | None = None,
+    return_device: torch.device | None = None,
 ):
     from sdnq import SDNQConfig
 
@@ -226,7 +227,7 @@ def build_sdnq_config(
         modules_to_not_convert=cfg.skip_keys(),
         add_skip_keys=True,  # also apply SDNQ's generic list
         quantization_device=device,
-        return_device=device,
+        return_device=device if return_device is None else return_device,
         is_training=is_training,
         use_hadamard=cfg.use_hadamard,
         hadamard_group_size=256,
@@ -364,6 +365,9 @@ class StreamingSDNQQuantizer:
 
     Matches ``quantize_module`` layer-for-layer while holding at most one unquantized
     layer weight in CPU RAM at a time (essential for 12.7 GB Colab T4 runtimes).
+    When ``offload_to_cpu=True``, each layer is quantized on ``device`` (e.g. CUDA)
+    and its quantized parameters/buffers are moved immediately to CPU so co-resident
+    models (e.g. offloaded text encoder + DiT) never exceed GPU VRAM.
     """
 
     def __init__(
@@ -372,14 +376,23 @@ class StreamingSDNQQuantizer:
         cfg: QuantConfig,
         device: torch.device,
         dtype: torch.dtype,
+        offload_to_cpu: bool = False,
     ) -> None:
         from sdnq.training import add_module_skip_keys
 
         self.module = module
         self.device = torch.device(device)
         self.dtype = dtype
+        self.offload_to_cpu = bool(offload_to_cpu)
+        self.target_device = torch.device("cpu") if self.offload_to_cpu else self.device
         prepared_cfg = _apply_family_skip_keys(module, cfg)
-        sdnq_cfg = build_sdnq_config(prepared_cfg, self.device, False, False)
+        sdnq_cfg = build_sdnq_config(
+            prepared_cfg,
+            self.device,
+            False,
+            False,
+            return_device=self.target_device,
+        )
         self.module, self.sdnq_cfg = add_module_skip_keys(self.module, sdnq_cfg)
 
     def assign_tensor(
@@ -398,7 +411,7 @@ class StreamingSDNQQuantizer:
         sub = self.module.get_submodule(parent_path) if parent_path else self.module
 
         if is_buffer:
-            sub._buffers[leaf] = tensor.to(device=self.device)
+            sub._buffers[leaf] = tensor.to(device=self.target_device)
             return
 
         if leaf != "weight":
@@ -406,7 +419,7 @@ class StreamingSDNQQuantizer:
                 sub,
                 leaf,
                 nn.Parameter(
-                    tensor.to(device=self.device, dtype=self.dtype),
+                    tensor.to(device=self.target_device, dtype=self.dtype),
                     requires_grad=False,
                 ),
             )
@@ -430,21 +443,24 @@ class StreamingSDNQQuantizer:
             else:
                 self.module = new_sub
             # Layers skipped inside sdnq_quantize_layer (e.g. Embedding / Conv) stay dense;
-            # move them straight to target device so they do not linger in CPU RAM.
+            # move them straight to target_device so they live on the requested device.
             if (
                 not isinstance(new_sub, SDNQLinear)
                 and hasattr(new_sub, "weight")
                 and isinstance(new_sub.weight, torch.Tensor)
-                and new_sub.weight.device != self.device
+                and new_sub.weight.device != self.target_device
             ):
                 setattr(
                     new_sub,
                     "weight",
                     nn.Parameter(
-                        new_sub.weight.detach().to(device=self.device, dtype=self.dtype),
+                        new_sub.weight.detach().to(device=self.target_device, dtype=self.dtype),
                         requires_grad=False,
                     ),
                 )
+            elif self.offload_to_cpu:
+                # Ensure all quantized weights/scales/buffers on this layer are resident on CPU.
+                new_sub.to(device=self.target_device)
         else:
             if name not in self.sdnq_cfg.modules_to_not_convert:
                 self.sdnq_cfg.modules_to_not_convert.append(name)
@@ -452,25 +468,27 @@ class StreamingSDNQQuantizer:
                 sub,
                 "weight",
                 nn.Parameter(
-                    tensor.to(device=self.device, dtype=self.dtype),
+                    tensor.to(device=self.target_device, dtype=self.dtype),
                     requires_grad=False,
                 ),
             )
 
     def finalize(self) -> nn.Module:
-        """Move any remaining CPU buffers/params (e.g. FP32 RoPE tables) and install differentiable SDNQ."""
+        """Move any remaining buffers/params (e.g. FP32 RoPE tables) and install differentiable SDNQ."""
         for sub in self.module.modules():
             for bname, buf in list(sub._buffers.items()):
-                if buf is not None and buf.device.type != "meta" and buf.device != self.device:
-                    sub._buffers[bname] = buf.to(device=self.device)
+                if buf is not None and buf.device.type != "meta" and buf.device != self.target_device:
+                    sub._buffers[bname] = buf.to(device=self.target_device)
             for pname, param in list(sub._parameters.items()):
-                if param is not None and param.device.type != "meta" and param.device != self.device:
+                if param is not None and param.device.type != "meta" and param.device != self.target_device:
                     sub._parameters[pname] = nn.Parameter(
-                        param.detach().to(device=self.device),
+                        param.detach().to(device=self.target_device),
                         requires_grad=param.requires_grad,
                     )
         self.module = _install_differentiable_frozen_sdnq(self.module)
         self.module._bluflow_stream_quantized = True
+        if self.offload_to_cpu and self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return self.module
 
 

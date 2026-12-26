@@ -1,0 +1,81 @@
+# Single-GPU Google Colab Tesla T4 (SM 7.5, 15 GiB VRAM / ~12.7 GiB RAM) Anima LoRA preset.
+#
+# Key T4-safe choices:
+# - train.dtype = "float16" + adapter.dtype = "float32" (Turing lacks hardware BF16)
+# - train.save_dtype = "bfloat16" (exports standard BF16 LoRA on CPU, matching Ampere/Ada)
+# - attention_backend = "sdpa" (FlashAttention-2 requires SM >= 8.0)
+# - quant.preset = "standard" (frozen SDNQ UINT8 base weights + FP16 dequantized matmul)
+# - quant.quantize_text_encoder = true (keeps Qwen3-0.6B lightweight on GPU)
+# - num_workers = 0 (avoids Colab /dev/shm and multiprocessing RAM spikes)
+# - save_optimizer_state = false (saves disk space and checkpoint time on Colab SSD)
+#
+# Cache latents once before training:
+#   python -m trainer.tools.cache_latents cache-config configs/anima-lora-colab-t4.toml --batch-size 1
+# Then launch training directly (no accelerate config needed):
+#   python -m trainer.training.train configs/anima-lora-colab-t4.toml
+
+[train]
+model_family = "anima"
+transformer_path = "/content/models/anima-base-v1.0.safetensors"
+text_encoder_path = "/content/models/qwen_3_06b_base.safetensors"
+vae_path = "/content/models/qwen_image_vae.safetensors"
+output_dir = "/content/output"
+run_name = "anima-lora-colab-t4"
+
+max_steps = 300
+save_every_steps = 100
+batch_size = 4
+gradient_accumulation_steps = 1
+
+dtype = "float16"
+# Cast exported LoRA weights to standard BF16 on CPU (half FP32 size, matches Ampere/Ada LoRAs).
+save_dtype = "bfloat16"
+attention_backend = "sdpa"
+# Kept false for simple, predictable bucketed batches with zero packing variance.
+# Setting pack_resolutions = true also works on Anima + SDPA if you want multi-aspect packing.
+pack_resolutions = false
+gradient_checkpointing = true
+num_workers = 0
+save_optimizer_state = false
+
+# Nexus gradient alignment over LoRA weights (splits batch_size = 4 into 2x2 inner micro-batches, ~6.5 GiB peak VRAM;
+# setting gradient_accumulation_steps = 2 for effective batch 8 also fits comfortably on T4 at ~9.5 GiB).
+grad_align = "nexus"
+grad_align_eta = 0.1
+grad_align_targets = "lora"
+
+[quant]
+preset = "standard"
+quantize_text_encoder = true
+
+[adapter]
+kind = "lora"
+rank = 16
+alpha = 16
+dtype = "float32"
+init = "riemann_loi"
+
+[optimizer]
+kind = "riemannion"
+lr = 0.0015
+
+[schedule]
+kind = "rerex"
+warmup_steps = 10
+
+[flow]
+sigmoid_scale = 1.2
+shift = 1.0
+
+[dataset]
+path = "/content/dataset"
+resolutions = [1024]
+bucket_reso_steps = 16
+source = "latents"
+
+[dataset.caption]
+caption_mode = "mixed"
+mixed_weights = { tags = 30, nl = 30, tags_nl = 20, nl_tags = 20 }
+shuffle_tags = true
+caption_dropout_percent = 0.1
+nl_shuffle_sentences = true

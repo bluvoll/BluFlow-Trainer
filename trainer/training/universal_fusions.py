@@ -432,7 +432,7 @@ def _uf_moss_rmsnorm_adaln_fwd_kernel(
         x = tl.load(x_ptr + r * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_d + 1e-6)
         tl.store(rstd_ptr + r, rstd)
-        xn = (x * rstd).to(y_ptr.dtype.element_ty).to(tl.float32) * nw
+        xn = (x * rstd).to(x_ptr.dtype.element_ty).to(tl.float32) * nw
         tl.store(y_ptr + r * stride_ym + offs, (xn * (1.0 + sc) + sh).to(y_ptr.dtype.element_ty), mask=mask)
 
 
@@ -541,7 +541,7 @@ def _uf_moss_res_gate_rmsnorm_adaln_fwd_kernel(
         x2 = tl.where(mask, x2_q.to(tl.float32), 0.0)
         rstd = tl.rsqrt(tl.sum(x2 * x2, axis=0) * inv_d + 1e-6)
         tl.store(rstd_ptr + r, rstd)
-        xn = (x2 * rstd).to(y_ptr.dtype.element_ty).to(tl.float32) * nw
+        xn = (x2 * rstd).to(x2_ptr.dtype.element_ty).to(tl.float32) * nw
         tl.store(y_ptr + r * stride_ym + offs, (xn * (1.0 + sc) + sh).to(y_ptr.dtype.element_ty), mask=mask)
 
 
@@ -1362,6 +1362,12 @@ def universal_moss_situ(ug: torch.Tensor) -> torch.Tensor:
     if ug.is_cuda and ug.dtype in (torch.bfloat16, torch.float16) and universal_fusions_enabled(ug.device):
         return _op_moss_situ_fwd(ug)
     h, g = ug.chunk(2, -1)
+    if ug.dtype == torch.float16:
+        hf, gf = h.float(), g.float()
+        return (
+            (4.0 * torch.tanh(gf / 4.0) * torch.sigmoid(gf))
+            * (25.0 * torch.tanh(hf / 25.0))
+        ).to(ug.dtype)
     return (4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)) * (25.0 * torch.tanh(h / 25.0))
 
 
@@ -1576,7 +1582,7 @@ def _op_moss_rmsnorm_adaln_fwd(
     mod_c_c = mod_c if mod_c.is_contiguous() else mod_c.contiguous()
     sid_c = sid if sid.is_contiguous() else sid.contiguous()
     M, D = x2.shape
-    y = torch.empty_like(x2)
+    y = torch.empty(x2.shape, device=x2.device, dtype=mod_c_c.dtype)
     rstd = torch.empty((M,), device=x2.device, dtype=torch.float32)
     if M > 0:
         block_d = _next_pow2(D)
@@ -1599,7 +1605,7 @@ def _op_moss_rmsnorm_adaln_fwd_fake(
     shift_idx: int, scale_idx: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     M = x.numel() // x.shape[-1]
-    return torch.empty_like(x), x.new_empty((M,), dtype=torch.float32)
+    return x.new_empty(x.shape, dtype=mod_c.dtype), x.new_empty((M,), dtype=torch.float32)
 
 
 @torch.library.custom_op("universal_fusions::moss_rmsnorm_adaln_bwd", mutates_args=())
@@ -1692,7 +1698,7 @@ def _op_moss_res_gate_rmsnorm_adaln_fwd(
     sid_c = sid if sid.is_contiguous() else sid.contiguous()
     M, D = x2_in.shape
     x2 = torch.empty_like(x2_in)
-    y2 = torch.empty_like(x2_in)
+    y2 = torch.empty(x2_in.shape, device=x2_in.device, dtype=mod_c_c.dtype)
     rstd = torch.empty((M,), device=x2_in.device, dtype=torch.float32)
     if M > 0:
         block_d = _next_pow2(D)
@@ -1716,7 +1722,11 @@ def _op_moss_res_gate_rmsnorm_adaln_fwd_fake(
     mod_c: torch.Tensor, sid: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     M = x.numel() // x.shape[-1]
-    return torch.empty_like(x), torch.empty_like(x), x.new_empty((M,), dtype=torch.float32)
+    return (
+        torch.empty_like(x),
+        x.new_empty(x.shape, dtype=mod_c.dtype),
+        x.new_empty((M,), dtype=torch.float32),
+    )
 
 
 @torch.library.custom_op("universal_fusions::moss_res_gate_rmsnorm_adaln_bwd", mutates_args=())
@@ -1727,16 +1737,16 @@ def _op_moss_res_gate_rmsnorm_adaln_bwd(
     need_dnw: bool, need_dmod: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     x2_c = x2.reshape(-1, x2.shape[-1]).contiguous()
-    o_c = o_out.reshape(-1, o_out.shape[-1]).contiguous() if need_dmod else x2_c
     dx2_c = dx2.reshape(-1, dx2.shape[-1]).contiguous()
     dy2_c = dy2.reshape(-1, dy2.shape[-1]).contiguous()
+    o_c = o_out.reshape(-1, o_out.shape[-1]).contiguous() if need_dmod else dy2_c
     nw_c = norm2_w if norm2_w.is_contiguous() else norm2_w.contiguous()
     mod_c_c = mod_c if mod_c.is_contiguous() else mod_c.contiguous()
     sid_c = sid if sid.is_contiguous() else sid.contiguous()
     M, D = x2_c.shape
     B = mod_c_c.shape[0]
     dx = torch.empty_like(x2_c)
-    do = torch.empty_like(x2_c)
+    do = torch.empty(x2_c.shape, device=x2_c.device, dtype=mod_c_c.dtype)
     dnw_f32 = torch.zeros((D,), device=x2_c.device, dtype=torch.float32) if need_dnw else x2_c.new_empty((1,), dtype=torch.float32)
     dmod_f32 = torch.zeros((B, 6, D), device=x2_c.device, dtype=torch.float32) if need_dmod else x2_c.new_empty((1,), dtype=torch.float32)
     if M > 0:
@@ -1771,7 +1781,7 @@ def _op_moss_res_gate_rmsnorm_adaln_bwd_fake(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(x2),
-        torch.empty_like(x2),
+        x2.new_empty(x2.shape, dtype=mod_c.dtype),
         torch.empty_like(norm2_w) if need_dnw else norm2_w.new_empty((0,)),
         torch.empty_like(mod_c) if need_dmod else mod_c.new_empty((0,)),
     )
@@ -1781,13 +1791,13 @@ def _moss_res_gate_rmsnorm_adaln_setup(ctx, inputs, output):
     _x, o_out, norm2_w, mod_c, sid = inputs
     x2, _y2, rstd = output
     save_o = bool(mod_c.requires_grad)
-    ctx.save_for_backward(x2, o_out if save_o else x2.new_empty((0,)), norm2_w, mod_c, sid, rstd)
+    ctx.save_for_backward(x2, o_out if save_o else mod_c.new_empty((0,)), norm2_w, mod_c, sid, rstd)
 
 
 def _moss_res_gate_rmsnorm_adaln_bwd(ctx, grad_x2, grad_y2, _gr):
     x2, o_out, norm2_w, mod_c, sid, rstd = ctx.saved_tensors
     dx2 = grad_x2 if grad_x2 is not None else torch.zeros_like(x2)
-    dy2 = grad_y2 if grad_y2 is not None else torch.zeros_like(x2)
+    dy2 = grad_y2 if grad_y2 is not None else torch.zeros(x2.shape, device=x2.device, dtype=mod_c.dtype)
     need_dnw = bool(ctx.needs_input_grad[2])
     need_dmod = bool(ctx.needs_input_grad[3])
     dx, do, dnw, dmod = _op_moss_res_gate_rmsnorm_adaln_bwd(
@@ -1844,12 +1854,12 @@ def _op_moss_res_gate_bwd(
     gate_idx: int, need_dmod: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     do2 = dout.reshape(-1, dout.shape[-1]).contiguous()
-    d2 = delta.reshape(-1, delta.shape[-1]).contiguous() if need_dmod else do2
     mod_c_c = mod_c if mod_c.is_contiguous() else mod_c.contiguous()
     sid_c = sid if sid.is_contiguous() else sid.contiguous()
     M, D = do2.shape
     B = mod_c_c.shape[0]
-    dd = torch.empty_like(do2)
+    dd = torch.empty(do2.shape, device=do2.device, dtype=mod_c_c.dtype)
+    d2 = delta.reshape(-1, delta.shape[-1]).contiguous() if need_dmod else dd
     dmod_f32 = torch.zeros((B, 6, D), device=do2.device, dtype=torch.float32) if need_dmod else do2.new_empty((1,), dtype=torch.float32)
     if M > 0:
         block_d = _next_pow2(D)
@@ -1871,7 +1881,10 @@ def _op_moss_res_gate_bwd_fake(
     dout: torch.Tensor, delta: torch.Tensor, mod_c: torch.Tensor, sid: torch.Tensor,
     gate_idx: int, need_dmod: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.empty_like(dout), (torch.empty_like(mod_c) if need_dmod else mod_c.new_empty((0,)))
+    return (
+        dout.new_empty(dout.shape, dtype=mod_c.dtype),
+        (torch.empty_like(mod_c) if need_dmod else mod_c.new_empty((0,))),
+    )
 
 
 def _moss_res_gate_setup(ctx, inputs, output):
@@ -1905,7 +1918,12 @@ def universal_moss_rmsnorm_adaln(
     x: torch.Tensor, norm_w: torch.Tensor, mod_c: torch.Tensor, sid: torch.Tensor,
     shift_idx: int, scale_idx: int,
 ) -> torch.Tensor:
-    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and universal_fusions_enabled(x.device):
+    if (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and mod_c.dtype in (torch.bfloat16, torch.float16)
+        and universal_fusions_enabled(x.device)
+    ):
         y, _ = _op_moss_rmsnorm_adaln_fwd(x, norm_w, mod_c, sid, shift_idx, scale_idx)
         return y
     xf = x.float()
@@ -1913,18 +1931,28 @@ def universal_moss_rmsnorm_adaln(
     sid_l = sid.long()
     sh = mod_c[sid_l, shift_idx].view_as(x)
     sc = mod_c[sid_l, scale_idx].view_as(x)
-    return (xn * (1.0 + sc) + sh).to(x.dtype)
+    if x.dtype == torch.float32 and mod_c.dtype != torch.float32:
+        return (xn * (1.0 + sc.float()) + sh.float()).to(mod_c.dtype)
+    return (xn * (1.0 + sc) + sh).to(mod_c.dtype)
 
 
 def universal_moss_res_gate_rmsnorm_adaln(
     x: torch.Tensor, o_out: torch.Tensor, norm2_w: torch.Tensor, mod_c: torch.Tensor, sid: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and universal_fusions_enabled(x.device):
+    if (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and mod_c.dtype in (torch.bfloat16, torch.float16)
+        and universal_fusions_enabled(x.device)
+    ):
         x2, y2, _ = _op_moss_res_gate_rmsnorm_adaln_fwd(x, o_out, norm2_w, mod_c, sid)
         return x2, y2
     sid_l = sid.long()
     ga = mod_c[sid_l, 2].view_as(x)
-    x2 = (x + o_out * ga).to(x.dtype)
+    if x.dtype == torch.float32 and mod_c.dtype != torch.float32:
+        x2 = x + o_out.float() * ga.float()
+    else:
+        x2 = (x + o_out * ga).to(x.dtype)
     y2 = universal_moss_rmsnorm_adaln(x2, norm2_w, mod_c, sid, 3, 4)
     return x2, y2
 
@@ -1932,9 +1960,16 @@ def universal_moss_res_gate_rmsnorm_adaln(
 def universal_moss_res_gate(
     x: torch.Tensor, delta: torch.Tensor, mod_c: torch.Tensor, sid: torch.Tensor, gate_idx: int,
 ) -> torch.Tensor:
-    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and universal_fusions_enabled(x.device):
+    if (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and mod_c.dtype in (torch.bfloat16, torch.float16)
+        and universal_fusions_enabled(x.device)
+    ):
         return _op_moss_res_gate_fwd(x, delta, mod_c, sid, gate_idx)
     gv = mod_c[sid.long(), gate_idx].view_as(x)
+    if x.dtype == torch.float32 and mod_c.dtype != torch.float32:
+        return x + delta.float() * gv.float()
     return (x + delta * gv).to(x.dtype)
 
 
@@ -3164,11 +3199,17 @@ def _run_moss_varlen_attn(
 
 def _uf_moss_block_forward(self, x, rope, modulation, packed, keymask=None):
     """Class-level patched MOSS `_Block.forward` for single-graph regional torch.compile(dynamic=True)."""
+    compact_mod = isinstance(modulation, tuple)
+    compute_dtype = modulation[0].dtype if compact_mod else modulation.dtype
     if (
         not _UNIVERSAL_ACTIVE
         or not getattr(self, "_uf_moss_fused", False)
         or not x.is_cuda
-        or x.dtype not in (torch.bfloat16, torch.float16)
+        or compute_dtype not in (torch.bfloat16, torch.float16)
+        or (
+            x.dtype != compute_dtype
+            and not (x.dtype == torch.float32 and compute_dtype == torch.float16)
+        )
     ):
         return _ORIG_MOSS_BLOCK_FORWARD(self, x, rope, modulation, packed, keymask=keymask)
 
@@ -3190,8 +3231,8 @@ def _uf_moss_block_forward(self, x, rope, modulation, packed, keymask=None):
     ):
         return _ORIG_MOSS_BLOCK_FORWARD(self, x, rope, modulation, packed, keymask=keymask)
 
-    compact_mod = isinstance(modulation, tuple)
-    dtype = x.dtype
+    dtype = compute_dtype
+    fp32_res = x.dtype == torch.float32 and dtype == torch.float16
 
     # 1. Pre-Attention RMSNorm + AdaLN
     if compact_mod:
@@ -3199,7 +3240,10 @@ def _uf_moss_block_forward(self, x, rope, modulation, packed, keymask=None):
         y, _ = _op_moss_rmsnorm_adaln_fwd(x, self.norm1.weight, mod_c, sid, 0, 1)
     else:
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        y = (self.norm1(x) * (1 + scale_a) + shift_a).to(dtype)
+        if fp32_res:
+            y = (self.norm1(x) * (1 + scale_a.float()) + shift_a.float()).to(dtype)
+        else:
+            y = (self.norm1(x) * (1 + scale_a) + shift_a).to(dtype)
 
     # 2. QKV Projection (Stock-cuBLAS Fused LoRA or Full-FT, with LOI hook passthrough!)
     qkv_hooks = _has_module_hooks(pq_m) or _has_module_hooks(pk_m) or _has_module_hooks(pv_m)
@@ -3287,6 +3331,9 @@ def _uf_moss_block_forward(self, x, rope, modulation, packed, keymask=None):
     # 5. Fused Post-Attention Residual Gate + Norm2 + AdaLN
     if compact_mod:
         x, y, _ = _op_moss_res_gate_rmsnorm_adaln_fwd(x, o_out, self.norm2.weight, mod_c, sid)
+    elif fp32_res:
+        x = x + o_out.float() * gate_a.float()
+        y = (self.norm2(x) * (1 + scale_f.float()) + shift_f.float()).to(dtype)
     else:
         x = x + o_out * gate_a
         y = (self.norm2(x) * (1 + scale_f) + shift_f).to(dtype)
@@ -3299,6 +3346,8 @@ def _uf_moss_block_forward(self, x, rope, modulation, packed, keymask=None):
     # 7. Final Post-FFN Residual Gate
     if compact_mod:
         x = _op_moss_res_gate_fwd(x, ffn_out, mod_c, sid, 5)
+    elif fp32_res:
+        x = x + ffn_out.float() * gate_f.float()
     else:
         x = x + ffn_out * gate_f
     return x if aux is None else (x, aux)
@@ -3358,22 +3407,28 @@ def _uf_moss_image_forward(
     video = self.video_embedder(
         torch.cat([x.squeeze(2).flatten(2).transpose(1, 2) for x in xs], 1)
     )
+    compute_dtype = video.dtype
+    fp16_res = compute_dtype is torch.float16
     ropes = [
-        self.rope(s[-2], s[-1], nt, video.device).to(video.dtype)
+        self.rope(s[-2], s[-1], nt, video.device).to(compute_dtype)
         for s, nt in zip(shapes, tlens)
     ]
-    text = self.text_embedder.proj(torch.cat(contexts, 1).to(video.dtype))
+    text = self.text_embedder.proj(torch.cat(contexts, 1).to(compute_dtype))
     text_rope = torch.cat([r[:, ni:] for r, ni in zip(ropes, ilens)], 1)
     tp = packed(tlens)
+    if fp16_res:
+        text = text.float()
     for block in self.text_embedder.blocks:
         text = self._run(self.text_forward, block, text, text_rope, tp)
+    if fp16_res:
+        video = video.float()
     x = torch.cat(
         [torch.cat((a, b), 1) for a, b in zip(video.split(ilens, 1), text.split(tlens, 1))],
         1,
     )
 
     # Compact (mod_c, sid) eliminates the 300-900 MB [1, 6, M, D] expanded modulation tensor for BOTH LoRA & Full-FT!
-    mod_c = mod.to(x.dtype).contiguous()
+    mod_c = mod.to(compute_dtype).contiguous()
     sid = torch.repeat_interleave(
         torch.arange(len(lengths), device=x.device, dtype=torch.int32),
         torch.tensor(lengths, device=x.device, dtype=torch.int64),
@@ -3396,7 +3451,13 @@ def _uf_moss_image_forward(
     outputs = []
     for i, (part, ni, shape) in enumerate(zip(x.split(lengths, 1), ilens, shapes)):
         y = self.final_norm_video(part[:, :ni])
-        y = y * (1 + head[i : i + 1, 1, None]) + head[i : i + 1, 0, None]
+        if fp16_res:
+            y = (
+                y * (1 + head[i : i + 1, 1, None].float())
+                + head[i : i + 1, 0, None].float()
+            ).to(compute_dtype)
+        else:
+            y = y * (1 + head[i : i + 1, 1, None]) + head[i : i + 1, 0, None]
         outputs.append(self.final_linear_video(y).transpose(1, 2).reshape(shape))
     prediction = outputs if isinstance(hidden_states, list) else torch.cat(outputs)
     if keymask is not None:

@@ -356,74 +356,177 @@ def _restore_qwen3_inv_freq(model: torch.nn.Module) -> None:
         rotary.original_inv_freq = fresh.to(device=target_dev, dtype=torch.float32)
 
 
+def _qwen3_weight_files(source: Path) -> list[Path] | None:
+    if source.is_file():
+        return [source]
+    single = source / "model.safetensors"
+    if single.is_file():
+        return [single]
+    index = source / "model.safetensors.index.json"
+    if index.is_file():
+        raw = json.loads(index.read_text(encoding="utf-8"))
+        weight_map = raw.get("weight_map") if isinstance(raw, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid Qwen3 shard index weight_map: {index}")
+        root = source.resolve()
+        paths = [(source / name).resolve() for name in sorted(set(weight_map.values()))]
+        if any(not p.is_relative_to(root) for p in paths):
+            raise ValueError("Qwen3 shard paths must stay inside their model directory")
+        return paths
+    return None
+
+
+def _has_fp16_weights(module: torch.nn.Module) -> bool:
+    for p in module.parameters():
+        if p.is_floating_point():
+            return p.dtype == torch.float16
+    return False
+
+
+def _install_qwen3_fp16_mlp_guard(model: torch.nn.Module) -> None:
+    """Guard Qwen3-0.6B gated MLPs against FP16 intermediate overflow (`silu(gate) * up`).
+
+    Computes the gated product in FP32 and applies exact scale/unscale around ``down_proj``
+    when peak magnitude exceeds 1024, working identically for dense ``nn.Linear`` and
+    frozen ``SDNQLinear`` with zero extra weight memory.
+    """
+    for mod in model.modules():
+        if (
+            not getattr(mod, "_bluflow_fp16_mlp_guard", False)
+            and hasattr(mod, "gate_proj")
+            and hasattr(mod, "up_proj")
+            and hasattr(mod, "down_proj")
+            and hasattr(mod, "act_fn")
+        ):
+            orig_forward = mod.forward
+
+            def _guarded_forward(x: torch.Tensor, _mod=mod, _orig=orig_forward) -> torch.Tensor:
+                if x.dtype != torch.float16:
+                    return _orig(x)
+                gate = _mod.gate_proj(x).float()
+                up = _mod.up_proj(x).float()
+                mid = _mod.act_fn(gate) * up
+                peak = mid.abs().amax()
+                inv_scale = torch.where(peak > 1024.0, peak / 1024.0, peak.new_ones(()))
+                mid_scaled = (mid / inv_scale).to(dtype=torch.float16)
+                down_out = _mod.down_proj(mid_scaled).float()
+                bias = getattr(_mod.down_proj, "bias", None)
+                if bias is not None:
+                    b = bias.float()
+                    out = (down_out - b) * inv_scale + b
+                else:
+                    out = down_out * inv_scale
+                return out.to(dtype=torch.float16)
+
+            mod.forward = _guarded_forward
+            mod._bluflow_fp16_mlp_guard = True
+
+
 def load_text_encoder(
     source: str | Path,
     dtype: torch.dtype = torch.bfloat16,
     *,
     quant_factory=None,
+    text_encoder_dtype: torch.dtype | None = None,
 ):
-    """Load frozen Qwen3-0.6B text encoder from a single safetensors file or HF dir."""
-    from transformers import Qwen3Model
+    """Load frozen Qwen3-0.6B text encoder from a single safetensors file or HF dir.
 
+    Streams single-file and multi-shard safetensors directories tensor-by-tensor (supporting
+    ``quant_factory`` on both) so CPU RAM stays bounded on 12.7 GiB Colab runtimes.
+    """
+    from transformers import Qwen3Config, Qwen3Model
+
+    effective_dtype = text_encoder_dtype if text_encoder_dtype is not None else dtype
     source = Path(source)
-    if source.is_dir():
+    if not source.exists():
+        raise FileNotFoundError(f"Qwen3-0.6B text encoder path not found: {source}")
+
+    files = _qwen3_weight_files(source)
+    if files is None:
+        # Fallback for non-safetensors HF directories.
         model = Qwen3Model.from_pretrained(
             source,
-            torch_dtype=dtype,
+            torch_dtype=effective_dtype,
             attn_implementation="sdpa",
             local_files_only=True,
         )
         _restore_qwen3_inv_freq(model)
+        if effective_dtype == torch.float16 or _has_fp16_weights(model):
+            _install_qwen3_fp16_mlp_guard(model)
         return model.requires_grad_(False).eval()
 
-    if not source.is_file():
-        raise FileNotFoundError(f"Qwen3-0.6B text encoder file not found: {source}")
+    if source.is_dir() and (source / "config.json").is_file():
+        config = Qwen3Config.from_pretrained(source, local_files_only=True)
+        config._attn_implementation = "sdpa"
+    else:
+        config = _qwen3_06b_config()
 
-    config = _qwen3_06b_config()
     with torch.device("meta"):
         model = Qwen3Model(config)
 
     expected_shapes, buffer_keys, _ = expected_state_layout(model)
-    with safe_open(str(source), framework="pt", device="cpu") as reader:
-        raw_keys = list(reader.keys())
-        prefix = ""
-        for candidate in ("model.", "text_encoder.model.", "text_encoder."):
-            if f"{candidate}embed_tokens.weight" in raw_keys:
-                prefix = candidate
-                break
 
-        key_map: list[tuple[str, str]] = []
-        mapped_set: set[str] = set()
+    # Pass 1: inspect shard headers only (0 weight bytes allocated in RAM).
+    shard_raw_keys: list[tuple[Path, list[str]]] = []
+    all_raw_set: set[str] = set()
+    for path in files:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            raw_keys = list(reader.keys())
+            dup = all_raw_set.intersection(raw_keys)
+            if dup:
+                raise ValueError(
+                    f"Duplicate Qwen3-0.6B tensor keys across shards at {source}: {sorted(dup)[:4]}"
+                )
+            all_raw_set.update(raw_keys)
+            shard_raw_keys.append((path, raw_keys))
+
+    prefix = ""
+    for candidate in ("model.", "text_encoder.model.", "text_encoder."):
+        if f"{candidate}embed_tokens.weight" in all_raw_set:
+            prefix = candidate
+            break
+
+    shard_key_maps: list[tuple[Path, list[tuple[str, str]]]] = []
+    mapped_set: set[str] = set()
+    for path, raw_keys in shard_raw_keys:
+        pairs_k: list[tuple[str, str]] = []
         for raw_k in raw_keys:
             if raw_k in ("lm_head.weight", "model.lm_head.weight"):
                 continue
             mapped = raw_k[len(prefix) :] if prefix and raw_k.startswith(prefix) else raw_k
-            key_map.append((raw_k, mapped))
+            pairs_k.append((raw_k, mapped))
             mapped_set.add(mapped)
+        if pairs_k:
+            shard_key_maps.append((path, pairs_k))
 
-        missing = sorted(set(expected_shapes.keys()) - mapped_set)
-        extra = sorted(mapped_set - set(expected_shapes.keys()))
-        if missing or extra:
-            raise ValueError(
-                f"Qwen3-0.6B checkpoint key mismatch at {source}: "
-                f"missing={missing[:6]}, extra={extra[:6]}"
-            )
+    missing = sorted(set(expected_shapes.keys()) - mapped_set)
+    extra = sorted(mapped_set - set(expected_shapes.keys()))
+    if missing or extra:
+        raise ValueError(
+            f"Qwen3-0.6B checkpoint key mismatch at {source}: "
+            f"missing={missing[:6]}, extra={extra[:6]}"
+        )
 
-        quantizer = quant_factory(model) if quant_factory is not None else None
-        for raw_k, mapped in key_map:
-            tensor = reader.get_tensor(raw_k)
-            assign_streamed_tensor(
-                model,
-                mapped,
-                tensor,
-                expected_shape=expected_shapes[mapped],
-                is_buffer=(mapped in buffer_keys),
-                requires_grad=False,
-                dtype=dtype,
-                quantizer=quantizer,
-            )
-            del tensor
-    release_file_page_cache(source)
+    # Pass 2: stream tensor-by-tensor across shards with page-cache eviction.
+    quantizer = quant_factory(model) if quant_factory is not None else None
+    for path, pairs_k in shard_key_maps:
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            for idx, (raw_k, mapped) in enumerate(pairs_k, start=1):
+                tensor = reader.get_tensor(raw_k)
+                assign_streamed_tensor(
+                    model,
+                    mapped,
+                    tensor,
+                    expected_shape=expected_shapes[mapped],
+                    is_buffer=(mapped in buffer_keys),
+                    requires_grad=False,
+                    dtype=effective_dtype,
+                    quantizer=quantizer,
+                )
+                del tensor
+                if idx % 64 == 0:
+                    release_file_page_cache(path)
+        release_file_page_cache(path)
 
     # Materialize all non-persistent rotary_emb buffers (inv_freq, original_inv_freq) on CPU FP32.
     if hasattr(model, "rotary_emb"):
@@ -431,6 +534,8 @@ def load_text_encoder(
     if quantizer is not None:
         model = quantizer.finalize()
     _restore_qwen3_inv_freq(model)
+    if effective_dtype == torch.float16 or _has_fp16_weights(model):
+        _install_qwen3_fp16_mlp_guard(model)
     return model.requires_grad_(False).eval()
 
 
@@ -487,6 +592,7 @@ def load_anima_components(
     tokenizer_2_path: str | Path | None = None,
     transformer_quant_factory=None,
     text_encoder_quant_factory=None,
+    text_encoder_dtype: torch.dtype | None = None,
 ) -> AnimaComponents:
     """Load Anima transformer, Qwen3-0.6B, Wan2.1 VAE, and offline tokenizers."""
     root = Path(path)
@@ -501,14 +607,28 @@ def load_anima_components(
     elif load_text_encoder_flag:
         # Lightweight load of just the 118 llm_adapter weights when caching text offline.
         dit_src = Path(transformer_path) if transformer_path is not None else root
-        if dit_src.is_file() or (dit_src / "transformer").is_dir():
+        if (
+            dit_src.is_file()
+            or (transformer_path is not None and dit_src.is_dir())
+            or (
+                dit_src.is_dir()
+                and (
+                    (dit_src / "transformer").is_dir()
+                    or (dit_src / "diffusion_pytorch_model.safetensors").is_file()
+                    or (dit_src / "diffusion_pytorch_model.safetensors.index.json").is_file()
+                )
+            )
+        ):
             llm_adapter = load_llm_adapter(dit_src, dtype=dtype)
 
     text_encoder = None
     if load_text_encoder_flag:
         te_src = Path(text_encoder_path) if text_encoder_path is not None else root / "text_encoder"
         text_encoder = load_text_encoder(
-            te_src, dtype=dtype, quant_factory=text_encoder_quant_factory
+            te_src,
+            dtype=dtype,
+            quant_factory=text_encoder_quant_factory,
+            text_encoder_dtype=text_encoder_dtype,
         )
 
     tok_qwen = tok_t5 = None
@@ -620,6 +740,7 @@ def encode_prompts(
     *,
     run_llm_adapter: bool = True,
     pad_to_512: bool = False,
+    dtype: torch.dtype | None = None,
 ):
     """Fast batched Anima prompt encoding with zero chat template and zero-masked padding.
 
@@ -638,6 +759,8 @@ def encode_prompts(
             run ``llm_adapter`` inside autograd.
         pad_to_512: When ``run_llm_adapter=True``, optionally zero-pad ``context`` to
             at least 512 tokens along sequence dimension (matching Forge inference).
+        dtype: Optional target dtype for the returned hidden/context tensor (e.g. when
+            Qwen3-0.6B runs in ``torch.float32`` while the DiT trains in ``torch.float16``).
     """
     if isinstance(prompts, str):
         prompt_list = [prompts]
@@ -662,6 +785,10 @@ def encode_prompts(
         if rotary.inv_freq.dtype != torch.float32:
             _restore_qwen3_inv_freq(text_encoder)
 
+    # Guard Qwen3-0.6B gated MLPs against FP16 overflow when text_encoder runs in float16.
+    if _has_fp16_weights(text_encoder):
+        _install_qwen3_fp16_mlp_guard(text_encoder)
+
     te_outputs = text_encoder(
         input_ids=qwen_ids,
         attention_mask=qwen_mask_long,
@@ -669,12 +796,23 @@ def encode_prompts(
         return_dict=True,
     )
     qwen_hidden = te_outputs.last_hidden_state
+    if not bool(torch.isfinite(qwen_hidden).all()):
+        raise FloatingPointError(
+            f"Anima Qwen3 text encoder produced non-finite hidden states (dtype={qwen_hidden.dtype}); "
+            "FP16 overflow detected — load Qwen3-0.6B with text_encoder_dtype=torch.float32."
+        )
     qwen_mask = qwen_mask_long.bool()
     # Zero out right-padded Qwen3 positions cleanly.
     if not bool(qwen_mask.all()):
         qwen_hidden = qwen_hidden * qwen_mask.unsqueeze(-1).to(qwen_hidden.dtype)
 
     if not run_llm_adapter:
+        if dtype is not None and qwen_hidden.dtype != dtype:
+            qwen_hidden = qwen_hidden.to(dtype=dtype)
+            if not bool(torch.isfinite(qwen_hidden).all()):
+                raise FloatingPointError(
+                    f"Anima Qwen3 hidden states overflowed when casting to target dtype={dtype}."
+                )
         return qwen_hidden, qwen_mask, t5_ids, t5_mask
 
     adapter = _resolve_llm_adapter(components)
@@ -682,12 +820,21 @@ def encode_prompts(
     adapter_device = adapter_param.device
     adapter_dtype = adapter_param.dtype
 
+    qwen_for_adapter = qwen_hidden.to(device=adapter_device, dtype=adapter_dtype)
+    if not bool(torch.isfinite(qwen_for_adapter).all()):
+        raise FloatingPointError(
+            f"Anima Qwen3 hidden states overflowed when casting to llm_adapter dtype={adapter_dtype}."
+        )
     context = adapter(
-        qwen_hidden.to(device=adapter_device, dtype=adapter_dtype),
+        qwen_for_adapter,
         t5_ids.to(device=adapter_device),
         target_attention_mask=t5_mask.to(device=adapter_device),
         source_attention_mask=qwen_mask.to(device=adapter_device),
     )
+    if not bool(torch.isfinite(context).all()):
+        raise FloatingPointError(
+            f"Anima LLMAdapter produced non-finite context embeddings (dtype={context.dtype})."
+        )
     t5_mask_dev = t5_mask.to(device=adapter_device)
     if not bool(t5_mask_dev.all()):
         context = context * t5_mask_dev.unsqueeze(-1).to(context.dtype)
@@ -695,5 +842,12 @@ def encode_prompts(
     lengths = t5_mask_dev.sum(dim=-1, dtype=torch.int32)
     if pad_to_512 and context.shape[1] < 512:
         context = F.pad(context, (0, 0, 0, 512 - context.shape[1]))
+
+    if dtype is not None and context.dtype != dtype:
+        context = context.to(dtype=dtype)
+        if not bool(torch.isfinite(context).all()):
+            raise FloatingPointError(
+                f"Anima context embeddings overflowed when casting to target dtype={dtype}."
+            )
 
     return context.to(device=device), lengths.to(device=device)

@@ -2,9 +2,9 @@
 
 Exports a single ``flash_attn_varlen_func`` with the FA2 calling convention.
 The underlying kernel is selected at runtime via ``set_attn_backend(name)``
-(default: ``"flash2"``). The selected kernel is resolved lazily on the first
-call so model-config-driven selection (which happens after this module is
-imported) takes effect.
+(default: ``"flash2"`` on SM >= 8.0, falling back to ``"sdpa"`` on SM < 8.0).
+The selected kernel is resolved lazily on the first call so model-config-driven
+selection (which happens after this module is imported) takes effect.
 
 Modules that previously did ``from flash_attn import flash_attn_varlen_func``
 should import from here instead.
@@ -26,7 +26,19 @@ _FA4_ALIASES = {"flash4", "fa4", "flash_attention_4", "flash_attn_4"}
 _SDPA_ALIASES = {"sdpa", "torch_sdpa", "scaled_dot_product_attention"}
 
 _BACKEND: str = "flash2"
+_EXPLICIT_BACKEND: bool = False
 _RESOLVED_FN: Callable[..., Any] | None = None
+
+
+def _cuda_capability() -> tuple[int, int] | None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_capability()
+    except Exception:
+        pass
+    return None
 
 
 def _normalize(name: str) -> str:
@@ -48,15 +60,22 @@ def set_attn_backend(name: str) -> None:
 
     Safe to call multiple times; clears the cached resolution on change.
     """
-    global _BACKEND, _RESOLVED_FN
+    global _BACKEND, _EXPLICIT_BACKEND, _RESOLVED_FN
     new = _normalize(name)
-    if new != _BACKEND:
+    if new != _BACKEND or not _EXPLICIT_BACKEND:
         _RESOLVED_FN = None
     _BACKEND = new
+    _EXPLICIT_BACKEND = True
 
 
 
 def _resolve_fa2() -> Callable[..., Any]:
+    cap = _cuda_capability()
+    if cap is not None and cap < (8, 0):
+        raise RuntimeError(
+            f"FlashAttention 2 requires CUDA compute capability >= 8.0 (Ampere or newer), "
+            f"but detected SM {cap[0]}.{cap[1]}. Use attention_backend='sdpa' instead."
+        )
     from flash_attn import flash_attn_varlen_func as _fn
     return _fn
 
@@ -218,7 +237,11 @@ def _resolve() -> Callable[..., Any]:
         elif _BACKEND == "sdpa":
             _RESOLVED_FN = _resolve_sdpa()
         else:
-            _RESOLVED_FN = _resolve_fa2()
+            cap = _cuda_capability()
+            if not _EXPLICIT_BACKEND and cap is not None and cap < (8, 0):
+                _RESOLVED_FN = _resolve_sdpa()
+            else:
+                _RESOLVED_FN = _resolve_fa2()
     return _RESOLVED_FN
 
 
